@@ -1,0 +1,188 @@
+{
+  "name": "YouTube Shorts • редактор",
+  "steps": [
+    {
+      "op": "wake"
+    },
+    {
+      "op": "share",
+      "package": "com.google.android.youtube"
+    },
+    {
+      "op": "advance_editor",
+      "ready": [
+        {
+          "package": "com.google.android.youtube",
+          "id": "title_edit_text"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "contains": "Add a title"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "contains": "Create a title"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "contains": "Добавьте название"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "contains": "Укажите название"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "contains": "Añade un título"
+        }
+      ],
+      "next": [
+        {
+          "package": "com.google.android.youtube",
+          "id": "multi_select_next_button"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "text": "Next"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "text": "Далее"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "text": "Siguiente"
+        }
+      ],
+      "timeout_ms": 14000,
+      "max_steps": 3
+    },
+    {
+      "op": "fill_field",
+      "selectors": [
+        {
+          "package": "com.google.android.youtube",
+          "id": "title_edit_text"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "contains": "Add a title"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "contains": "Create a title"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "contains": "Добавьте название"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "contains": "Укажите название"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "contains": "Añade un título"
+        }
+      ],
+      "field": "title",
+      "timeout_ms": 8000
+    },
+    {
+      "op": "hide_keyboard"
+    },
+    {
+      "op": "set_audience",
+      "open": [
+        {
+          "package": "com.google.android.youtube",
+          "text": "Select audience"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "text": "Выберите аудиторию"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "text": "Seleccionar audiencia"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "id": "select_audience"
+        }
+      ],
+      "made_for_kids": [
+        {
+          "package": "com.google.android.youtube",
+          "text": "Yes, it's made for kids"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "text": "Да, это видео для детей"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "text": "Sí, es contenido creado para niños"
+        }
+      ],
+      "general": [
+        {
+          "package": "com.google.android.youtube",
+          "text": "No, it's not made for kids"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "text": "Нет, это видео не для детей"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "text": "No, no es contenido creado para niños"
+        }
+      ]
+    },
+    {
+      "op": "publish_any",
+      "targets": [
+        {
+          "package": "com.google.android.youtube",
+          "id": "upload_bottom_button"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "text": "Upload Short"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "text": "Загрузить Short"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "text": "Subir Short"
+        }
+      ],
+      "confirmations": [
+        {
+          "package": "com.google.android.youtube",
+          "text": "Short uploaded"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "text": "Upload complete"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "text": "Видео загружено"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "text": "Загрузка завершена"
+        },
+        {
+          "package": "com.google.android.youtube",
+          "text": "Short subido"
+        }
+      ],
+      "timeout_ms": 90000
+    }
+  ]
+}

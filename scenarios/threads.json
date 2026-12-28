@@ -1,0 +1,12 @@
+{
+  "name": "Передать видео в Threads",
+  "steps": [
+    {
+      "op": "wake"
+    },
+    {
+      "op": "share",
+      "package": "com.instagram.barcelona"
+    }
+  ]
+}

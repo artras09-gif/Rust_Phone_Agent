@@ -1,0 +1,1081 @@
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Step {
+    Open {
+        package: String,
+    },
+    WaitForApp {
+        package: String,
+        #[serde(default = "timeout")]
+        timeout_ms: u64,
+    },
+    Share {
+        package: Option<String>,
+    },
+    WaitFor {
+        selector: Selector,
+        #[serde(default = "timeout")]
+        timeout_ms: u64,
+    },
+    Click {
+        selector: Selector,
+    },
+    FindAny {
+        selectors: Vec<Selector>,
+        action: FindAction,
+        #[serde(default = "timeout")]
+        timeout_ms: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skip_if: Vec<Selector>,
+    },
+    AdvanceEditor {
+        ready: Vec<Selector>,
+        next: Vec<Selector>,
+        #[serde(default = "timeout")]
+        timeout_ms: u64,
+        max_steps: u8,
+    },
+    FillField {
+        selectors: Vec<Selector>,
+        field: MediaField,
+        #[serde(default = "timeout")]
+        timeout_ms: u64,
+    },
+    SelectMedia {
+        package: String,
+        #[serde(default = "timeout")]
+        timeout_ms: u64,
+        #[serde(default, skip_serializing_if = "is_false")]
+        duration_fallback: bool,
+    },
+    SetAudience {
+        open: Vec<Selector>,
+        made_for_kids: Vec<Selector>,
+        general: Vec<Selector>,
+        #[serde(default)]
+        choice: Option<bool>,
+    },
+    PublishAny {
+        targets: Vec<Selector>,
+        confirmations: Vec<Selector>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        confirm_gate: Vec<Selector>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        confirm_targets: Vec<Selector>,
+        #[serde(default = "timeout")]
+        timeout_ms: u64,
+    },
+    Publish {
+        target: Selector,
+        confirmation: Selector,
+        #[serde(default = "timeout")]
+        timeout_ms: u64,
+    },
+    Review {
+        reason: String,
+    },
+    HideKeyboard,
+    TextIn {
+        package: String,
+        value: String,
+    },
+    CaptionIn {
+        package: String,
+    },
+    Text {
+        value: String,
+    },
+    Caption,
+    Tap {
+        x: u16,
+        y: u16,
+    },
+    Swipe {
+        from: [u16; 2],
+        to: [u16; 2],
+    },
+    Wait {
+        ms: u64,
+    },
+    Wake,
+    Lock,
+    Home,
+    Back,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaField {
+    Caption,
+    Title,
+    Body,
+}
+
+fn field_text(value: &str, field: MediaField) -> String {
+    match field {
+        MediaField::Caption => value.into(),
+        MediaField::Title => value
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .map(|line| {
+                let mut units = 0;
+                line.trim()
+                    .chars()
+                    .take_while(|c| {
+                        units += c.len_utf16();
+                        units <= 100
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        MediaField::Body => value
+            .lines()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            )
+            .trim()
+            .to_owned(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindAction {
+    Wait,
+    Click,
+    ClickIfPresent,
+    RequireAbsent,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selector {
+    pub package: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contains: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description_contains: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_contains: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clickable: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scenario {
+    pub name: String,
+    pub steps: Vec<Step>,
+}
+
+fn timeout() -> u64 {
+    8_000
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+pub fn package_valid(value: &str) -> bool {
+    value.len() <= 200
+        && value.contains('.')
+        && value.split('.').all(|segment| {
+            segment.starts_with(|c: char| c.is_ascii_alphabetic())
+                && segment
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        })
+}
+
+fn selector_group(values: &[Selector]) -> bool {
+    !values.is_empty() && values.len() <= 40 && values.iter().all(validate_selector)
+}
+
+fn editor_next_allowed(selectors: &[Selector]) -> bool {
+    const LABELS: &[&str] = &[
+        "Next",
+        "Далее",
+        "Siguiente",
+        "Continue",
+        "Продолжить",
+        "Continuar",
+    ];
+    const IDS: &[&str] = &[
+        "btn_next",
+        "ojk",
+        "clips_right_action_button",
+        "multi_select_next_button",
+        "shorts_post_bottom_button",
+        "next_button",
+        "next_btn",
+    ];
+    selectors.iter().all(|selector| {
+        let valid_label = |label: &str| {
+            LABELS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(label.trim()))
+                || (selector.package == "com.google.android.youtube"
+                    && ["Done", "Готово", "Listo"]
+                        .iter()
+                        .any(|known| known.eq_ignore_ascii_case(label.trim())))
+        };
+        let no_patterns = selector.contains.is_none()
+            && selector.description_contains.is_none()
+            && selector.class_contains.is_none();
+        let checked_labels = selector.text.as_deref().is_none_or(valid_label)
+            && selector.description.as_deref().is_none_or(valid_label);
+        no_patterns
+            && checked_labels
+            && match selector.id.as_deref() {
+                Some(raw) => IDS.contains(&raw.rsplit('/').next().unwrap_or(raw)),
+                None => selector.text.is_some() || selector.description.is_some(),
+            }
+    })
+}
+
+fn validate_selector(selector: &Selector) -> bool {
+    let valid_value = |value: &str| !value.trim().is_empty() && value.len() <= 400;
+    package_valid(&selector.package)
+        && (selector.id.is_some()
+            || selector.text.is_some()
+            || selector.contains.is_some()
+            || selector.description.is_some()
+            || selector.description_contains.is_some()
+            || selector.class_contains.is_some())
+        && selector.id.as_deref().is_none_or(valid_value)
+        && selector.text.as_deref().is_none_or(valid_value)
+        && selector.contains.as_deref().is_none_or(valid_value)
+        && selector.description.as_deref().is_none_or(valid_value)
+        && selector
+            .description_contains
+            .as_deref()
+            .is_none_or(valid_value)
+        && selector.class_contains.as_deref().is_none_or(valid_value)
+}
+
+pub const PRESETS: &[(&str, &str, &str)] = &[
+    (
+        "@selftest",
+        "Самотест PhoneHub",
+        include_str!("../scenarios/selftest.json"),
+    ),
+    (
+        "@tiktok",
+        "Передать в TikTok",
+        include_str!("../scenarios/tiktok.json"),
+    ),
+    (
+        "@reels",
+        "Передать в Instagram",
+        include_str!("../scenarios/reels.json"),
+    ),
+    (
+        "@shorts",
+        "Передать в YouTube",
+        include_str!("../scenarios/shorts.json"),
+    ),
+    (
+        "@facebook",
+        "Передать в Facebook",
+        include_str!("../scenarios/facebook.json"),
+    ),
+    (
+        "@threads",
+        "Передать в Threads",
+        include_str!("../scenarios/threads.json"),
+    ),
+    (
+        "@editor-tiktok",
+        "TikTok • редактор",
+        include_str!("../scenarios/editor-tiktok.json"),
+    ),
+    (
+        "@editor-reels",
+        "Instagram Reels • редактор",
+        include_str!("../scenarios/editor-reels.json"),
+    ),
+    (
+        "@editor-shorts",
+        "YouTube Shorts • редактор",
+        include_str!("../scenarios/editor-shorts.json"),
+    ),
+    (
+        "@editor-facebook",
+        "Facebook Reels • редактор",
+        include_str!("../scenarios/editor-facebook.json"),
+    ),
+    (
+        "@editor-threads",
+        "Threads • редактор",
+        include_str!("../scenarios/editor-threads.json"),
+    ),
+    (
+        "@phoneagent-tiktok",
+        "TikTok • с главной",
+        include_str!("../scenarios/phoneagent-tiktok.json"),
+    ),
+    (
+        "@phoneagent-reels",
+        "Instagram Reels • с главной",
+        include_str!("../scenarios/phoneagent-reels.json"),
+    ),
+    (
+        "@phoneagent-shorts",
+        "YouTube Shorts • с главной",
+        include_str!("../scenarios/phoneagent-shorts.json"),
+    ),
+    (
+        "@phoneagent-facebook",
+        "Facebook Reels • с главной",
+        include_str!("../scenarios/phoneagent-facebook.json"),
+    ),
+    (
+        "@phoneagent-threads",
+        "Threads • с главной",
+        include_str!("../scenarios/phoneagent-threads.json"),
+    ),
+];
+
+pub fn load_ref(value: &str) -> Result<Scenario, Box<dyn std::error::Error>> {
+    if let Some((_, _, json)) = PRESETS.iter().find(|(key, _, _)| *key == value) {
+        let scenario: Scenario = serde_json::from_str(json)?;
+        scenario.validate()?;
+        return Ok(scenario);
+    }
+    Scenario::load(Path::new(value.trim_matches('"')))
+}
+
+type ScenarioError = Box<dyn std::error::Error>;
+
+fn exists(
+    selector: &Selector,
+    send: &mut impl FnMut(&str) -> Result<String, ScenarioError>,
+) -> Result<bool, ScenarioError> {
+    match send(&format!("exists {}", serde_json::to_string(selector)?))?.as_str() {
+        "yes" => Ok(true),
+        "no" => Ok(false),
+        _ => Err("Некорректный ответ поиска".into()),
+    }
+}
+
+fn find<'a>(
+    selectors: &'a [Selector],
+    timeout_ms: u64,
+    stop: &impl Fn() -> Result<(), ScenarioError>,
+    pause: &impl Fn(Duration) -> Result<(), ScenarioError>,
+    send: &mut impl FnMut(&str) -> Result<String, ScenarioError>,
+) -> Result<Option<&'a Selector>, ScenarioError> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        for selector in selectors {
+            stop()?;
+            if exists(selector, send)? {
+                return Ok(Some(selector));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+        }
+        pause(Duration::from_millis(150))?;
+    }
+}
+
+impl Scenario {
+    pub fn load(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let bytes = std::fs::read(path)?;
+        if bytes.len() > 262_144 {
+            return Err("Сценарий слишком большой".into());
+        }
+        let scenario: Self = serde_json::from_slice(&bytes)?;
+        scenario.validate()?;
+        Ok(scenario)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty()
+            || self.name.len() > 200
+            || self.steps.is_empty()
+            || self.steps.len() > 100
+        {
+            return Err("Нужно название и от 1 до 100 шагов".into());
+        }
+        let valid_point = |point: &[u16; 2]| point.iter().all(|v| *v <= 10_000);
+        for (index, step) in self.steps.iter().enumerate() {
+            let valid = match step {
+                Step::Open { package } => package_valid(package),
+                Step::WaitForApp {
+                    package,
+                    timeout_ms,
+                } => package_valid(package) && (100..=30_000).contains(timeout_ms),
+                Step::Share { package } => package.as_deref().is_none_or(package_valid),
+                Step::Click { selector } => validate_selector(selector),
+                Step::WaitFor {
+                    selector,
+                    timeout_ms,
+                } => validate_selector(selector) && (100..=30_000).contains(timeout_ms),
+                Step::FindAny {
+                    selectors,
+                    timeout_ms,
+                    action,
+                    skip_if,
+                } => {
+                    selector_group(selectors)
+                        && (100..=60_000).contains(timeout_ms)
+                        && (skip_if.is_empty()
+                            || (matches!(action, FindAction::Click | FindAction::ClickIfPresent)
+                                && selector_group(skip_if)))
+                }
+                Step::AdvanceEditor {
+                    ready,
+                    next,
+                    timeout_ms,
+                    max_steps,
+                } => {
+                    selector_group(ready)
+                        && selector_group(next)
+                        && editor_next_allowed(next)
+                        && (1..=5).contains(max_steps)
+                        && (100..=30_000).contains(timeout_ms)
+                        && ready
+                            .iter()
+                            .chain(next)
+                            .all(|s| s.package == ready[0].package)
+                }
+                Step::FillField {
+                    selectors,
+                    timeout_ms,
+                    ..
+                } => {
+                    selector_group(selectors)
+                        && (100..=30_000).contains(timeout_ms)
+                        && selectors.iter().all(|s| s.package == selectors[0].package)
+                }
+                Step::SelectMedia {
+                    package,
+                    timeout_ms,
+                    duration_fallback,
+                } => {
+                    package_valid(package)
+                        && (100..=30_000).contains(timeout_ms)
+                        && (!duration_fallback || package == "com.zhiliaoapp.musically")
+                }
+                Step::SetAudience {
+                    open,
+                    made_for_kids,
+                    general,
+                    ..
+                } => {
+                    selector_group(open)
+                        && selector_group(made_for_kids)
+                        && selector_group(general)
+                        && open
+                            .iter()
+                            .chain(made_for_kids)
+                            .chain(general)
+                            .all(|s| s.package == open[0].package)
+                }
+                Step::PublishAny {
+                    targets,
+                    confirmations,
+                    confirm_gate,
+                    confirm_targets,
+                    timeout_ms,
+                } => {
+                    selector_group(targets)
+                        && selector_group(confirmations)
+                        && (confirm_gate.is_empty() && confirm_targets.is_empty()
+                            || selector_group(confirm_gate) && selector_group(confirm_targets))
+                        && targets
+                            .iter()
+                            .chain(confirmations)
+                            .chain(confirm_gate)
+                            .chain(confirm_targets)
+                            .all(|s| s.package == targets[0].package)
+                        && (100..=180_000).contains(timeout_ms)
+                }
+                Step::Publish {
+                    target,
+                    confirmation,
+                    timeout_ms,
+                } => {
+                    validate_selector(target)
+                        && validate_selector(confirmation)
+                        && target.package == confirmation.package
+                        && (100..=60_000).contains(timeout_ms)
+                }
+                Step::Review { reason } => !reason.trim().is_empty() && reason.len() <= 500,
+                Step::TextIn { package, value } => package_valid(package) && value.len() <= 8_000,
+                Step::CaptionIn { package } => package_valid(package),
+                Step::Text { value } => value.len() <= 8_000,
+                Step::Tap { x, y } => valid_point(&[*x, *y]),
+                Step::Swipe { from, to } => valid_point(from) && valid_point(to),
+                Step::Wait { ms } => *ms <= 30_000,
+                _ => true,
+            };
+            if !valid {
+                return Err(format!("Недопустимый шаг {}", index + 1));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn needs_file(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|s| matches!(s, Step::Share { .. } | Step::SelectMedia { .. }))
+    }
+
+    pub fn needs_review(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| matches!(step, Step::Review { .. }))
+    }
+
+    pub fn needs_extended_agent(&self) -> bool {
+        self.steps.iter().any(|step| match step {
+            Step::FindAny { .. }
+            | Step::WaitForApp { .. }
+            | Step::Publish { .. }
+            | Step::PublishAny { .. }
+            | Step::AdvanceEditor { .. }
+            | Step::FillField { .. }
+            | Step::SelectMedia { .. }
+            | Step::SetAudience { .. }
+            | Step::Review { .. }
+            | Step::HideKeyboard
+            | Step::TextIn { .. }
+            | Step::CaptionIn { .. } => true,
+            Step::Click { selector } | Step::WaitFor { selector, .. } => {
+                selector.contains.is_some()
+                    || selector.description.is_some()
+                    || selector.description_contains.is_some()
+                    || selector.class_contains.is_some()
+                    || selector.clickable.is_some()
+            }
+            _ => false,
+        })
+    }
+
+    pub fn needs_editor_agent(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| matches!(step, Step::FillField { .. }))
+    }
+
+    #[allow(dead_code)]
+    pub fn run(
+        &self,
+        caption: &str,
+        media: Option<&str>,
+        cancelled: impl Fn() -> bool,
+        progress: impl FnMut(usize, usize, &str),
+        send: impl FnMut(&str) -> Result<String, ScenarioError>,
+    ) -> Result<usize, ScenarioError> {
+        self.run_mode(caption, media, true, cancelled, progress, send)
+            .map(|result| result.0)
+    }
+
+    pub fn run_mode(
+        &self,
+        caption: &str,
+        media: Option<&str>,
+        allow_publish: bool,
+        cancelled: impl Fn() -> bool,
+        mut progress: impl FnMut(usize, usize, &str),
+        mut send: impl FnMut(&str) -> Result<String, Box<dyn std::error::Error>>,
+    ) -> Result<(usize, bool), Box<dyn std::error::Error>> {
+        self.validate()?;
+        if caption.len() > 8_000 {
+            return Err("Описание слишком длинное".into());
+        }
+        if self.needs_file() && media.is_none() {
+            return Err("Нужен отправленный файл".into());
+        }
+        let stop = || {
+            if cancelled() {
+                Err::<(), Box<dyn std::error::Error>>("Сценарий остановлен".into())
+            } else {
+                Ok(())
+            }
+        };
+        let pause = |duration: Duration| -> Result<(), Box<dyn std::error::Error>> {
+            let end = Instant::now() + duration;
+            while let Some(left) = end.checked_duration_since(Instant::now()) {
+                stop()?;
+                std::thread::sleep(left.min(Duration::from_millis(50)));
+            }
+            Ok(())
+        };
+        for (i, step) in self.steps.iter().enumerate() {
+            if !allow_publish {
+                let dry = match step {
+                    Step::Publish {
+                        target, timeout_ms, ..
+                    } => Some((std::slice::from_ref(target), *timeout_ms)),
+                    Step::PublishAny {
+                        targets,
+                        timeout_ms,
+                        ..
+                    } => Some((targets.as_slice(), *timeout_ms)),
+                    _ => None,
+                };
+                if let Some((targets, time)) = dry {
+                    stop()?;
+                    progress(i + 1, self.steps.len(), "Пробный прогон • проверка кнопки");
+                    find(targets, time.min(25_000), &stop, &pause, &mut send)?
+                        .ok_or("Кнопка публикации не найдена в пробном прогоне")?;
+                    return Ok((i, true));
+                }
+            }
+            stop()?;
+            let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+                let cmd = match step {
+                    Step::Open { package } => format!("open {package}"),
+                    Step::WaitForApp {
+                        package,
+                        timeout_ms,
+                    } => {
+                        progress(i + 1, self.steps.len(), "Проверка открытого приложения");
+                        let deadline = Instant::now() + Duration::from_millis(*timeout_ms);
+                        loop {
+                            stop()?;
+                            let state: serde_json::Value = serde_json::from_str(&send("state")?)?;
+                            if state["screen"] == true
+                                && state["locked"] == false
+                                && state["package"] == package.as_str()
+                            {
+                                return Ok(());
+                            }
+                            if Instant::now() >= deadline {
+                                return Err(
+                                    if state["screen"] == false || state["locked"] == true {
+                                        "Экран выключен или телефон заблокирован"
+                                    } else {
+                                        "Целевое приложение не открылось. Проверьте экран телефона"
+                                    }
+                                    .into(),
+                                );
+                            }
+                            pause(Duration::from_millis(250))?;
+                        }
+                    }
+                    Step::Share { package } => {
+                        let name = media.ok_or("Нужен отправленный файл")?;
+                        if let Some(pkg) = package {
+                            format!(
+                                "share_to {}",
+                                serde_json::json!({"package":pkg,"name":name,"caption":caption})
+                            )
+                        } else {
+                            format!("share {name}")
+                        }
+                    }
+                    Step::Click { selector } => {
+                        format!("click {}", serde_json::to_string(selector)?)
+                    }
+                    Step::WaitFor {
+                        selector,
+                        timeout_ms,
+                    } => {
+                        progress(i + 1, self.steps.len(), "Поиск элемента");
+                        find(
+                            std::slice::from_ref(selector),
+                            *timeout_ms,
+                            &stop,
+                            &pause,
+                            &mut send,
+                        )?
+                        .ok_or("Элемент не найден до истечения времени")?;
+                        return Ok(());
+                    }
+                    Step::FindAny {
+                        selectors,
+                        action,
+                        timeout_ms,
+                        skip_if,
+                    } => {
+                        progress(i + 1, self.steps.len(), "Поиск подходящего элемента");
+                        for screen in skip_if {
+                            stop()?;
+                            if exists(screen, &mut send)? {
+                                return Ok(());
+                            }
+                        }
+                        if matches!(action, FindAction::RequireAbsent) {
+                            for selector in selectors {
+                                stop()?;
+                                if exists(selector, &mut send)? {
+                                    return Err("Открыт предыдущий черновик. Завершите его перед новым заданием".into());
+                                }
+                            }
+                            return Ok(());
+                        }
+                        let found = find(selectors, *timeout_ms, &stop, &pause, &mut send)?;
+                        if let Some(selector) = found {
+                            if !matches!(action, FindAction::Wait) {
+                                stop()?;
+                                send(&format!("click {}", serde_json::to_string(selector)?))?;
+                            }
+                        } else if !matches!(action, FindAction::ClickIfPresent) {
+                            return Err("Элемент не найден до истечения времени".into());
+                        }
+                        return Ok(());
+                    }
+                    Step::AdvanceEditor {
+                        ready,
+                        next,
+                        timeout_ms,
+                        max_steps,
+                    } => {
+                        progress(i + 1, self.steps.len(), "Редактор • переход к описанию");
+                        let mut choices = ready.clone();
+                        choices.extend_from_slice(next);
+                        let mut previous_screen = None;
+                        for count in 0..=*max_steps {
+                            let found = find(&choices, *timeout_ms, &stop, &pause, &mut send)?
+                                .ok_or("Ни поле описания, ни кнопка «Далее» не найдены")?;
+                            if choices[..ready.len()]
+                                .iter()
+                                .any(|candidate| std::ptr::eq(candidate, found))
+                            {
+                                return Ok(());
+                            }
+                            if count == *max_steps {
+                                return Err("Редактор не перешёл к описанию".into());
+                            }
+                            stop()?;
+                            let screen = send("tree")?;
+                            if previous_screen.as_deref() == Some(screen.as_str()) {
+                                return Err("После «Далее» экран не изменился. Повторное нажатие остановлено".into());
+                            }
+                            previous_screen = Some(screen);
+                            send(&format!("click {}", serde_json::to_string(found)?))?;
+                            pause(Duration::from_millis(650))?;
+                        }
+                        return Err("Исчерпаны переходы редактора".into());
+                    }
+                    Step::FillField {
+                        selectors,
+                        field,
+                        timeout_ms,
+                    } => {
+                        progress(i + 1, self.steps.len(), "Проверка поля и ввод");
+                        let value = field_text(caption, *field);
+                        let chosen = find(selectors, *timeout_ms, &stop, &pause, &mut send)?
+                            .ok_or("Поле редактора не найдено")?;
+                        stop()?;
+                        format!(
+                            "fill_field {}",
+                            serde_json::json!({"selector":chosen,"value":value})
+                        )
+                    }
+                    Step::SelectMedia {
+                        package,
+                        timeout_ms,
+                        duration_fallback,
+                    } => {
+                        progress(i + 1, self.steps.len(), "Выбор файла по точному имени");
+                        let name = media.ok_or("Нужен отправленный файл")?;
+                        let selectors: [Selector; 2] = serde_json::from_value(serde_json::json!([
+                            {"package":package,"text":name},
+                            {"package":package,"description":name}
+                        ]))?;
+                        let time = if *duration_fallback {
+                            (*timeout_ms).min(3000)
+                        } else {
+                            *timeout_ms
+                        };
+                        let Some(selector) = find(&selectors, time, &stop, &pause, &mut send)?
+                        else {
+                            if *duration_fallback {
+                                progress(
+                                    i + 1,
+                                    self.steps.len(),
+                                    "Сверка длительности первого видео",
+                                );
+                                send("select_recent_tiktok_video")?;
+                                return Ok(());
+                            }
+                            return Err(
+                                "В галерее не найдено точное имя отправленного файла".into()
+                            );
+                        };
+                        stop()?;
+                        format!("click {}", serde_json::to_string(selector)?)
+                    }
+                    Step::SetAudience {
+                        open,
+                        made_for_kids,
+                        general,
+                        choice,
+                    } => {
+                        let Some(value) = choice else {
+                            if allow_publish {
+                                return Err("Укажите возрастную аудиторию YouTube".into());
+                            }
+                            return Ok(());
+                        };
+                        progress(i + 1, self.steps.len(), "Настройка аудитории YouTube");
+                        let field = find(open, 8000, &stop, &pause, &mut send)?
+                            .ok_or("Настройка аудитории не найдена")?;
+                        stop()?;
+                        send(&format!("click {}", serde_json::to_string(field)?))?;
+                        let chosen = find(
+                            if *value { made_for_kids } else { general },
+                            8000,
+                            &stop,
+                            &pause,
+                            &mut send,
+                        )?
+                        .ok_or("Вариант аудитории не найден")?;
+                        stop()?;
+                        send(&format!("click {}", serde_json::to_string(chosen)?))?;
+                        find(open, 8000, &stop, &pause, &mut send)?
+                            .ok_or("Редактор не вернулся после выбора аудитории")?;
+                        return Ok(());
+                    }
+                    Step::PublishAny {
+                        targets,
+                        confirmations,
+                        confirm_gate,
+                        confirm_targets,
+                        timeout_ms,
+                    } => {
+                        progress(i + 1, self.steps.len(), "Отправка и ожидание подтверждения");
+                        // A success marker from an earlier post must never confirm this job.
+                        for selector in confirmations.iter().chain(confirm_gate) {
+                            if exists(selector, &mut send)? {
+                                return Err(
+                                    "На экране уже есть подтверждение другой публикации".into()
+                                );
+                            }
+                        }
+                        let target =
+                            find(targets, (*timeout_ms).min(25_000), &stop, &pause, &mut send)?
+                                .ok_or("Кнопка публикации не найдена")?;
+                        stop()?;
+                        send(&format!("click {}", serde_json::to_string(target)?))?;
+                        let mut outcomes = confirmations.clone();
+                        outcomes.extend_from_slice(confirm_gate);
+                        let found = find(&outcomes, *timeout_ms, &stop, &pause, &mut send)?
+                            .ok_or("Результат публикации не подтверждён. Нажатие не повторяется")?;
+                        if outcomes[..confirmations.len()]
+                            .iter()
+                            .any(|entry| std::ptr::eq(entry, found))
+                        {
+                            return Ok(());
+                        }
+                        stop()?;
+                        let follow = find(confirm_targets, 8000, &stop, &pause, &mut send)?
+                            .ok_or("Не найдена кнопка на отдельном экране подтверждения")?;
+                        // Recheck the distinct dialog immediately before its own button.
+                        if !exists(found, &mut send)? {
+                            return Err("Диалог подтверждения ушёл с экрана".into());
+                        }
+                        stop()?;
+                        send(&format!("click {}", serde_json::to_string(follow)?))?;
+                        find(confirmations, *timeout_ms, &stop, &pause, &mut send)?
+                            .ok_or("Результат публикации после подтверждения неизвестен")?;
+                        return Ok(());
+                    }
+                    Step::Publish {
+                        target,
+                        confirmation,
+                        timeout_ms,
+                    } => {
+                        progress(i + 1, self.steps.len(), "Публикация с проверкой результата");
+                        if exists(confirmation, &mut send)? {
+                            return Err(
+                                "Экран подтверждения уже открыт. Действие остановлено".into()
+                            );
+                        }
+                        stop()?;
+                        find(
+                            std::slice::from_ref(target),
+                            *timeout_ms,
+                            &stop,
+                            &pause,
+                            &mut send,
+                        )?
+                        .ok_or("Кнопка публикации не найдена")?;
+                        stop()?;
+                        send(&format!("click {}", serde_json::to_string(target)?))?;
+                        find(
+                            std::slice::from_ref(confirmation),
+                            *timeout_ms,
+                            &stop,
+                            &pause,
+                            &mut send,
+                        )?
+                        .ok_or(
+                            "Результат публикации не подтверждён. Проверьте вручную перед повтором",
+                        )?;
+                        return Ok(());
+                    }
+                    Step::Review { reason } => {
+                        return Err(format!("Требуется доработка импорта: {reason}").into())
+                    }
+                    Step::HideKeyboard => "hide_keyboard".into(),
+                    Step::TextIn { package, value } => format!(
+                        "text_in {}",
+                        serde_json::json!({"package":package,"value":value})
+                    ),
+                    Step::CaptionIn { package } => format!(
+                        "text_in {}",
+                        serde_json::json!({"package":package,"value":caption})
+                    ),
+                    Step::Tap { x, y } => format!("tap {x} {y}"),
+                    Step::Swipe { from, to } => {
+                        format!("swipe {} {} {} {}", from[0], from[1], to[0], to[1])
+                    }
+                    Step::Text { value } => format!("text {value}"),
+                    Step::Caption => format!("text {caption}"),
+                    Step::Wait { ms } => {
+                        progress(i + 1, self.steps.len(), "Пауза");
+                        return pause(Duration::from_millis(*ms));
+                    }
+                    Step::Wake => "wake".into(),
+                    Step::Lock => "lock".into(),
+                    Step::Home => "home".into(),
+                    Step::Back => "back".into(),
+                };
+                progress(
+                    i + 1,
+                    self.steps.len(),
+                    cmd.split_once(' ').map_or(cmd.as_str(), |(op, _)| op),
+                );
+                send(&cmd)?;
+                Ok(())
+            })();
+            if let Err(e) = result {
+                return Err(format!("Шаг {}: {e}", i + 1).into());
+            }
+        }
+        Ok((self.steps.len(), false))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dry_run_stops_at_publication_without_click() {
+        let recipe:Scenario=serde_json::from_str(r#"{"name":"Тест","steps":[{"op":"publish","target":{"package":"io.phonehub.usb","text":"Post"},"confirmation":{"package":"io.phonehub.usb","text":"Done"},"timeout_ms":100}]}"#).unwrap();
+        let result = recipe
+            .run_mode(
+                "",
+                None,
+                false,
+                || false,
+                |_, _, _| {},
+                |cmd| {
+                    assert!(cmd.starts_with("exists "));
+                    Ok("yes".into())
+                },
+            )
+            .unwrap();
+        assert_eq!(result, (0, true));
+    }
+
+    #[test]
+    fn publish_requires_confirmation_and_never_repeats_click() {
+        let recipe:Scenario=serde_json::from_str(r#"{"name":"Локальный тест","steps":[{"op":"publish","target":{"package":"io.phonehub.usb","text":"Submit"},"confirmation":{"package":"io.phonehub.usb","text":"Confirmed"},"timeout_ms":100}]}"#).unwrap();
+        let mut clicks = 0;
+        let result = recipe.run(
+            "",
+            None,
+            || false,
+            |_, _, _| {},
+            |cmd| {
+                if cmd.starts_with("click ") {
+                    clicks += 1;
+                    return Ok("OK".into());
+                }
+                Ok(if cmd.contains("Submit") { "yes" } else { "no" }.into())
+            },
+        );
+        assert_eq!(clicks, 1);
+        assert!(result.unwrap_err().to_string().contains("не подтверждён"));
+    }
+
+    #[test]
+    fn embedded_scenarios_are_valid() {
+        for (key, _, _) in PRESETS {
+            let scenario = load_ref(key).unwrap();
+            assert_eq!(scenario.needs_file(), *key != "@selftest");
+        }
+    }
+
+    #[test]
+    fn selector_and_caption_keep_unicode() {
+        let recipe:Scenario=serde_json::from_str(r#"{"name":"Тест","steps":[{"op":"wait_for","selector":{"package":"io.phonehub.usb","text":"Готово"}},{"op":"caption"},{"op":"home"}]}"#).unwrap();
+        let mut commands = Vec::new();
+        recipe
+            .run(
+                "Привет\nмир",
+                None,
+                || false,
+                |_, _, _| {},
+                |cmd| {
+                    commands.push(cmd.to_owned());
+                    Ok(if cmd.starts_with("exists") {
+                        "yes"
+                    } else {
+                        "OK"
+                    }
+                    .into())
+                },
+            )
+            .unwrap();
+        assert!(commands[0].contains("Готово"));
+        assert_eq!(commands[1], "text Привет\nмир");
+        assert_eq!(commands[2], "home");
+    }
+    #[test]
+    fn abort_stops_subsequent_actions() {
+        let recipe = Scenario {
+            name: "Test".into(),
+            steps: vec![Step::Home, Step::Back],
+        };
+        let result = recipe.run(
+            "",
+            None,
+            || false,
+            |_, _, _| {},
+            |cmd| {
+                assert_eq!(cmd, "home");
+                Err("USB lost".into())
+            },
+        );
+        assert!(result.unwrap_err().to_string().contains("Шаг 1"));
+    }
+    #[test]
+    fn missing_file_prevents_all_steps() {
+        let recipe = Scenario {
+            name: "Test".into(),
+            steps: vec![Step::Home, Step::Share { package: None }],
+        };
+        assert!(recipe
+            .run(
+                "",
+                None,
+                || false,
+                |_, _, _| {},
+                |_| panic!("must not send")
+            )
+            .is_err());
+    }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "Передать видео в YouTube Shorts",
+  "steps": [
+    {
+      "op": "wake"
+    },
+    {
+      "op": "share",
+      "package": "com.google.android.youtube"
+    }
+  ]
+}

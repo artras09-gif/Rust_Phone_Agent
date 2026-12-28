@@ -1,0 +1,12 @@
+{
+  "name": "Передать видео в TikTok",
+  "steps": [
+    {
+      "op": "wake"
+    },
+    {
+      "op": "share",
+      "package": "com.zhiliaoapp.musically"
+    }
+  ]
+}

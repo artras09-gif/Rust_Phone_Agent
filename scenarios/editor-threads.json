@@ -1,0 +1,115 @@
+{
+  "name": "Threads • редактор",
+  "steps": [
+    {
+      "op": "wake"
+    },
+    {
+      "op": "share",
+      "package": "com.instagram.barcelona"
+    },
+    {
+      "op": "advance_editor",
+      "ready": [
+        {
+          "package": "com.instagram.barcelona",
+          "id": "new_thread_screen_composer"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "contains": "Start a thread"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "contains": "Начните ветку"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "contains": "Inicia un hilo"
+        }
+      ],
+      "next": [
+        {
+          "package": "com.instagram.barcelona",
+          "text": "Next"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "text": "Далее"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "text": "Siguiente"
+        }
+      ],
+      "timeout_ms": 14000,
+      "max_steps": 3
+    },
+    {
+      "op": "fill_field",
+      "selectors": [
+        {
+          "package": "com.instagram.barcelona",
+          "id": "new_thread_screen_composer"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "contains": "Start a thread"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "contains": "Начните ветку"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "contains": "Inicia un hilo"
+        }
+      ],
+      "field": "caption",
+      "timeout_ms": 8000
+    },
+    {
+      "op": "hide_keyboard"
+    },
+    {
+      "op": "publish_any",
+      "targets": [
+        {
+          "package": "com.instagram.barcelona",
+          "id": "new_thread_screen_post_button"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "text": "Post"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "text": "Опубликовать"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "text": "Publicar"
+        }
+      ],
+      "confirmations": [
+        {
+          "package": "com.instagram.barcelona",
+          "text": "Thread posted"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "text": "Your thread was posted"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "text": "Ветка опубликована"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "text": "Se publicó tu hilo"
+        }
+      ],
+      "timeout_ms": 90000
+    }
+  ]
+}

@@ -1,0 +1,227 @@
+package io.phonehub.usb
+
+import android.accessibilityservice.AccessibilityService
+import android.app.Activity
+import android.app.KeyguardManager
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
+import android.os.PowerManager
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.TextView
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.ArrayDeque
+
+class ScreenUi(private val service: Control) {
+    private fun power() = service.getSystemService(PowerManager::class.java)
+    private fun keyguard() = service.getSystemService(KeyguardManager::class.java)
+
+    fun state(): String = JSONObject()
+        .put("screen", power().isInteractive)
+        .put("locked", keyguard().isKeyguardLocked)
+        .put("package", service.rootInActiveWindow?.packageName?.toString() ?: "")
+        .toString()
+
+    fun wake() {
+        if (power().isInteractive) return
+        service.startActivity(Intent(service, WakeScreen::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+
+    private fun nodes(expectedPackage: String? = null): List<AccessibilityNodeInfo> {
+        check(power().isInteractive) { "Экран выключен" }
+        check(!keyguard().isKeyguardLocked) { "Телефон заблокирован" }
+        val root = service.rootInActiveWindow ?: return emptyList()
+        if (expectedPackage != null && root.packageName?.toString() != expectedPackage) {
+            return emptyList()
+        }
+        val result = ArrayList<AccessibilityNodeInfo>()
+        val pending = ArrayDeque<AccessibilityNodeInfo>()
+        pending.add(root)
+        while (pending.isNotEmpty() && result.size < 1000) {
+            val node = pending.removeFirst()
+            result.add(node)
+            for (i in 0 until node.childCount.coerceAtMost(100)) {
+                if (result.size + pending.size >= 1000) break
+                node.getChild(i)?.let(pending::addLast)
+            }
+        }
+        return result
+    }
+
+    private fun matches(selector: JSONObject): List<AccessibilityNodeInfo> {
+        val pkg = selector.getString("package")
+        val id = selector.optString("id")
+        val text = selector.optString("text")
+        val contains = selector.optString("contains")
+        val desc = selector.optString("description")
+        val substring = selector.optString("description_contains")
+        val cls = selector.optString("class_contains")
+        val checkClickable = selector.has("clickable")
+        require(pkg.isNotEmpty() && listOf(id,text,contains,desc,substring,cls).any { it.isNotBlank() })
+        return nodes(pkg).filter { node ->
+            val labelText=node.text?.toString().orEmpty()
+            val description=node.contentDescription?.toString().orEmpty()
+            val resourceId=node.viewIdResourceName.orEmpty()
+            node.isVisibleToUser && !node.isPassword && node.packageName?.toString() == pkg &&
+                (!checkClickable || selector.getBoolean("clickable")==node.isClickable) &&
+                (id.isEmpty() || resourceId==id || (!id.contains('/') && resourceId.substringAfterLast('/')==id)) &&
+                (text.isEmpty() || labelText.equals(text,true) || description.equals(text,true)) &&
+                (contains.isEmpty() || labelText.contains(contains,true) || description.contains(contains,true)) &&
+                (desc.isEmpty() || description.equals(desc,true)) &&
+                (substring.isEmpty() || description.contains(substring,true)) &&
+                (cls.isEmpty() || node.className?.toString()?.contains(cls,true)==true)
+        }
+    }
+
+    fun inspect(label: String, click: Boolean): Boolean {
+        val selector=JSONObject(label)
+        val pkg=selector.getString("package")
+        val matches=matches(selector)
+        if (!click) return matches.isNotEmpty()
+        check(matches.size == 1) { if (matches.isEmpty()) "Элемент не найден" else "Несколько подходящих элементов" }
+        var candidate: AccessibilityNodeInfo? = matches.single()
+        for (i in 0..5) {
+            val node = candidate ?: break
+            if (node.packageName?.toString() != pkg) break
+            if (node.isClickable && node.isEnabled && node.isVisibleToUser) {
+                check(node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) { "Нажатие отклонено" }
+                return true
+            }
+            candidate = node.parent
+        }
+        error("Элемент нельзя нажать")
+    }
+
+    fun fillEditor(request:JSONObject){
+        val selector=request.getJSONObject("selector")
+        val text=request.getString("value")
+        require(text.length<=8000)
+        val matching=matches(selector)
+        check(matching.size==1) { if(matching.isEmpty()) "Поле не найдено" else "Несколько полей подходят" }
+        val parent=matching.single()
+        val packageName=selector.getString("package")
+        val found=ArrayList<AccessibilityNodeInfo>()
+        val pending=ArrayDeque<AccessibilityNodeInfo>()
+        pending.add(parent)
+        var visited=0
+        while(pending.isNotEmpty() && visited++<100){
+            val node=pending.removeFirst()
+            if(node.packageName?.toString()!=packageName || !node.isVisibleToUser || node.isPassword) continue
+            if(node.isEditable && node.isEnabled) found.add(node)
+            else for(i in 0 until node.childCount.coerceAtMost(25)) node.getChild(i)?.let(pending::addLast)
+        }
+        check(found.size==1) { "Не найдено однозначное редактируемое поле" }
+        val input=found.single()
+        val bundle=Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,text)
+        }
+        check(input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,bundle)) { "Ввод не принят редактором" }
+        repeat(5) {
+            if(input.refresh() && input.text?.toString().orEmpty()==text)return
+            android.os.SystemClock.sleep(100)
+        }
+        error("Редактор не подтвердил введённый текст")
+    }
+
+
+    fun guardedFeed(args: JSONObject) {
+        val pkg = args.getString("package")
+        require(pkg in setOf("com.zhiliaoapp.musically", "com.google.android.youtube", "com.instagram.android"))
+        val action = args.getString("action")
+        require(action == "swipe" || action == "back")
+        val expectedId = args.optString("id")
+        val expectedText = args.optString("text").trim()
+        val expectedDescription = args.optString("description").trim()
+        require(listOf(expectedId, expectedText, expectedDescription).any { it.isNotEmpty() })
+        fun list(key: String): Set<String> {
+            val array = args.getJSONArray(key)
+            require(array.length() <= 100)
+            return (0 until array.length()).map { array.getString(it).lowercase(java.util.Locale.ROOT) }.toSet()
+        }
+        val denyIds = list("deny_ids")
+        val denyLabels = list("deny_labels")
+        val visible = nodes(pkg).filter { it.packageName?.toString() == pkg && it.isVisibleToUser && !it.isPassword }
+        check(visible.isNotEmpty()) { "Экран ленты больше недоступен" }
+        check(visible.none {
+            val resource = it.viewIdResourceName.orEmpty().substringAfterLast('/').lowercase(java.util.Locale.ROOT)
+            val text = it.text?.toString().orEmpty().trim().lowercase(java.util.Locale.ROOT)
+            val desc = it.contentDescription?.toString().orEmpty().trim().lowercase(java.util.Locale.ROOT)
+            resource in denyIds || text in denyLabels || desc in denyLabels
+        }) { "Поверх ленты открыт другой экран" }
+        check(visible.any {
+            it.isSelected == args.optBoolean("selected") &&
+                (expectedId.isEmpty() || it.viewIdResourceName == expectedId) &&
+                (expectedText.isEmpty() || it.text?.toString().orEmpty().take(250).trim() == expectedText) &&
+                (expectedDescription.isEmpty() || it.contentDescription?.toString().orEmpty().take(250).trim() == expectedDescription)
+        }) { "Последний признак ленты или панели изменился" }
+        check(power().isInteractive && !keyguard().isKeyguardLocked &&
+            service.rootInActiveWindow?.packageName?.toString() == pkg) { "Экран изменился перед действием" }
+        if (action == "swipe") {
+            swipeFeed(pkg)
+        } else {
+            check(service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
+        }
+    }
+
+
+    fun swipeFeed(pkg:String) {
+        require(pkg in setOf("com.zhiliaoapp.musically","com.google.android.youtube","com.instagram.android"))
+        check(power().isInteractive && !keyguard().isKeyguardLocked) { "Экран недоступен" }
+        check(service.rootInActiveWindow?.packageName?.toString()==pkg) { "Перед свайпом открыто другое приложение" }
+        service.gesture(listOf("swipe","5000","7800","5000","2600"))
+    }
+
+    fun tree(): String {
+        val output = JSONArray()
+        for (node in nodes()) {
+            if (!node.isVisibleToUser || node.isPassword) continue
+            val label = node.text?.toString().orEmpty().take(250)
+            val desc = node.contentDescription?.toString().orEmpty().take(250)
+            val id = node.viewIdResourceName.orEmpty()
+            if (label.isEmpty() && desc.isEmpty() && id.isEmpty()) continue
+            output.put(JSONObject()
+                .put("package", node.packageName?.toString().orEmpty())
+                .put("id", id).put("text", label).put("description", desc)
+                .put("clickable", node.isClickable).put("editable", node.isEditable).put("selected",node.isSelected))
+            if (output.length() >= 350) break
+        }
+        return output.toString()
+    }
+}
+
+class WakeScreen : Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setTurnScreenOn(true)
+        setContentView(android.view.View(this))
+    }
+    override fun onResume() {
+        super.onResume()
+        window.decorView.postDelayed({ finish() }, 500)
+    }
+}
+
+class UsbFixture : Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(36, 90, 36, 36)
+        }
+        val input = EditText(this).apply { hint = "Тестовое поле PhoneHub" }
+        val result = TextView(this).apply { text = "Ожидает теста" }
+        box.addView(input)
+        box.addView(Button(this).apply {
+            text = "Проверить ввод"
+            setOnClickListener { result.text = "Результат: " + input.text }
+        })
+        box.addView(result)
+        setContentView(box)
+        input.requestFocus()
+    }
+}

@@ -1,0 +1,190 @@
+package io.phonehub.usb
+
+import android.app.PendingIntent
+import android.content.Intent
+import android.hardware.usb.UsbAccessory
+import android.hardware.usb.UsbManager
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.util.Log
+import kotlin.concurrent.thread
+
+internal class AccessorySession(private val service: Control) {
+    companion object {
+        const val PERMISSION_CHANGED = "io.phonehub.usb.USB_PERMISSION_CHANGED"
+    }
+
+    private val usb: UsbManager get() = service.getSystemService(UsbManager::class.java)
+    private val handler = Handler(Looper.getMainLooper())
+    private var running = false
+    private var attached: UsbAccessory? = null
+    private var prompted: UsbAccessory? = null
+    private var current: Channel? = null
+    private var retryAt = 0L
+    private var failures = 0
+    private var monitorError: Class<out Exception>? = null
+    var status = "Ожидаю подключение ПК по USB"
+        private set
+
+    private class Channel {
+        @Volatile var lastTraffic = 0L
+        @Volatile var cancelled = false
+            private set
+        private var descriptor: ParcelFileDescriptor? = null
+
+        @Synchronized fun attach(fd: ParcelFileDescriptor): Boolean {
+            if (cancelled) {
+                fd.close()
+                return false
+            }
+            descriptor = fd
+            return true
+        }
+
+        @Synchronized fun close() {
+            cancelled = true
+            runCatching { descriptor?.close() }
+            descriptor = null
+        }
+    }
+
+    private val tick = Runnable { monitor() }
+
+    private fun accessory(): UsbAccessory? =
+        usb.accessoryList?.firstOrNull { it.manufacturer == "PhoneHub" && it.model == "PhoneHub USB" }
+
+    fun begin() {
+        if (running) return
+        running = true
+        monitor()
+    }
+
+    fun stop() {
+        running = false
+        handler.removeCallbacks(tick)
+        detached()
+    }
+
+    private fun detached() {
+        attached = null
+        prompted = null
+        retryAt = 0
+        failures = 0
+        current?.close()
+        status = "Ожидаю подключение ПК по USB"
+    }
+
+    fun requestFromForeground(): Boolean {
+        if (!running) return false
+        return try {
+            val candidate = accessory() ?: return false
+            if (!usb.hasPermission(candidate) && prompted != candidate) {
+                val reply = PendingIntent.getBroadcast(
+                    service, 0, Intent(PERMISSION_CHANGED).setPackage(service.packageName),
+                    PendingIntent.FLAG_IMMUTABLE
+                )
+                usb.requestPermission(candidate, reply)
+                prompted = candidate
+            }
+            true
+        } catch (error: RuntimeException) {
+            Log.w("PhoneHub", "USB permission request failed", error)
+            true
+        }
+    }
+
+    fun refresh() {
+        handler.removeCallbacks(tick)
+        monitor()
+    }
+
+    private fun monitor() {
+        if (!running) return
+        try {
+            updateConnection()
+            monitorError = null
+        } catch (error: RuntimeException) {
+            if (monitorError != error.javaClass) {
+                Log.w("PhoneHub", "USB monitor will retry", error)
+                monitorError = error.javaClass
+            }
+            status = "Служба включена. Повторяю проверку USB."
+        } finally {
+            if (running) handler.postDelayed(tick, 2000)
+        }
+    }
+
+    private fun updateConnection() {
+        val candidate = accessory()
+        if (candidate != attached) {
+            val pendingForCandidate = prompted == candidate
+            detached()
+            attached = candidate
+            if (pendingForCandidate) prompted = candidate
+        }
+
+        when {
+            candidate == null -> status = "Ожидаю подключение ПК по USB"
+            !usb.hasPermission(candidate) -> {
+                current?.close()
+                status = "Подтвердите доступ к USB в Android"
+            }
+            else -> supervise(candidate, SystemClock.elapsedRealtime())
+        }
+    }
+
+    private fun supervise(accessory: UsbAccessory, now: Long) {
+        val active = current
+        if (active == null) {
+            if (now >= retryAt) start(accessory)
+            return
+        }
+        if (active.cancelled) return
+        val last = active.lastTraffic
+        if (last == 0L) return
+        failures = 0
+        // A connected host can close its window or go idle without losing USB configuration.
+        // A blocking read can accept the next host; ending it prematurely can leave no reader.
+        status = if (now - last >= 60000) {
+            "USB-сеанс открыт. Ожидаю ПК."
+        } else {
+            "USB-сеанс на связи"
+        }
+    }
+
+    private fun start(accessory: UsbAccessory) {
+        val channel = Channel()
+        current = channel
+        status = if (failures == 0) "Открываю USB-сеанс" else "Восстанавливаю USB-сеанс"
+        thread(name = "PhoneHub AOA") {
+            try {
+                check(!channel.cancelled && usb.hasPermission(accessory))
+                val fd = usb.openAccessory(accessory) ?: error("Не удалось открыть интерфейс AOA")
+                if (channel.attach(fd)) {
+                    handler.post {
+                        if (current === channel && !channel.cancelled) status = "USB-сеанс открыт. Ожидаю ПК."
+                    }
+                    Session(service, UsbPackets(fd), { channel.cancelled }) {
+                        channel.lastTraffic = SystemClock.elapsedRealtime()
+                    }.run()
+                }
+            } catch (error: Exception) {
+                if (!channel.cancelled) Log.w("PhoneHub", "USB session ended", error)
+            } finally {
+                channel.close()
+                handler.post { finished(channel, accessory) }
+            }
+        }
+    }
+
+    private fun finished(channel: Channel, accessory: UsbAccessory) {
+        if (current !== channel) return
+        current = null
+        if (!running || attached != accessory) return
+        failures = if (channel.lastTraffic > 0) 1 else (failures + 1).coerceAtMost(5)
+        retryAt = SystemClock.elapsedRealtime() + (1000L shl (failures - 1))
+        status = "Повторное открытие USB-сеанса"
+    }
+}

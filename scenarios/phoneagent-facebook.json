@@ -1,0 +1,247 @@
+{
+  "name": "Facebook Reels • с главной",
+  "steps": [
+    {
+      "op": "wake"
+    },
+    {
+      "op": "open",
+      "package": "com.facebook.katana"
+    },
+    {
+      "op": "wait_for_app",
+      "package": "com.facebook.katana",
+      "timeout_ms": 6000
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.facebook.katana",
+          "description_contains": "Home, tab",
+          "clickable": true
+        },
+        {
+          "package": "com.facebook.katana",
+          "description_contains": "Главная, вкладка",
+          "clickable": true
+        }
+      ],
+      "action": "click_if_present",
+      "timeout_ms": 2500
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.facebook.katana",
+          "description_contains": "Create, Double tap",
+          "clickable": true
+        },
+        {
+          "package": "com.facebook.katana",
+          "description_contains": "Создать, ",
+          "clickable": true
+        }
+      ],
+      "action": "click",
+      "timeout_ms": 15000
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.facebook.katana",
+          "text": "Reel"
+        },
+        {
+          "package": "com.facebook.katana",
+          "text": "Видео Reels"
+        },
+        {
+          "package": "com.facebook.katana",
+          "text": "Reels"
+        }
+      ],
+      "action": "click",
+      "timeout_ms": 15000
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.facebook.katana",
+          "description_contains": "Create reel with Video"
+        },
+        {
+          "package": "com.facebook.katana",
+          "text": "Create reel"
+        },
+        {
+          "package": "com.facebook.katana",
+          "text": "Создать видео Reels"
+        }
+      ],
+      "action": "wait",
+      "timeout_ms": 30000
+    },
+    {
+      "op": "select_media",
+      "package": "com.facebook.katana",
+      "timeout_ms": 20000
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.facebook.katana",
+          "text": "Next"
+        },
+        {
+          "package": "com.facebook.katana",
+          "description": "Next"
+        },
+        {
+          "package": "com.facebook.katana",
+          "text": "Далее"
+        },
+        {
+          "package": "com.facebook.katana",
+          "description": "Далее"
+        },
+        {
+          "package": "com.facebook.katana",
+          "text": "Siguiente"
+        }
+      ],
+      "action": "click",
+      "timeout_ms": 8000
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.facebook.katana",
+          "description_contains": "Continue",
+          "clickable": true
+        },
+        {
+          "package": "com.facebook.katana",
+          "description_contains": "Продолжить",
+          "clickable": true
+        }
+      ],
+      "action": "click_if_present",
+      "timeout_ms": 4000
+    },
+    {
+      "op": "advance_editor",
+      "ready": [
+        {
+          "package": "com.facebook.katana",
+          "contains": "Describe your reel"
+        },
+        {
+          "package": "com.facebook.katana",
+          "contains": "Опишите видео"
+        },
+        {
+          "package": "com.facebook.katana",
+          "contains": "Describe tu reel"
+        }
+      ],
+      "next": [
+        {
+          "package": "com.facebook.katana",
+          "text": "Next"
+        },
+        {
+          "package": "com.facebook.katana",
+          "text": "Далее"
+        },
+        {
+          "package": "com.facebook.katana",
+          "text": "Siguiente"
+        }
+      ],
+      "timeout_ms": 14000,
+      "max_steps": 3
+    },
+    {
+      "op": "fill_field",
+      "selectors": [
+        {
+          "package": "com.facebook.katana",
+          "contains": "Describe your reel"
+        },
+        {
+          "package": "com.facebook.katana",
+          "contains": "Опишите видео"
+        },
+        {
+          "package": "com.facebook.katana",
+          "contains": "Describe tu reel"
+        }
+      ],
+      "field": "caption",
+      "timeout_ms": 8000
+    },
+    {
+      "op": "hide_keyboard"
+    },
+    {
+      "op": "publish_any",
+      "targets": [
+        {
+          "package": "com.facebook.katana",
+          "text": "Share now"
+        },
+        {
+          "package": "com.facebook.katana",
+          "text": "Поделиться сейчас"
+        },
+        {
+          "package": "com.facebook.katana",
+          "text": "Compartir ahora"
+        },
+        {
+          "package": "com.facebook.katana",
+          "description": "Share now",
+          "clickable": true
+        },
+        {
+          "package": "com.facebook.katana",
+          "description": "Поделиться сейчас",
+          "clickable": true
+        },
+        {
+          "package": "com.facebook.katana",
+          "description": "Share now"
+        },
+        {
+          "package": "com.facebook.katana",
+          "description": "Поделиться сейчас"
+        }
+      ],
+      "confirmations": [
+        {
+          "package": "com.facebook.katana",
+          "text": "Your reel was shared"
+        },
+        {
+          "package": "com.facebook.katana",
+          "text": "Reel published"
+        },
+        {
+          "package": "com.facebook.katana",
+          "text": "Видео Reels опубликовано"
+        },
+        {
+          "package": "com.facebook.katana",
+          "text": "Se publicó tu reel"
+        }
+      ],
+      "timeout_ms": 90000
+    }
+  ]
+}

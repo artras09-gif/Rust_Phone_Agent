@@ -1,0 +1,103 @@
+{
+  "name": "Facebook Reels • редактор",
+  "steps": [
+    {
+      "op": "wake"
+    },
+    {
+      "op": "share",
+      "package": "com.facebook.katana"
+    },
+    {
+      "op": "advance_editor",
+      "ready": [
+        {
+          "package": "com.facebook.katana",
+          "contains": "Describe your reel"
+        },
+        {
+          "package": "com.facebook.katana",
+          "contains": "Опишите видео"
+        },
+        {
+          "package": "com.facebook.katana",
+          "contains": "Describe tu reel"
+        }
+      ],
+      "next": [
+        {
+          "package": "com.facebook.katana",
+          "text": "Next"
+        },
+        {
+          "package": "com.facebook.katana",
+          "text": "Далее"
+        },
+        {
+          "package": "com.facebook.katana",
+          "text": "Siguiente"
+        }
+      ],
+      "timeout_ms": 14000,
+      "max_steps": 3
+    },
+    {
+      "op": "fill_field",
+      "selectors": [
+        {
+          "package": "com.facebook.katana",
+          "contains": "Describe your reel"
+        },
+        {
+          "package": "com.facebook.katana",
+          "contains": "Опишите видео"
+        },
+        {
+          "package": "com.facebook.katana",
+          "contains": "Describe tu reel"
+        }
+      ],
+      "field": "caption",
+      "timeout_ms": 8000
+    },
+    {
+      "op": "hide_keyboard"
+    },
+    {
+      "op": "publish_any",
+      "targets": [
+        {
+          "package": "com.facebook.katana",
+          "text": "Share now"
+        },
+        {
+          "package": "com.facebook.katana",
+          "text": "Поделиться сейчас"
+        },
+        {
+          "package": "com.facebook.katana",
+          "text": "Compartir ahora"
+        }
+      ],
+      "confirmations": [
+        {
+          "package": "com.facebook.katana",
+          "text": "Your reel was shared"
+        },
+        {
+          "package": "com.facebook.katana",
+          "text": "Reel published"
+        },
+        {
+          "package": "com.facebook.katana",
+          "text": "Видео Reels опубликовано"
+        },
+        {
+          "package": "com.facebook.katana",
+          "text": "Se publicó tu reel"
+        }
+      ],
+      "timeout_ms": 90000
+    }
+  ]
+}

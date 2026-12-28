@@ -1,0 +1,2231 @@
+#![windows_subsystem = "windows"]
+mod analytics;
+mod api;
+mod backup;
+mod bot;
+mod bot_fleet;
+mod bot_post;
+mod calendar;
+mod digest;
+mod feed;
+mod inbox;
+mod jobs;
+mod journal;
+mod legacy;
+mod library;
+mod mdm;
+mod mdm_ui;
+mod media;
+mod network;
+mod posting;
+mod postspec;
+mod prefs;
+mod receipts;
+mod scenario;
+mod shelf;
+mod ui;
+mod usb;
+mod watch;
+use eframe::egui::{self};
+use jobs::{Job, Status};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
+use ui::Page;
+use usb::{Capabilities, Event, Phone};
+#[derive(serde::Deserialize)]
+struct RemoteFile {
+    name: String,
+    size: u64,
+}
+struct Row {
+    phone: Phone,
+    network: network::Network,
+    via_network: bool,
+    selected: bool,
+    present: bool,
+    vision: api::VisionSlot,
+    ready: bool,
+    status: String,
+    model: String,
+    identity: Option<String>,
+    capabilities: Capabilities,
+    health: usb::SessionHealth,
+    projected_frame: bool,
+    projection_active: bool,
+    next_capture_check: Option<Instant>,
+    generation: Arc<AtomicU64>,
+    diagnostic: Option<(String, String)>,
+    remote_files: Vec<RemoteFile>,
+    phone_links: Option<Vec<library::PhoneLink>>,
+    shot_pending: bool,
+    retry_at: Option<Instant>,
+    pipe: Option<(SyncSender<String>, Receiver<Event>)>,
+    frame: Option<(egui::TextureHandle, Vec<u8>)>,
+}
+impl Row {
+    fn new(phone: Phone) -> Self {
+        Self {
+            phone,
+            network: network::Network::default(),
+            via_network: false,
+            selected: false,
+            present: true,
+            vision: api::VisionSlot::default(),
+            ready: false,
+            status: "Ожидает подключения".into(),
+            model: String::new(),
+            identity: None,
+            capabilities: Capabilities::default(),
+            health: usb::SessionHealth::default(),
+            projected_frame: false,
+            projection_active: false,
+            next_capture_check: None,
+            generation: Arc::new(AtomicU64::new(0)),
+            diagnostic: None,
+            remote_files: Vec::new(),
+            phone_links: None,
+            shot_pending: false,
+            retry_at: None,
+            pipe: None,
+            frame: None,
+        }
+    }
+    fn connect(&mut self) {
+        let (tx, rx) = mpsc::sync_channel(8);
+        let (out, events) = mpsc::channel();
+        let p = self.phone.clone();
+        let generation = self.generation.clone();
+        let vision = self.vision.clone();
+        let network = self.network.clone();
+        self.capabilities = Capabilities::default();
+        self.projection_active = false;
+        self.status = "Подключение…".into();
+        self.retry_at = Some(Instant::now() + Duration::from_secs(8));
+        self.ready = false;
+        self.pipe = Some((tx, events));
+        std::thread::Builder::new()
+            .name(p.key.clone())
+            .spawn(move || {
+                if let Err(e) = usb::worker(p, rx, out.clone(), generation, vision, network) {
+                    out.send(Event::Message(format!("Ошибка • {e}"))).ok();
+                }
+            })
+            .unwrap();
+    }
+    fn update(&mut self, ctx: &egui::Context, jobs: &mut Vec<Job>) -> bool {
+        let mut changed = false;
+        if let Some((_, rx)) = &self.pipe {
+            loop {
+                match rx.try_recv() {
+                    Ok(Event::Heartbeat(latency)) => self.health.ping(latency, Instant::now()),
+                    Ok(Event::Recovering) => {
+                        self.health.lost(Instant::now());
+                        self.ready = false;
+                        self.status = "Восстановление связи…".into();
+                    }
+                    Ok(Event::Ready(model, identity, capabilities, via_network)) => {
+                        self.via_network = via_network;
+                        if self.identity.is_some() && self.identity != identity {
+                            self.health = usb::SessionHealth::default();
+                        }
+                        self.health.connected(Instant::now());
+                        self.model = model;
+                        self.identity = identity;
+                        self.capabilities = capabilities;
+                        self.ready = true;
+                        self.status = "На связи".into();
+                    }
+                    Ok(Event::Diagnostic(kind, data)) => {
+                        if kind == "capture_status" {
+                            self.projection_active =
+                                serde_json::from_str::<serde_json::Value>(&data)
+                                    .is_ok_and(|state| state["mode"] == "preview");
+                        }
+                        if kind == "files" {
+                            self.remote_files = serde_json::from_str(&data).unwrap_or_default();
+                        }
+                        if kind == "links" {
+                            self.phone_links = serde_json::from_str(&data).ok();
+                        } else {
+                            self.diagnostic = Some((kind, data));
+                        }
+                    }
+                    Ok(Event::Progress(text)) => {
+                        self.status = text;
+                    }
+                    Ok(Event::Message(s)) => {
+                        self.status = s;
+                        self.shot_pending = false;
+                    }
+                    Ok(Event::FeedReport(id, report)) => {
+                        if let Some(job) = jobs.get_mut(id) {
+                            job.feed_report = Some(report);
+                            changed = true;
+                        }
+                    }
+                    Ok(Event::Analytics(id, snapshot)) => {
+                        if let Some(job) = jobs.get_mut(id) {
+                            job.snapshot = Some(snapshot);
+                            changed = true;
+                        }
+                    }
+                    Ok(Event::JobDeferred(id)) => {
+                        changed |= jobs::defer(jobs, id);
+                    }
+                    Ok(Event::Job(id, success, detail)) => {
+                        let time = jobs::now();
+                        if let Some(job) = jobs.get_mut(id) {
+                            if job.status == Status::Running {
+                                job.result = Some(posting::ResultInfo {
+                                    at: time,
+                                    text: detail,
+                                });
+                            }
+                        }
+                        changed |= jobs::complete(jobs, id, success, time);
+                    }
+                    Ok(Event::Screen(img, bytes, projected)) => {
+                        self.projected_frame = projected;
+                        self.frame = Some((
+                            ctx.load_texture(&self.phone.key, img, Default::default()),
+                            bytes,
+                        ))
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(_) => {
+                        self.health.lost(Instant::now());
+                        self.pipe = None;
+                        self.ready = false;
+                        self.shot_pending = false;
+                        break;
+                    }
+                }
+            }
+        }
+        changed
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum CalendarKind {
+    Queue,
+    #[default]
+    Feed,
+    Analytics,
+}
+
+#[derive(Default)]
+struct Hub {
+    rows: Vec<Row>,
+    network: network::Network,
+    network_address: String,
+    network_notice: String,
+    mdm: mdm_ui::Panel,
+    stats_targets: [bool; 5],
+    stats_open: bool,
+    stats_by_post: bool,
+    stats_posts: std::collections::BTreeMap<posting::Platform, String>,
+    stats_accounts: std::collections::BTreeMap<posting::Platform, String>,
+    stats_days: u64,
+    stats_export: String,
+    stats_evidence: Option<(egui::TextureHandle, std::path::PathBuf)>,
+    library: Vec<library::Link>,
+    library_available: bool,
+    link_address: String,
+    link_note: String,
+    link_filter: String,
+    posting_targets: [bool; 5],
+    youtube_audience: Option<bool>,
+    posting_pending: Option<Receiver<Result<Vec<Job>, String>>>,
+    watch_edit: watch::Rule,
+    watch_identity: Option<String>,
+    watch_status: std::collections::BTreeMap<String, String>,
+    watch_scanner: watch::Scanner,
+    watch_pending: Option<Receiver<watch::Report>>,
+    last_watch_check: Option<Instant>,
+    feed_platform: feed::Platform,
+    feed_minutes: u32,
+    feed_lock_after: bool,
+    feed_open_app: bool,
+    feed_recover: bool,
+    feed_vision: bool,
+    vision: api::VisionSlot,
+    calendar_kind: CalendarKind,
+    feed_edit: feed::Interests,
+    feed_editor_device: Option<String>,
+    api_url: String,
+    api_model: String,
+    api_key: String,
+    api_result: String,
+    api_receiver: Option<Receiver<Result<String, String>>>,
+    inboxes: std::collections::BTreeMap<String, bot_fleet::Session>,
+    bot_book: Option<bot_fleet::Book>,
+    inbox_selected: Option<String>,
+    inbox_token: String,
+    inbox_chat: String,
+    inbox_owner: String,
+    inbox_topic_video: String,
+    inbox_topic_links: String,
+    inbox_topic_commands: String,
+    inbox_topic_notices: String,
+    inbox_topic_stock: String,
+    inbox_topic_archive: String,
+    inbox_digest_times: String,
+    inbox_digest_topic: String,
+    inbox_origin: Option<bot_fleet::Origin>,
+    inbox_config: bot::Settings,
+    inbox_status: String,
+    page: Page,
+    profile_current: String,
+    profile_next: String,
+    profile_selected: String,
+    backup_folder: String,
+    backup_notice: String,
+    backup_profiles: Vec<backup::Profile>,
+    backup_pending: Option<Receiver<Result<backup::Output, String>>>,
+    preferences: prefs::Preferences,
+    fleet_filter: String,
+    fleet_group: String,
+    alias_edit: String,
+    group_edit: String,
+    editing_identity: Option<String>,
+    rules: Vec<calendar::Rule>,
+    calendar_available: bool,
+    plan_days: [bool; 7],
+    plan_time: String,
+    plan_name: String,
+    last_plan_check: Option<Instant>,
+    path: String,
+    notice: String,
+    focus: usize,
+    drag: Option<String>,
+    live: bool,
+    last_shot: Option<Instant>,
+    last_scan: Option<Instant>,
+    command_text: String,
+    jobs: Vec<Job>,
+    jobs_available: bool,
+    scenario_path: String,
+    queue_scenario: bool,
+    scenario_editor: String,
+    route_platform: Option<posting::Platform>,
+    legacy_path: String,
+    legacy_book: Option<legacy::LegacyBook>,
+    import_report: String,
+    export_path: String,
+    caption: String,
+    date_time: String,
+    delay_minutes: u32,
+    repeat_minutes: u32,
+    log: std::collections::VecDeque<String>,
+    log_filter: String,
+    auto_connect: bool,
+}
+impl Hub {
+    fn log_notice(&mut self, kind: &str, port: &str, message: &str) {
+        let line = journal::add(kind, port, message)
+            .unwrap_or_else(|_| format!("{kind} · {port} · {message}"));
+        if self.log.len() >= 200 {
+            self.log.pop_front();
+        }
+        self.log.push_back(line);
+    }
+
+    fn refresh(&mut self) {
+        match usb::scan() {
+            Ok(phones) => {
+                let phones = usb::with_network(phones, &self.network);
+                let focused = self.rows.get(self.focus).map(|row| row.phone.key.clone());
+                let previous = self
+                    .rows
+                    .iter()
+                    .filter(|row| row.present)
+                    .map(|row| (row.phone.key.clone(), row.phone.aoa))
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                for phone in &phones {
+                    match previous.get(&phone.key) {
+                        None => self.log_notice(
+                            "USB найден",
+                            &phone.key,
+                            if phone.aoa {
+                                "Интерфейс AOA"
+                            } else {
+                                "Начальный режим"
+                            },
+                        ),
+                        Some(old) if *old != phone.aoa => self.log_notice(
+                            "USB сменил режим",
+                            &phone.key,
+                            if phone.aoa {
+                                "Интерфейс AOA"
+                            } else {
+                                "Начальный режим"
+                            },
+                        ),
+                        _ => {}
+                    }
+                }
+                for key in previous.keys() {
+                    if !phones.iter().any(|phone| phone.key == *key) {
+                        self.log_notice("USB исчез", key, "Устройство пропало из опроса USB");
+                    }
+                }
+                let mut old = std::mem::take(&mut self.rows);
+                self.rows = phones
+                    .into_iter()
+                    .map(|p| {
+                        if let Some(i) = old.iter().position(|r| r.phone.key == p.key) {
+                            let mut r = old.remove(i);
+                            if r.phone.aoa != p.aoa && p.paired.is_none() {
+                                r.pipe = None;
+                                r.ready = false;
+                                r.frame = None;
+                                r.status = "Готов к подключению".into();
+                            }
+                            if r.ready && !r.present {
+                                r.status = "На связи".into();
+                            }
+                            r.present = true;
+                            r.phone = p;
+                            r
+                        } else {
+                            let mut row = Row::new(p);
+                            row.vision = self.vision.clone();
+                            row.network = self.network.clone();
+                            row
+                        }
+                    })
+                    .collect();
+                self.rows.extend(old.into_iter().filter_map(|mut row| {
+                    if row.phone.aoa && row.pipe.is_some() {
+                        row.present = false;
+                        row.status = "USB временно недоступен. Восстанавливаю связь".into();
+                        Some(row)
+                    } else {
+                        None
+                    }
+                }));
+                self.focus = self
+                    .rows
+                    .iter()
+                    .position(|row| Some(&row.phone.key) == focused.as_ref())
+                    .unwrap_or_default();
+                self.notice = format!("Найдено устройств • {}", self.rows.len());
+            }
+            Err(e) => self.notice = e.to_string(),
+        }
+    }
+    fn send(&mut self, cmd: String) {
+        let mut count = 0;
+        let busy = self
+            .jobs
+            .iter()
+            .filter(|j| j.status == Status::Running && j.feed.is_some())
+            .map(|job| job.phone.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        for r in &mut self.rows {
+            if r.selected
+                && r.ready
+                && r.present
+                && !r.identity.as_deref().is_some_and(|id| busy.contains(id))
+            {
+                if let Some((tx, _)) = &r.pipe {
+                    if tx.try_send(cmd.clone()).is_ok() {
+                        count += 1;
+                        r.status = "В очереди".into()
+                    } else {
+                        r.status = "Очередь занята".into()
+                    }
+                }
+            }
+        }
+        self.notice = format!("Команда в очереди • {count} устройств");
+    }
+    fn save_jobs(&mut self) -> bool {
+        if let Err(e) = jobs::save(&self.jobs) {
+            self.notice = format!("Очередь не сохранена • {e}");
+            false
+        } else {
+            true
+        }
+    }
+    fn templates(&self, at: u64) -> Result<Vec<Job>, String> {
+        let path = self.path.trim_matches('"');
+        let source = self.scenario_path.trim();
+        let scenario = if source.is_empty() {
+            None
+        } else {
+            let loaded = if source == "@editor" {
+                serde_json::from_str::<scenario::Scenario>(&self.scenario_editor)
+                    .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })
+                    .and_then(|value| {
+                        value.validate()?;
+                        Ok(value)
+                    })
+            } else {
+                scenario::load_ref(source)
+            };
+            match loaded {
+                Ok(value) if !value.needs_review() => Some(value),
+                Ok(_) => return Err("Замените неперенесённые шаги review перед запуском".into()),
+                Err(e) => return Err(format!("Ошибка сценария • {e}")),
+            }
+        };
+        let requires_file = scenario.as_ref().is_none_or(|value| value.needs_file());
+        if (requires_file || !path.is_empty()) && !std::path::Path::new(path).is_file() {
+            return Err("Укажите существующий файл на ПК".into());
+        }
+        let mut templates = Vec::new();
+        let extended = scenario
+            .as_ref()
+            .is_some_and(|script| script.needs_extended_agent());
+        for row in self.rows.iter().filter(|row| {
+            row.selected
+                && row.ready
+                && (!extended || row.capabilities.selectors_v2)
+                && (!scenario
+                    .as_ref()
+                    .is_some_and(|script| script.needs_editor_agent())
+                    || row.capabilities.editor)
+        }) {
+            if let Some(phone) = row
+                .identity
+                .as_ref()
+                .filter(|_| scenario.is_none() || row.capabilities.scenarios)
+            {
+                templates.push(Job {
+                    phone: phone.clone(),
+                    model: row.model.clone(),
+                    path: path.into(),
+                    at,
+                    status: Status::Waiting,
+                    scenario: scenario.clone(),
+                    caption: self.caption.clone(),
+                    repeat_minutes: self.repeat_minutes,
+                    rule_id: None,
+                    feed: None,
+                    feed_report: None,
+                    publication: None,
+                    result: None,
+                    analytics: None,
+                    snapshot: None,
+                });
+            }
+        }
+        if templates.is_empty() {
+            return Err(if extended {
+                "Выберите подключённый телефон с APK 0.5"
+            } else if scenario.is_some() {
+                "Выберите подключённый телефон с APK 0.3"
+            } else {
+                "Выберите подключённый телефон с APK 0.2"
+            }
+            .into());
+        }
+        Ok(templates)
+    }
+
+    fn enqueue(&mut self) -> bool {
+        let templates = jobs::schedule_time(&self.date_time, self.delay_minutes)
+            .and_then(|at| self.templates(at));
+        match templates {
+            Ok(tasks) => {
+                let start = self.jobs.len();
+                let count = tasks.len();
+                self.jobs.extend(tasks);
+                if self.save_jobs() {
+                    self.notice = format!("В очередь добавлено: {count}");
+                    return true;
+                } else {
+                    self.jobs.truncate(start);
+                }
+            }
+            Err(error) => self.notice = error,
+        }
+        false
+    }
+
+    fn queue_publication(&mut self) {
+        if !self.jobs_available || self.posting_pending.is_some() {
+            return;
+        }
+        let result = (|| -> Result<Vec<Job>, String> {
+            let path = std::path::Path::new(self.path.trim().trim_matches('"'))
+                .canonicalize()
+                .map_err(|_| "Укажите доступный видеофайл на ПК")?;
+            if !path.is_file() {
+                return Err("Укажите доступный видеофайл на ПК".into());
+            }
+            let valid = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ["mp4", "mov", "mkv", "webm", "m4v"]
+                        .iter()
+                        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+                });
+            if !valid {
+                return Err("Поддерживаются MP4, MOV, MKV, WebM и M4V".into());
+            }
+            let at = jobs::schedule_time(&self.date_time, self.delay_minutes)?;
+            let manual_start = self.date_time.trim().is_empty() && self.delay_minutes == 0;
+            let mode = posting::Mode::Publish;
+
+            let origin = self
+                .inbox_origin
+                .as_ref()
+                .filter(|origin| origin.path.canonicalize().ok().as_ref() == Some(&path));
+            let telegram = origin.and_then(|origin| {
+                let settings = &self.inboxes.get(&origin.bot)?.settings;
+                if settings.phone != origin.phone {
+                    return None;
+                }
+                let source = origin.source.as_ref()?;
+                let destination = settings.archive_topic?;
+                let tag = posting::TelegramArchive {
+                    source: source.clone(),
+                    destination,
+                    platforms: posting::PLATFORMS
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .filter_map(|(index, platform)| {
+                            self.posting_targets[index].then_some(platform)
+                        })
+                        .collect(),
+                    remove_source: settings.archive_delete,
+                };
+                shelf::permits(settings, &tag).then_some(tag)
+            });
+
+            let mut result = Vec::new();
+            for (index, platform) in posting::PLATFORMS.iter().copied().enumerate() {
+                if !self.posting_targets[index] {
+                    continue;
+                }
+                let (name, _, _) = platform.detail();
+                let route_name = self
+                    .preferences
+                    .routes
+                    .get(&platform)
+                    .map_or(platform.default_route(), String::as_str);
+                let mut route =
+                    scenario::load_ref(route_name).map_err(|e| format!("{name} • {e}"))?;
+                for step in &mut route.steps {
+                    if let scenario::Step::SetAudience { choice, .. } = step {
+                        if self.youtube_audience.is_some() {
+                            *choice = self.youtube_audience;
+                        }
+                    }
+                }
+                posting::validate_route(&route, platform, mode)
+                    .map_err(|e| format!("{name} • {e}"))?;
+                let caption = &self.caption;
+                if caption.len() > 8000 {
+                    return Err(format!("{name} • Описание слишком длинное"));
+                }
+                let mut selected = 0;
+                for row in self
+                    .rows
+                    .iter()
+                    .filter(|row| row.selected && row.ready && row.capabilities.scenarios)
+                {
+                    if (route.needs_extended_agent() && !row.capabilities.selectors_v2)
+                        || (route.needs_editor_agent() && !row.capabilities.editor)
+                    {
+                        continue;
+                    }
+                    let Some(phone) = row.identity.clone() else {
+                        continue;
+                    };
+                    if origin
+                        .and_then(|origin| origin.phone.as_deref())
+                        .is_some_and(|assigned| assigned != phone)
+                    {
+                        return Err("Для материала из Telegram выберите привязанный телефон".into());
+                    }
+                    selected += 1;
+                    result.push(Job {
+                        phone,
+                        model: row.model.clone(),
+                        path: path.display().to_string(),
+                        at,
+                        status: Status::Waiting,
+                        scenario: Some(route.clone()),
+                        caption: caption.clone(),
+                        repeat_minutes: 0,
+                        rule_id: None,
+                        feed: None,
+                        feed_report: None,
+                        publication: Some(posting::Plan {
+                            platform,
+                            mode,
+                            fingerprint: String::new(),
+                            size: 0,
+                            manual_start,
+                            telegram: telegram.clone(),
+                            telegram_request: None,
+                        }),
+                        result: None,
+                        analytics: None,
+                        snapshot: None,
+                    });
+                }
+                if selected == 0 {
+                    return Err(format!(
+                        "{name} • Выберите телефон с подходящей версией APK"
+                    ));
+                }
+            }
+            if result.is_empty() {
+                return Err("Выберите хотя бы одну площадку".into());
+            }
+            Ok(result)
+        })();
+        match result {
+            Ok(mut tasks) => {
+                let (tx, rx) = mpsc::channel();
+                self.posting_pending = Some(rx);
+                self.notice = "Проверяю видео и очередь…".into();
+                std::thread::spawn(move || {
+                    let path = std::path::Path::new(&tasks[0].path);
+                    let result = posting::fingerprint(path, || false)
+                        .map_err(|e| e.to_string())
+                        .and_then(|(hash, size)| {
+                            for task in &mut tasks {
+                                if let Some(plan) = &mut task.publication {
+                                    if plan
+                                        .telegram
+                                        .as_ref()
+                                        .is_some_and(|tag| tag.source.fingerprint != hash)
+                                    {
+                                        return Err(
+                                            "Содержимое видео из Telegram изменилось".into()
+                                        );
+                                    }
+                                    plan.fingerprint = hash.clone();
+                                    plan.size = size;
+                                }
+                            }
+                            Ok(tasks)
+                        });
+                    let _ = tx.send(result);
+                });
+            }
+            Err(error) => self.notice = error,
+        }
+    }
+
+    fn first_publication_ready(&self) -> bool {
+        self.jobs_available
+            && !self.preferences.queue_paused
+            && self
+                .rows
+                .get(self.focus)
+                .filter(|row| row.ready)
+                .and_then(|row| row.identity.as_deref())
+                .is_some_and(|phone| {
+                    !self
+                        .jobs
+                        .iter()
+                        .any(|job| job.phone == phone && job.status == Status::Running)
+                        && self
+                            .jobs
+                            .iter()
+                            .any(|job| job.phone == phone && posting::awaits_start(job))
+                        && !self.preferences.paused_phones.contains(phone)
+                })
+    }
+
+    fn publish_first(&mut self) {
+        if !self.first_publication_ready() {
+            return;
+        }
+        let Some(phone) = self
+            .rows
+            .get(self.focus)
+            .and_then(|row| row.identity.as_deref())
+        else {
+            return;
+        };
+        let mut next = self.jobs.clone();
+        let count = posting::release_first(&mut next, phone, jobs::now());
+        match jobs::save(&next) {
+            Ok(()) => {
+                self.jobs = next;
+                self.notice = format!("Запуск публикации · площадок {count}");
+            }
+            Err(error) => self.notice = format!("Не удалось сохранить очередь • {error}"),
+        }
+    }
+
+    fn harvest_links(&mut self) {
+        if !self.library_available {
+            return;
+        }
+        let mut batch = Vec::new();
+        for row in &mut self.rows {
+            if let Some(items) = row.phone_links.take() {
+                batch.push((row.phone.key.clone(), row.model.clone(), items));
+            }
+        }
+        if batch.is_empty() {
+            return;
+        }
+        let mut items = self.library.clone();
+        let mut changed = false;
+        for (_, source, links) in &batch {
+            for link in links {
+                changed |= library::insert(
+                    &mut items,
+                    &link.address,
+                    &link.note,
+                    &format!("Телефон {source}"),
+                    jobs::now(),
+                )
+                .unwrap_or_default();
+            }
+        }
+        if changed {
+            if let Err(e) = library::save(&items) {
+                self.notice = format!("Подборка не сохранена • {e}");
+                return;
+            }
+            self.library = items;
+        }
+        for (port, _, links) in batch {
+            let ids = links
+                .iter()
+                .filter(|link| {
+                    link.id.len() == 36
+                        && link
+                            .id
+                            .bytes()
+                            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+                })
+                .map(|link| link.id.as_str())
+                .collect::<Vec<_>>();
+            if !ids.is_empty() {
+                if let Some((tx, _)) = self
+                    .rows
+                    .iter()
+                    .find(|row| row.phone.key == port)
+                    .and_then(|row| row.pipe.as_ref())
+                {
+                    if let Ok(value) = serde_json::to_string(&ids) {
+                        let _ = tx.try_send(format!("ack_links {value}"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn harvest_telegram_links(&mut self, received: &[inbox::Item]) {
+        if !self.library_available {
+            return;
+        }
+        let mut items = self.library.clone();
+        let mut changed = false;
+        for item in received {
+            if let Some(link) = &item.link {
+                changed |= library::insert(&mut items, link, &item.caption, "Telegram", item.date)
+                    .unwrap_or_default();
+            }
+        }
+        if changed {
+            match library::save(&items) {
+                Ok(()) => self.library = items,
+                Err(e) => self.notice = format!("Подборка Telegram не сохранена • {e}"),
+            }
+        }
+    }
+
+    fn set_queue_pause(&mut self, paused: bool) {
+        let previous = self.preferences.queue_paused;
+        self.preferences.queue_paused = paused;
+        if let Err(error) = prefs::write("preferences.json", &self.preferences) {
+            self.preferences.queue_paused = previous || paused;
+            self.notice = format!("Не удалось сохранить состояние очереди • {error}");
+        }
+    }
+
+    fn refresh_profiles(&mut self) {
+        let base = prefs::app_root();
+        self.backup_profiles = match base
+            .as_ref()
+            .map_err(|error| error.to_string())
+            .and_then(|path| backup::profiles(path).map_err(|error| error.to_string()))
+        {
+            Ok(profiles) => profiles,
+            Err(error) => {
+                self.backup_notice = format!("Профили недоступны • {error}");
+                Vec::new()
+            }
+        };
+        self.profile_next = base
+            .and_then(|path| prefs::next_profile(&path))
+            .unwrap_or_default();
+    }
+
+    fn run_backup(&mut self, restore: bool) {
+        if self.backup_pending.is_some() {
+            return;
+        }
+        let folder = std::path::PathBuf::from(self.backup_folder.trim().trim_matches('"'));
+        if !folder.is_absolute() || !folder.is_dir() {
+            self.backup_notice = "Укажите полный путь к существующей папке".into();
+            return;
+        }
+        if !restore && !(self.jobs_available && self.library_available && self.calendar_available) {
+            self.backup_notice =
+                "Сначала исправьте ошибку чтения очереди, расписания или ссылок".into();
+            return;
+        }
+        let data = (!restore).then(|| backup::Data::from_hub(self));
+        let root = if restore {
+            prefs::app_root()
+        } else {
+            prefs::data_path(".")
+        };
+        let root = match root {
+            Ok(root) => root,
+            Err(error) => {
+                self.backup_notice = error.to_string();
+                return;
+            }
+        };
+        let (sender, receiver) = mpsc::channel();
+        self.backup_pending = Some(receiver);
+        self.backup_notice = "Проверяю и копирую файлы…".into();
+        std::thread::spawn(move || {
+            let result = if let Some(data) = data {
+                backup::create(&folder, &root, data).map(backup::Output::Created)
+            } else {
+                backup::restore(&folder, &root)
+                    .map(|(profile, report)| backup::Output::Restored(profile, report))
+            };
+            let _ = sender.send(result.map_err(|error| error.to_string()));
+        });
+    }
+
+    fn poll_backup(&mut self) {
+        let Some(receiver) = &self.backup_pending else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Disconnected) => Err("Операция прервалась".into()),
+            Err(mpsc::TryRecvError::Empty) => return,
+        };
+        self.backup_pending = None;
+        self.backup_notice = match result {
+            Ok(backup::Output::Created(info)) => {
+                format!(
+                    "Копия сохранена • {} · файлов {}, отсутствовало {}",
+                    info.folder.display(),
+                    info.files,
+                    info.missing
+                )
+            }
+            Ok(backup::Output::Restored(profile, info)) => {
+                self.refresh_profiles();
+                self.profile_selected = profile.id;
+                format!("Профиль подготовлен • файлов {}, отсутствовало {}. Выберите его для следующего запуска.", info.files, info.missing)
+            }
+            Err(error) => format!("Операция не завершена • {error}"),
+        };
+    }
+
+    fn set_next_profile(&mut self) {
+        let id = self.profile_selected.clone();
+        let result = prefs::app_root().and_then(|root| prefs::choose_profile(&root, &id));
+        self.backup_notice = match result {
+            Ok(()) => {
+                self.profile_next = id;
+                "Профиль выбран. Он откроется при следующем запуске PhoneHub.".into()
+            }
+            Err(error) => format!("Профиль не выбран • {error}"),
+        };
+    }
+
+    fn save_watch_rule(&mut self, phone: &str, rule: watch::Rule) -> Result<(), String> {
+        if rule.enabled {
+            let path = std::path::Path::new(&rule.folder);
+            if !path.is_absolute() || !path.is_dir() {
+                return Err("Укажите полный путь к существующей папке".into());
+            }
+            if rule.targets.is_empty() {
+                return Err("Выберите площадки для видео с обычной подписью".into());
+            }
+            let managed = prefs::data_path("watch-media").map_err(|error| error.to_string())?;
+            if let (Ok(input), Ok(managed)) = (path.canonicalize(), managed.canonicalize()) {
+                if input == managed || input.starts_with(&managed) {
+                    return Err("Выберите входную папку вне хранилища PhoneHub".into());
+                }
+            }
+        }
+        let previous = self.preferences.watch.insert(phone.to_owned(), rule);
+        if let Err(error) = prefs::write("preferences.json", &self.preferences) {
+            if let Some(previous) = previous {
+                self.preferences.watch.insert(phone.to_owned(), previous);
+            } else {
+                self.preferences.watch.remove(phone);
+            }
+            return Err(error.to_string());
+        }
+        self.watch_scanner.forget(phone);
+        self.watch_status.remove(phone);
+        self.last_watch_check = None;
+        Ok(())
+    }
+
+    fn poll_watch(&mut self) {
+        if let Some(receiver) = &self.watch_pending {
+            match receiver.try_recv() {
+                Ok((mut scanner, scan, rules, routes)) => {
+                    self.watch_pending = None;
+                    if routes != self.preferences.routes {
+                        self.last_watch_check = None;
+                        return;
+                    }
+                    for (phone, rule) in &rules {
+                        if self.preferences.watch.get(phone) != Some(rule) {
+                            scanner.forget(phone);
+                        }
+                    }
+                    let mut accepted = Vec::new();
+                    let mut receipts = Vec::new();
+                    for batch in scan.batches {
+                        let phone = &batch.candidate.phone;
+                        if self.preferences.watch.get(phone) != rules.get(phone) {
+                            continue;
+                        }
+                        let mut added = 0;
+                        let mut duplicate = 0;
+                        for task in batch.jobs {
+                            if watch::already_imported(&self.jobs, &task)
+                                || watch::already_imported(&accepted, &task)
+                            {
+                                duplicate += 1;
+                            } else {
+                                accepted.push(task);
+                                added += 1;
+                            }
+                        }
+                        receipts.push((batch.candidate, added, duplicate));
+                    }
+                    let start = self.jobs.len();
+                    self.jobs.extend(accepted);
+                    if start == self.jobs.len() || self.save_jobs() {
+                        for (candidate, added, duplicate) in receipts {
+                            scanner.acknowledge(&candidate);
+                            let name = candidate
+                                .source
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy();
+                            let message =
+                                format!("{name} • заданий: {added}, совпадений: {duplicate}");
+                            self.watch_status
+                                .insert(candidate.phone.clone(), message.clone());
+                            if added > 0 {
+                                self.log_notice("Видео из папки", &candidate.phone, &message);
+                            }
+                        }
+                    } else {
+                        self.jobs.truncate(start);
+                    }
+                    for (phone, message) in scan.messages {
+                        if self.preferences.watch.get(&phone) == rules.get(&phone) {
+                            self.watch_status.insert(phone, message);
+                        }
+                    }
+                    self.watch_scanner = scanner;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.watch_pending = None;
+                    self.notice = "Проверка папок прервалась".into();
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+            }
+        }
+        if !self.jobs_available
+            || !self.preferences.watch.values().any(|rule| rule.enabled)
+            || self
+                .last_watch_check
+                .is_some_and(|time| time.elapsed() < Duration::from_secs(5))
+        {
+            return;
+        }
+        self.last_watch_check = Some(Instant::now());
+        let media = match prefs::data_path("watch-media") {
+            Ok(path) => path,
+            Err(error) => {
+                self.notice = format!("Хранилище папок недоступно • {error}");
+                return;
+            }
+        };
+        let mut scanner = std::mem::take(&mut self.watch_scanner);
+        let rules = self.preferences.watch.clone();
+        let routes = self.preferences.routes.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.watch_pending = Some(receiver);
+        std::thread::spawn(move || {
+            let scan = scanner.scan(&rules, &routes, &media, Instant::now(), jobs::now());
+            let _ = sender.send((scanner, scan, rules, routes));
+        });
+    }
+
+    fn poll_posting(&mut self) {
+        let Some(rx) = &self.posting_pending else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(tasks)) => {
+                self.posting_pending = None;
+                let submitted = tasks.first().map(|job| job.path.clone());
+                let start = self.jobs.len();
+                for task in tasks {
+                    if !posting::duplicate(&self.jobs, &task, jobs::now())
+                        && !shelf::duplicate(&self.jobs, &task)
+                    {
+                        self.jobs.push(task);
+                    }
+                }
+                let count = self.jobs.len() - start;
+                if count == 0 || self.save_jobs() {
+                    self.notice = if count == 0 {
+                        "Видео уже в очереди или ранее обработано".into()
+                    } else {
+                        format!("Видео в очереди · площадок {count}")
+                    };
+                    if count > 0
+                        && submitted.is_some_and(|path| {
+                            std::path::Path::new(self.path.trim().trim_matches('"'))
+                                .canonicalize()
+                                .is_ok_and(|current| current == std::path::Path::new(&path))
+                        })
+                    {
+                        self.path.clear();
+                        self.date_time.clear();
+                        self.delay_minutes = 0;
+                        self.inbox_origin = None;
+                    }
+                } else {
+                    self.jobs.truncate(start);
+                }
+            }
+            Ok(Err(e)) => {
+                self.posting_pending = None;
+                self.notice = format!("Проверка видео • {e}");
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.posting_pending = None;
+                self.notice = "Проверка файла прервалась".into();
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn feed_templates(&self, at: u64) -> Result<Vec<Job>, String> {
+        if !(1..=240).contains(&self.feed_minutes) {
+            return Err("Укажите длительность от 1 до 240 минут".into());
+        }
+        let targets = self
+            .rows
+            .iter()
+            .filter(|row| row.selected && row.ready && row.capabilities.feed);
+        let templates = targets
+            .filter_map(|row| {
+                let phone = row.identity.as_ref()?;
+                Some(Job {
+                    phone: phone.clone(),
+                    model: row.model.clone(),
+                    path: String::new(),
+                    at,
+                    status: Status::Waiting,
+                    scenario: None,
+                    caption: String::new(),
+                    repeat_minutes: 0,
+                    rule_id: None,
+                    feed: Some(feed::Config {
+                        platform: self.feed_platform,
+                        minutes: self.feed_minutes,
+                        preferences: self
+                            .preferences
+                            .interests
+                            .get(phone)
+                            .cloned()
+                            .unwrap_or_default(),
+                        lock_after: self.feed_lock_after,
+                        open_app: self.feed_open_app,
+                        recover: self.feed_recover,
+                        vision: self.feed_vision,
+                    }),
+                    feed_report: None,
+                    publication: None,
+                    result: None,
+                    analytics: None,
+                    snapshot: None,
+                })
+            })
+            .collect::<Vec<_>>();
+        if templates.is_empty() {
+            Err("Отметьте подключённые телефоны с APK 0.6".into())
+        } else {
+            Ok(templates)
+        }
+    }
+
+    fn enqueue_feed(&mut self) {
+        if !self.jobs_available {
+            return;
+        }
+        match self.feed_templates(jobs::now()) {
+            Ok(tasks) => {
+                let start = self.jobs.len();
+                let count = tasks.len();
+                self.jobs.extend(tasks);
+                if self.save_jobs() {
+                    self.notice = format!("Сессий в очереди: {count}");
+                } else {
+                    self.jobs.truncate(start);
+                }
+            }
+            Err(error) => self.notice = error,
+        }
+    }
+
+    fn analytics_templates(&self, at: u64) -> Result<Vec<Job>, String> {
+        let mut jobs = Vec::new();
+        for row in self
+            .rows
+            .iter()
+            .filter(|row| row.selected && row.ready && row.capabilities.selectors_v2)
+        {
+            let Some(phone) = row.identity.as_ref() else {
+                continue;
+            };
+            for (index, platform) in posting::PLATFORMS.iter().copied().enumerate() {
+                if !self.stats_targets[index] {
+                    continue;
+                }
+                let expected_account = self
+                    .stats_accounts
+                    .get(&platform)
+                    .map(|name| name.trim().to_owned())
+                    .unwrap_or_default();
+                if expected_account.encode_utf16().count() > 250 {
+                    return Err("Слишком длинное имя аккаунта".into());
+                }
+
+                let titles = if self.stats_by_post {
+                    if expected_account.is_empty() {
+                        return Err(format!(
+                            "{} • укажите точное имя аккаунта",
+                            platform.detail().0
+                        ));
+                    }
+                    let mut unique = std::collections::BTreeSet::new();
+                    let titles = self
+                        .stats_posts
+                        .get(&platform)
+                        .into_iter()
+                        .flat_map(|text| text.lines())
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty() && unique.insert(text.to_lowercase()))
+                        .map(|text| Some(text.to_owned()))
+                        .collect::<Vec<_>>();
+                    if titles.is_empty()
+                        || titles
+                            .iter()
+                            .flatten()
+                            .any(|text| text.encode_utf16().count() > 250)
+                    {
+                        return Err(format!(
+                            "{} • укажите заголовки или видимые ID публикаций, по одному в строке",
+                            platform.detail().0
+                        ));
+                    }
+                    titles
+                } else {
+                    vec![None]
+                };
+                for expected_post in titles {
+                    jobs.push(Job {
+                        phone: phone.clone(),
+                        model: row.model.clone(),
+                        path: String::new(),
+                        at,
+                        status: Status::Waiting,
+                        scenario: None,
+                        caption: String::new(),
+                        repeat_minutes: 0,
+                        rule_id: None,
+                        feed: None,
+                        feed_report: None,
+                        publication: None,
+                        result: None,
+                        analytics: Some(analytics::Config {
+                            platform,
+                            open_dashboard: self.stats_open,
+                            expected_account: expected_account.clone(),
+                            expected_post,
+                        }),
+                        snapshot: None,
+                    });
+                }
+            }
+        }
+        if jobs.is_empty() {
+            Err("Отметьте площадку и подключённый телефон с APK 0.5 или новее".into())
+        } else {
+            Ok(jobs)
+        }
+    }
+
+    fn enqueue_analytics(&mut self) {
+        if !self.jobs_available {
+            return;
+        }
+        match self.analytics_templates(jobs::now()) {
+            Ok(tasks) => {
+                let start = self.jobs.len();
+                let count = tasks.len();
+                self.jobs.extend(tasks);
+                if self.save_jobs() {
+                    self.notice = format!("В очередь поставлено замеров: {count}");
+                } else {
+                    self.jobs.truncate(start);
+                }
+            }
+            Err(error) => self.notice = error,
+        }
+    }
+
+    fn add_calendar_rules(&mut self) {
+        if !self.calendar_available {
+            return;
+        }
+        let result = (|| -> Result<(), String> {
+            let time = calendar::parse_time(&self.plan_time)?;
+            if self.plan_name.trim().is_empty() {
+                return Err("Укажите название правила".into());
+            }
+            if !self.plan_days.iter().any(|day| *day) {
+                return Err("Выберите дни недели".into());
+            }
+            let templates = match self.calendar_kind {
+                CalendarKind::Feed => self.feed_templates(0)?,
+                CalendarKind::Analytics => self.analytics_templates(0)?,
+                CalendarKind::Queue => self.templates(0)?,
+            };
+            let previous_count = self.rules.len();
+            let base = self
+                .rules
+                .iter()
+                .map(|rule| rule.id)
+                .max()
+                .unwrap_or_default();
+            for (index, template) in templates.into_iter().enumerate() {
+                let id = base
+                    .checked_add(index as u64 + 1)
+                    .ok_or("Слишком много правил")?;
+                self.rules.push(calendar::Rule {
+                    id,
+                    name: self.plan_name.trim().into(),
+                    days: self.plan_days,
+                    time: time.format("%H:%M").to_string(),
+                    enabled: true,
+                    created: jobs::now(),
+                    template,
+                });
+            }
+            if let Err(e) = calendar::save(&self.rules) {
+                self.rules.truncate(previous_count);
+                return Err(format!("План не сохранён • {e}"));
+            }
+            self.notice = "Расписание сохранено".into();
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.notice = error;
+        }
+    }
+    fn load_bots(&mut self) {
+        let book = match bot_fleet::Book::load() {
+            Ok(book) => book,
+            Err(error) => {
+                self.inbox_status = format!("Не удалось открыть привязки Telegram • {error}");
+                return;
+            }
+        };
+        for (id, binding) in &book.0 {
+            let mut session = bot_fleet::Session {
+                settings: binding.settings.clone(),
+                status: "Приём остановлен".into(),
+                ..Default::default()
+            };
+            if binding.enabled {
+                if let Err(error) = binding
+                    .token(id)
+                    .and_then(|token| session.start(token, &self.jobs))
+                {
+                    session.status = error;
+                }
+            }
+            self.inboxes.insert(id.clone(), session);
+        }
+        let first = book.0.keys().next().cloned();
+        self.bot_book = Some(book);
+        self.select_bot(first);
+        if self.inbox_selected.is_none() {
+            if let Ok(legacy) = prefs::read("telegram-settings.json") {
+                self.set_bot_data(legacy);
+            }
+        }
+    }
+
+    fn select_bot(&mut self, id: Option<String>) {
+        let settings = id
+            .as_ref()
+            .and_then(|id| self.inboxes.get(id))
+            .map(|session| session.settings.clone())
+            .unwrap_or_default();
+        self.inbox_selected = id;
+        self.inbox_token.clear();
+        self.inbox_status.clear();
+        self.set_bot_data(settings);
+    }
+
+    fn start_bot(&mut self, settings: bot::Settings) -> Result<(), String> {
+        let book = self
+            .bot_book
+            .as_ref()
+            .ok_or("Привязки Telegram недоступны")?;
+        let token = if !self.inbox_token.trim().is_empty() {
+            self.inbox_token.trim().to_owned()
+        } else if let Some(id) = self.inbox_selected.as_deref() {
+            book.0.get(id).ok_or("Привязка не найдена")?.token(id)?
+        } else if book.0.is_empty() {
+            std::env::var("PHONEHUB_TELEGRAM_TOKEN").unwrap_or_default()
+        } else {
+            return Err("Введите токен нового бота".into());
+        };
+        let id = inbox::bot_id(&token)
+            .ok_or("Укажите токен Bot API")?
+            .to_owned();
+        if self
+            .inbox_selected
+            .as_deref()
+            .is_some_and(|selected| selected != id)
+            || (self.inbox_selected.is_none() && book.0.contains_key(&id))
+        {
+            return Err("Этот токен относится к другой записи. Выберите бота в списке".into());
+        }
+        if self
+            .inboxes
+            .get(&id)
+            .is_some_and(|session| session.connection.is_some())
+        {
+            return Err("Приём этого бота уже работает".into());
+        }
+        book.allow(&id, &settings)?;
+        let mut next = book.clone();
+        let entry = bot_fleet::Binding::new(settings.clone(), &token)
+            .map_err(|error| format!("Windows не сохранил токен • {error}"))?;
+        next.0.insert(id.clone(), entry);
+        next.save()
+            .map_err(|error| format!("Привязка Telegram не сохранена • {error}"))?;
+        self.bot_book = Some(next);
+        let session = self.inboxes.entry(id.clone()).or_default();
+        if session.settings.chat != settings.chat {
+            session.items.clear();
+        }
+        session.settings = settings;
+        let result = session.start(token, &self.jobs);
+        if let Err(error) = &result {
+            session.status = error.clone();
+        }
+        self.select_bot(Some(id));
+        result
+    }
+
+    fn stop_bot(&mut self, id: &str) -> Result<(), String> {
+        let mut next = self
+            .bot_book
+            .clone()
+            .ok_or("Привязки Telegram недоступны")?;
+        next.0.get_mut(id).ok_or("Привязка не найдена")?.enabled = false;
+        next.save()
+            .map_err(|error| format!("Параметры запуска не сохранены • {error}"))?;
+        self.bot_book = Some(next);
+        if let Some(session) = self.inboxes.get_mut(id) {
+            session.stop();
+        }
+        Ok(())
+    }
+
+    fn remove_bot(&mut self, id: &str) -> Result<(), String> {
+        if self
+            .inboxes
+            .get(id)
+            .is_some_and(|session| session.connection.is_some())
+        {
+            return Err("Сначала остановите приём этого бота".into());
+        }
+        let mut next = self
+            .bot_book
+            .clone()
+            .ok_or("Привязки Telegram недоступны")?;
+        next.0.remove(id);
+        next.save()
+            .map_err(|error| format!("Не удалось снять привязку • {error}"))?;
+        let selected = next.0.keys().next().cloned();
+        self.bot_book = Some(next);
+        self.inboxes.remove(id);
+        self.select_bot(selected);
+        Ok(())
+    }
+
+    fn tick_inboxes(&mut self) {
+        let mut inboxes = std::mem::take(&mut self.inboxes);
+        for (id, session) in &mut inboxes {
+            self.tick_inbox(id, session);
+        }
+        self.inboxes = inboxes;
+    }
+
+    fn tick_inbox(&mut self, id: &str, session: &mut bot_fleet::Session) {
+        let mut commands = Vec::new();
+        let mut posts = Vec::new();
+        for _ in 0..64 {
+            let Some(connection) = &session.connection else {
+                break;
+            };
+            match connection.events.try_recv() {
+                Ok(inbox::Event::Ready(items)) => {
+                    if session.writer().is_some() {
+                        session.status = "Приём включён".into();
+                    }
+                    self.harvest_telegram_links(&items);
+                    session.items = items;
+                }
+                Ok(inbox::Event::Added(items)) => {
+                    self.harvest_telegram_links(&items);
+                    session.items = items;
+                }
+                Ok(inbox::Event::Command { command, thread }) => commands.push((command, thread)),
+                Ok(inbox::Event::Post(draft)) => posts.push(draft),
+                Ok(inbox::Event::Archive(item, outcome)) => {
+                    session.archive_pending.remove(&item);
+                    session.archived.insert(item, outcome);
+                }
+                Ok(inbox::Event::Delivery(message) | inbox::Event::Error(message)) => {
+                    session.status = message;
+                }
+                Ok(inbox::Event::Digest(message)) => {
+                    session.digest_pending = false;
+                    session.digest_status = message;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if connection.quit.load(Ordering::Acquire) {
+                        session.status = "Приём остановлен".into();
+                    }
+                    session.connection = None;
+                    session.digest_pending = false;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+        for (command, thread) in commands {
+            if session.writer().is_none() {
+                break;
+            }
+            let digest_mode = match command {
+                bot::Command::Links => Some(digest::Mode::CommandNew),
+                bot::Command::LinkHistory(limit) => Some(digest::Mode::History(limit)),
+                _ => None,
+            };
+            let text = if let Some(mode) = digest_mode {
+                let library = self.library_available.then_some(self.library.as_slice());
+                if session.queue_digest(mode, thread, library) {
+                    continue;
+                }
+                "Подборка недоступна или уже готовится".into()
+            } else {
+                self.bot_reply(&session.settings, command)
+            };
+            session.send(bot::Outbound::Reply(bot::Reply { text, thread }));
+        }
+        for draft in posts {
+            if session.writer().is_none() {
+                break;
+            }
+            let result = self.queue_bot_post(&session.settings, id, &draft);
+            session.send(bot::Outbound::PostResult(draft.key, result));
+        }
+        self.notify_bot(session);
+        session.archive_ready(id, &self.jobs);
+        session.schedule_digest(self.library_available.then_some(self.library.as_slice()));
+    }
+
+    fn set_bot_data(&mut self, settings: bot::Settings) {
+        let number = |value: Option<i64>| value.map_or(String::new(), |n| n.to_string());
+        self.inbox_chat = if settings.chat == 0 {
+            String::new()
+        } else {
+            settings.chat.to_string()
+        };
+        self.inbox_owner = number(settings.owner);
+        self.inbox_topic_video = number(settings.video_topic);
+        self.inbox_topic_links = number(settings.links_topic);
+        self.inbox_topic_commands = number(settings.commands_topic);
+        self.inbox_topic_notices = number(settings.notices_topic);
+        self.inbox_topic_stock = number(settings.stock_topic);
+        self.inbox_topic_archive = number(settings.archive_topic);
+        self.inbox_digest_times = settings.digest.times.join(", ");
+        self.inbox_digest_topic = number(settings.digest.topic);
+        self.inbox_config = settings;
+    }
+
+    fn set_phone_pause(&mut self, phone: &str, value: bool) -> Result<(), std::io::Error> {
+        let was = self.preferences.paused_phones.contains(phone);
+        if value {
+            self.preferences.paused_phones.insert(phone.to_owned());
+        } else {
+            self.preferences.paused_phones.remove(phone);
+        }
+        if let Err(e) = prefs::write("preferences.json", &self.preferences) {
+            if was {
+                self.preferences.paused_phones.insert(phone.to_owned());
+            } else {
+                self.preferences.paused_phones.remove(phone);
+            }
+            return Err(e);
+        }
+        if value {
+            for row in &self.rows {
+                if row.identity.as_deref() == Some(phone) {
+                    row.generation.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn bot_reply(&mut self, settings: &bot::Settings, command: bot::Command) -> String {
+        use bot::Command;
+        let Some(phone) = settings.phone.clone() else {
+            return "В настройках PhoneHub не привязан телефон".into();
+        };
+        match command{
+            Command::Help=>"/post — ответьте на видео для черновика публикации. /status — телефон, /queue — задания, /stats — последние замеры, /links — новые ссылки, /links 20 — последние 20, /stop и /resume — пауза, /cancel N — отмена ожидающего задания.".into(),
+            Command::Status=>{
+                let ready=self.rows.iter().any(|row| row.identity.as_deref()==Some(phone.as_str())&&row.ready);
+                let wait=self.jobs.iter().filter(|job|job.phone==phone&&job.status==Status::Waiting).count();
+                let active=self.jobs.iter().filter(|job|job.phone==phone&&job.status==Status::Running).count();
+                format!("Телефон {}. Ожидают: {wait}. Выполняются: {active}. {}",
+                    if ready{"на связи"}else{"не на связи"},
+                    if self.preferences.paused_phones.contains(&phone){"Пауза включена."}else{"Пауза снята."})
+            }
+            Command::Queue=>{
+                let lines=self.jobs.iter().enumerate().filter(|(_,job)|job.phone==phone &&
+                    matches!(job.status,Status::Waiting|Status::Running|Status::Uncertain))
+                    .take(20).map(|(index,job)|format!("#{} · {} · {}",index+1,Self::bot_job_title(job),job.status.label()))
+                    .collect::<Vec<_>>();
+                if lines.is_empty(){"Заданий нет".into()}else{lines.join("
+")}
+            }
+            Command::Stats=>{
+                let mut seen=std::collections::BTreeSet::new();
+                let lines=self.jobs.iter().rev().filter(|job|job.phone==phone)
+                    .filter_map(|job|job.snapshot.as_ref()).filter(|shot|shot.post.is_none() && seen.insert(shot.platform))
+                    .map(|shot|format!("{} · {} · подписчики {} · просмотры {} · лайки {}",
+                        shot.platform.detail().0,jobs::display_time(shot.timestamp),
+                        shot.followers.map_or("—".into(),|n|n.to_string()),
+                        shot.views.map_or("—".into(),|n|n.to_string()),
+                        shot.likes.map_or("—".into(),|n|n.to_string()))).collect::<Vec<_>>();
+                if lines.is_empty(){"Замеров по этому телефону пока нет".into()}else{lines.join("
+")}
+            }
+            Command::Links | Command::LinkHistory(_) => "Подборка ссылок готовится".into(),
+            Command::Stop|Command::Resume=>{
+                let value=matches!(command,Command::Stop);
+                match self.set_phone_pause(&phone,value){
+                    Ok(()) if value=>"Телефон поставлен на паузу. Текущий сценарий остановится между командами.".into(),
+                    Ok(())=>"Очередь телефона возобновлена".into(),
+                    Err(_)=>"Не удалось сохранить состояние паузы".into(),
+                }
+            }
+            Command::Cancel(index)=>{
+                let Some(job)=self.jobs.get_mut(index).filter(|job|job.phone==phone&&job.status==Status::Waiting)
+                    else{return "У этого телефона нет ожидающего задания с таким номером".into()};
+                job.status=Status::Cancelled;
+                if self.save_jobs(){format!("Задание #{} отменено",index+1)}
+                else{self.jobs[index].status=Status::Waiting;"Не удалось отменить задание".into()}
+            }
+        }
+    }
+
+    fn queue_bot_post(
+        &mut self,
+        settings: &bot::Settings,
+        id: &str,
+        draft: &bot_post::Draft,
+    ) -> Result<String, String> {
+        if !self.jobs_available || !draft.permitted(settings, Some(id)) {
+            return Err(
+                "Публикации недоступны. Проверьте очередь и привязку телефона в PhoneHub".into(),
+            );
+        }
+        let receipt = self
+            .jobs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, job)| {
+                (job.publication.as_ref()?.telegram_request.as_ref() == Some(&draft.key))
+                    .then(|| format!("#{}", index + 1))
+            })
+            .collect::<Vec<_>>();
+        if !receipt.is_empty() {
+            return Ok(format!("Задания уже в очереди · {}", receipt.join(", ")));
+        }
+        let model = self
+            .rows
+            .iter()
+            .find(|row| row.identity.as_deref() == Some(&draft.phone))
+            .map(|row| row.model.as_str())
+            .unwrap_or("Телефон");
+        let tasks = bot_post::jobs_for(
+            draft,
+            settings,
+            &self.preferences.routes,
+            jobs::now(),
+            model,
+            &self.jobs,
+        )?;
+        let start = self.jobs.len();
+        let count = tasks.len();
+        let at = tasks[0].at;
+        self.jobs.extend(tasks);
+        if !self.save_jobs() {
+            self.jobs.truncate(start);
+            return Err("Не удалось сохранить очередь PhoneHub. Подтвердите время ещё раз".into());
+        }
+        let ids = (start + 1..=start + count)
+            .map(|id| format!("#{id}"))
+            .collect::<Vec<_>>();
+        Ok(format!(
+            "В очереди на {} · {}",
+            jobs::display_time(at),
+            ids.join(", ")
+        ))
+    }
+
+    fn bot_job_title(job: &Job) -> &'static str {
+        if let Some(plan) = &job.publication {
+            return plan.platform.detail().0;
+        }
+        if let Some(plan) = &job.feed {
+            return plan.platform.title();
+        }
+        if let Some(plan) = &job.analytics {
+            return plan.platform.detail().0;
+        }
+        if job.scenario.is_some() {
+            "Сценарий"
+        } else {
+            "Передача файла"
+        }
+    }
+
+    fn notify_bot(&self, session: &mut bot_fleet::Session) {
+        if !session.settings.notifications
+            || session.writer().is_none()
+            || session
+                .last_notice
+                .is_some_and(|time| time.elapsed() < Duration::from_secs(2))
+        {
+            return;
+        }
+        session.last_notice = Some(Instant::now());
+        let Some(phone) = session.settings.phone.as_deref() else {
+            return;
+        };
+        let messages = self
+            .jobs
+            .iter()
+            .enumerate()
+            .filter_map(|(id, job)| {
+                let result = job.result.as_ref()?;
+                if job.phone != phone
+                    || !matches!(job.status, Status::Done | Status::Uncertain)
+                    || session.sent.contains(&(id, result.at))
+                {
+                    return None;
+                }
+                let status = if job.status == Status::Done {
+                    "завершено"
+                } else {
+                    "требует проверки"
+                };
+                Some((
+                    id,
+                    result.at,
+                    format!("#{} · {} · {status}", id + 1, Self::bot_job_title(job)),
+                ))
+            })
+            .take(8)
+            .collect::<Vec<_>>();
+        for (id, at, message) in messages {
+            let thread = session.settings.notices_topic;
+            if session.send(bot::Outbound::Reply(bot::Reply {
+                text: message,
+                thread,
+            })) {
+                session.sent.insert((id, at));
+            }
+        }
+    }
+
+    fn dispatch_jobs(&mut self) {
+        if !self.jobs_available || self.preferences.queue_paused {
+            return;
+        }
+        let mut active = std::collections::HashSet::new();
+        for job in &self.jobs {
+            if job.status == Status::Running {
+                active.insert(job.phone.clone());
+            }
+        }
+        for i in 0..self.jobs.len() {
+            let job = &self.jobs[i];
+            if job.status != Status::Waiting
+                || posting::awaits_start(job)
+                || job.at > jobs::now()
+                || active.contains(&job.phone)
+                || self.preferences.paused_phones.contains(&job.phone)
+            {
+                continue;
+            }
+            let Some((tx, generation)) = self
+                .rows
+                .iter()
+                .find(|row| {
+                    row.ready
+                        && row.present
+                        && row.identity.as_ref() == Some(&job.phone)
+                        && (job.scenario.is_none() || row.capabilities.scenarios)
+                        && (job.feed.is_none() || row.capabilities.feed)
+                        && (job.analytics.is_none() || row.capabilities.selectors_v2)
+                        && (!job
+                            .scenario
+                            .as_ref()
+                            .is_some_and(|script| script.needs_editor_agent())
+                            || row.capabilities.editor)
+                        && (!job
+                            .scenario
+                            .as_ref()
+                            .is_some_and(|script| script.needs_extended_agent())
+                            || row.capabilities.selectors_v2)
+                })
+                .and_then(|row| {
+                    row.pipe
+                        .as_ref()
+                        .map(|(tx, _)| (tx.clone(), row.generation.load(Ordering::Acquire)))
+                })
+            else {
+                continue;
+            };
+            let phone = job.phone.clone();
+            let request = jobs::Run {
+                id: i,
+                job: job.clone(),
+                feed_history: job
+                    .feed
+                    .as_ref()
+                    .filter(|config| config.recover)
+                    .map_or_else(feed::History::new, |config| {
+                        feed::known_methods(&self.jobs, &job.phone, config.platform)
+                    }),
+                generation,
+            };
+            let command = match serde_json::to_string(&request) {
+                Ok(raw) => format!("job-json {raw}"),
+                Err(e) => {
+                    self.notice = format!("Ошибка задания • {e}");
+                    break;
+                }
+            };
+            self.jobs[i].status = Status::Running;
+            if !self.save_jobs() {
+                self.jobs[i].status = Status::Waiting;
+                break;
+            }
+            if tx.try_send(command).is_ok() {
+                active.insert(phone);
+            } else {
+                self.jobs[i].status = Status::Waiting;
+                self.save_jobs();
+            }
+        }
+    }
+}
+impl eframe::App for Hub {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        self.poll_posting();
+        self.poll_watch();
+        self.poll_backup();
+        self.poll_mdm();
+        if let Some(rx) = &self.api_receiver {
+            match rx.try_recv() {
+                Ok(Ok(reply)) => {
+                    self.api_result = reply;
+                    self.api_receiver = None;
+                }
+                Ok(Err(message)) => {
+                    self.api_result = message;
+                    self.api_receiver = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.api_result = "Тест API прервался".into();
+                    self.api_receiver = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        self.tick_inboxes();
+        let mut changed = false;
+        let mut notices = Vec::new();
+        for r in &mut self.rows {
+            let before = r.status.clone();
+            let ready = r.ready;
+            let via_network = r.via_network;
+            changed |= r.update(ctx, &mut self.jobs);
+            if ready != r.ready || (r.ready && via_network != r.via_network) {
+                notices.push((
+                    match (r.ready, r.via_network) {
+                        (true, true) => "Сеть подключена",
+                        (true, false) => "AOA соединён",
+                        (false, _) => "Связь прервана",
+                    },
+                    r.phone.key.clone(),
+                    r.status.clone(),
+                ));
+            } else if before != r.status {
+                if self.log.len() >= 200 {
+                    self.log.pop_front();
+                }
+                self.log
+                    .push_back(format!("{} • {}", r.phone.key, r.status));
+                if r.status.starts_with("Ошибка") {
+                    notices.push(("Ошибка команды", r.phone.key.clone(), r.status.clone()));
+                }
+            }
+        }
+        for (kind, port, detail) in notices {
+            self.log_notice(kind, &port, &detail);
+        }
+        self.harvest_links();
+        for job in &mut self.jobs {
+            if job.status == Status::Running
+                && !self
+                    .rows
+                    .iter()
+                    .any(|r| r.ready && r.identity.as_ref() == Some(&job.phone))
+            {
+                job.status = Status::Uncertain;
+                if job.result.is_none() {
+                    job.result = Some(posting::ResultInfo {
+                        at: jobs::now(),
+                        text: "Сеанс связи прервался".into(),
+                    });
+                }
+
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_jobs();
+        }
+        if self
+            .last_scan
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+        {
+            self.last_scan = Some(Instant::now());
+            let previous_notice = self.notice.clone();
+            self.refresh();
+            if !previous_notice.is_empty() {
+                self.notice = previous_notice;
+            }
+        }
+        for row in &mut self.rows {
+            if row.present
+                && (row.phone.aoa
+                    || row.phone.paired.is_some()
+                    || (self.auto_connect && row.selected && row.phone.initial_idle))
+                && row.pipe.is_none()
+                && row.retry_at.is_none_or(|t| t <= Instant::now())
+            {
+                row.connect();
+            }
+        }
+        if let Some(row) = self.rows.get_mut(self.focus) {
+            if row.ready
+                && row
+                    .next_capture_check
+                    .is_some_and(|at| at <= Instant::now())
+            {
+                if let Some((tx, _)) = &row.pipe {
+                    if tx.try_send("capture_status".into()).is_ok() {
+                        row.next_capture_check = Some(Instant::now() + Duration::from_secs(3));
+                    }
+                }
+            }
+        }
+        if self.jobs_available
+            && self.calendar_available
+            && !self.preferences.queue_paused
+            && self
+                .last_plan_check
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+        {
+            self.last_plan_check = Some(Instant::now());
+            let start = self.jobs.len();
+            if calendar::queue_due(&self.rules, &mut self.jobs, jobs::now()) > 0
+                && !self.save_jobs()
+            {
+                self.jobs.truncate(start);
+            }
+        }
+
+        self.dispatch_jobs();
+        if self.live
+            && self.last_shot.is_none_or(|t| {
+                t.elapsed()
+                    >= Duration::from_millis(
+                        if self
+                            .rows
+                            .get(self.focus)
+                            .is_some_and(|row| row.projection_active)
+                        {
+                            200
+                        } else {
+                            850
+                        },
+                    )
+            })
+        {
+            if let Some(r) = self
+                .rows
+                .get_mut(self.focus)
+                .filter(|r| r.ready && !r.shot_pending)
+            {
+                if let Some((tx, _)) = &r.pipe {
+                    if r.status != "В очереди" {
+                        r.shot_pending = tx
+                            .try_send(
+                                if r.projection_active {
+                                    "preview"
+                                } else {
+                                    "shot"
+                                }
+                                .into(),
+                            )
+                            .is_ok();
+                    }
+                }
+            }
+            self.last_shot = Some(Instant::now());
+        }
+        self.render_workspace(ctx);
+    }
+}
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateMutexW(
+        attributes: *const std::ffi::c_void,
+        owner: i32,
+        name: *const u16,
+    ) -> *mut std::ffi::c_void;
+    fn GetLastError() -> u32;
+}
+fn main() -> eframe::Result {
+    let name: Vec<u16> = "Local\\PhoneHubUsbApp".encode_utf16().chain([0]).collect();
+    // Windows releases the named mutex handle when this process exits.
+    if unsafe {
+        CreateMutexW(std::ptr::null(), 0, name.as_ptr()).is_null() || GetLastError() == 183
+    } {
+        return Ok(());
+    }
+    let opened = prefs::open_profile();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1320., 830.])
+            .with_min_inner_size([1024., 640.]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "PhoneHub USB",
+        options,
+        Box::new(move |cc| {
+            ui::apply_theme(&cc.egui_ctx);
+            let mut hub = Hub {
+                plan_days: [true, true, true, true, true, false, false],
+                plan_time: "09:00".into(),
+                feed_minutes: 10,
+                feed_open_app: true,
+                feed_recover: true,
+                api_url: api::DEEPSEEK_URL.into(),
+                api_model: api::DEEPSEEK_VISION_MODEL.into(),
+                posting_targets: [true, false, false, false, false],
+                stats_targets: [false, false, true, false, false],
+                stats_days: 7,
+                ..Hub::default()
+            };
+            match opened {
+                Ok(profile) => {
+                    hub.profile_current = profile;
+                }
+                Err(error) => {
+                    hub.profile_current = prefs::DEFAULT_PROFILE.into();
+                    hub.backup_notice = format!("Открыт основной профиль • {error}");
+                }
+            }
+            hub.profile_selected = hub.profile_current.clone();
+            hub.refresh_profiles();
+            hub.mdm.load();
+            match prefs::read("preferences.json") {
+                Ok(value) => {
+                    hub.preferences = value;
+                    hub.auto_connect = hub.preferences.reconnect;
+                }
+                Err(e) => hub.notice = format!("Ошибка чтения настроек • {e}"),
+            }
+            match calendar::load() {
+                Ok(rules) => {
+                    hub.rules = rules;
+                    hub.calendar_available = true;
+                }
+                Err(e) => hub.notice = format!("Ошибка чтения расписания • {e}"),
+            }
+            if let Ok(entries) = journal::load() {
+                hub.log = entries;
+            }
+            match library::load() {
+                Ok(items) => {
+                    hub.library = items;
+                    hub.library_available = true;
+                }
+                Err(e) => hub.notice = format!("Подборка не открылась • {e}"),
+            }
+            match jobs::load() {
+                Ok(list) => {
+                    hub.jobs = list;
+                    hub.jobs_available = true;
+                }
+                Err(e) => hub.notice = format!("Ошибка чтения очереди • {e}"),
+            }
+            match hub.network.load() {
+                Ok(()) => {
+                    if let Some(address) = hub.network.address() {
+                        hub.network_address = address.to_string();
+                        if hub.preferences.network_enabled {
+                            if let Err(error) = hub.network.start(address) {
+                                hub.network_notice = format!("Сеть не запустилась • {error}");
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    hub.network_notice = format!("Сетевые привязки не открылись • {error}")
+                }
+            }
+            hub.load_bots();
+            hub.refresh();
+            Ok(Box::new(hub))
+        }),
+    )
+}
+
+#[cfg(test)]
+mod hardware_tests {
+    use super::*;
+    #[test]
+    #[ignore = "Requires one authorized PhoneHub USB device and isolated LOCALAPPDATA"]
+    fn scheduled_transfer_over_usb() {
+        let sandbox =
+            std::env::var("PHONEHUB_TEST_SANDBOX").expect("Pass isolated storage explicitly");
+        assert_eq!(std::env::var("LOCALAPPDATA").unwrap(), sandbox);
+        assert!(jobs::load().unwrap().is_empty());
+        let target = usb::scan()
+            .unwrap()
+            .into_iter()
+            .filter(|phone| phone.aoa)
+            .collect::<Vec<_>>();
+        assert_eq!(target.len(), 1);
+        let mut row = Row::new(target.into_iter().next().unwrap());
+        row.selected = true;
+        row.connect();
+        let egui = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(14);
+        while !row.ready && Instant::now() < deadline {
+            row.update(&egui, &mut Vec::new());
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(row.ready, "{}", row.status);
+        let identity = row.identity.clone().expect("APK 0.2 is required");
+        let file = std::env::var("PHONEHUB_TEST_FILE").unwrap();
+        let mut hub = Hub {
+            rows: vec![row],
+            jobs_available: true,
+            path: file.clone(),
+            delay_minutes: 1,
+            ..Hub::default()
+        };
+        hub.enqueue();
+        assert_eq!(hub.jobs.len(), 1);
+        let mut persisted = jobs::load().unwrap();
+        assert_eq!(persisted[0].phone, identity);
+        assert_eq!(persisted[0].path, file);
+        assert!(persisted[0].at > jobs::now());
+        hub.dispatch_jobs();
+        assert!(hub.jobs[0].status == Status::Waiting);
+        persisted[0].at = jobs::now() + 3;
+        let mut other = persisted[0].clone();
+        other.at = 0;
+        other.phone = "different-test-phone".into();
+        persisted.push(other);
+        jobs::save(&persisted).unwrap();
+        hub.jobs = jobs::load().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            hub.dispatch_jobs();
+            if hub.rows[0].update(&egui, &mut hub.jobs) {
+                assert!(hub.save_jobs());
+            }
+            assert!(hub.jobs[1].status == Status::Waiting);
+            if hub.jobs[0].status == Status::Done {
+                assert!(jobs::load().unwrap()[0].status == Status::Done);
+                hub.rows[0].pipe = None;
+                return;
+            }
+            assert!(
+                hub.jobs[0].status != Status::Uncertain,
+                "{}",
+                hub.rows[0].status
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!(
+            "Scheduled transfer did not complete: {}",
+            hub.rows[0].status
+        );
+    }
+}

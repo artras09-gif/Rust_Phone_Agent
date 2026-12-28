@@ -1,0 +1,1 @@
+{"name":"Самотест PhoneHub","steps":[{"op":"wake"},{"op":"open","package":"io.phonehub.usb"},{"op":"wait_for","selector":{"package":"io.phonehub.usb","text":"Специальные возможности"},"timeout_ms":5000}]}

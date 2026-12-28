@@ -1,0 +1,277 @@
+{
+  "name": "Instagram Reels • с главной",
+  "steps": [
+    {
+      "op": "wake"
+    },
+    {
+      "op": "open",
+      "package": "com.instagram.android"
+    },
+    {
+      "op": "wait_for_app",
+      "package": "com.instagram.android",
+      "timeout_ms": 6000
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.instagram.android",
+          "id": "feed_tab",
+          "clickable": true
+        }
+      ],
+      "action": "click_if_present",
+      "timeout_ms": 3000
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.instagram.android",
+          "description": "Create"
+        },
+        {
+          "package": "com.instagram.android",
+          "description": "Создать"
+        },
+        {
+          "package": "com.instagram.android",
+          "description": "New post"
+        },
+        {
+          "package": "com.instagram.android",
+          "description": "Новая публикация"
+        },
+        {
+          "package": "com.instagram.android",
+          "description": "Создать публикацию"
+        },
+        {
+          "package": "com.instagram.android",
+          "id": "action_bar_create"
+        },
+        {
+          "package": "com.instagram.android",
+          "id": "creation_tab"
+        }
+      ],
+      "action": "click",
+      "timeout_ms": 8000
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.instagram.android",
+          "id": "cam_dest_clips"
+        },
+        {
+          "package": "com.instagram.android",
+          "text": "REEL"
+        },
+        {
+          "package": "com.instagram.android",
+          "text": "REELS"
+        },
+        {
+          "package": "com.instagram.android",
+          "text": "Reel"
+        },
+        {
+          "package": "com.instagram.android",
+          "text": "ВИДЕО REELS"
+        }
+      ],
+      "action": "click",
+      "timeout_ms": 8000
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.instagram.android",
+          "text": "Начать новое видео"
+        },
+        {
+          "package": "com.instagram.android",
+          "text": "Start new video"
+        }
+      ],
+      "action": "click_if_present",
+      "timeout_ms": 2500
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.instagram.android",
+          "id": "gallery_title_text"
+        },
+        {
+          "package": "com.instagram.android",
+          "contains": "Новое видео Reels"
+        },
+        {
+          "package": "com.instagram.android",
+          "contains": "New reel"
+        }
+      ],
+      "action": "wait",
+      "timeout_ms": 30000
+    },
+    {
+      "op": "select_media",
+      "package": "com.instagram.android",
+      "timeout_ms": 20000
+    },
+    {
+      "op": "advance_editor",
+      "ready": [
+        {
+          "package": "com.instagram.android",
+          "id": "caption_input_text_view"
+        },
+        {
+          "package": "com.instagram.android",
+          "contains": "Write a caption"
+        },
+        {
+          "package": "com.instagram.android",
+          "contains": "Add a caption"
+        },
+        {
+          "package": "com.instagram.android",
+          "contains": "Добавьте подпись"
+        },
+        {
+          "package": "com.instagram.android",
+          "contains": "Escribe un pie de foto"
+        }
+      ],
+      "next": [
+        {
+          "package": "com.instagram.android",
+          "id": "clips_right_action_button"
+        },
+        {
+          "package": "com.instagram.android",
+          "text": "Next"
+        },
+        {
+          "package": "com.instagram.android",
+          "text": "Далее"
+        },
+        {
+          "package": "com.instagram.android",
+          "text": "Siguiente"
+        }
+      ],
+      "timeout_ms": 14000,
+      "max_steps": 3
+    },
+    {
+      "op": "fill_field",
+      "selectors": [
+        {
+          "package": "com.instagram.android",
+          "id": "caption_input_text_view"
+        },
+        {
+          "package": "com.instagram.android",
+          "contains": "Write a caption"
+        },
+        {
+          "package": "com.instagram.android",
+          "contains": "Add a caption"
+        },
+        {
+          "package": "com.instagram.android",
+          "contains": "Добавьте подпись"
+        },
+        {
+          "package": "com.instagram.android",
+          "contains": "Escribe un pie de foto"
+        }
+      ],
+      "field": "caption",
+      "timeout_ms": 8000
+    },
+    {
+      "op": "hide_keyboard"
+    },
+    {
+      "op": "publish_any",
+      "targets": [
+        {
+          "package": "com.instagram.android",
+          "id": "share_button"
+        },
+        {
+          "package": "com.instagram.android",
+          "text": "Share"
+        },
+        {
+          "package": "com.instagram.android",
+          "text": "Поделиться"
+        },
+        {
+          "package": "com.instagram.android",
+          "text": "Compartir"
+        }
+      ],
+      "confirmations": [
+        {
+          "package": "com.instagram.android",
+          "text": "Your reel has been shared"
+        },
+        {
+          "package": "com.instagram.android",
+          "text": "Reel shared"
+        },
+        {
+          "package": "com.instagram.android",
+          "text": "Видео Reels опубликовано"
+        },
+        {
+          "package": "com.instagram.android",
+          "text": "Твой ролик опубликован"
+        },
+        {
+          "package": "com.instagram.android",
+          "text": "Se compartió tu reel"
+        }
+      ],
+      "timeout_ms": 90000,
+      "confirm_gate": [
+        {
+          "package": "com.instagram.android",
+          "text": "Share your reel"
+        },
+        {
+          "package": "com.instagram.android",
+          "text": "Поделиться видео Reels"
+        },
+        {
+          "package": "com.instagram.android",
+          "text": "Comparte tu reel"
+        }
+      ],
+      "confirm_targets": [
+        {
+          "package": "com.instagram.android",
+          "text": "Share now"
+        },
+        {
+          "package": "com.instagram.android",
+          "text": "Поделиться сейчас"
+        },
+        {
+          "package": "com.instagram.android",
+          "text": "Compartir ahora"
+        }
+      ]
+    }
+  ]
+}

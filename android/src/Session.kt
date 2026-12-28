@@ -1,0 +1,272 @@
+package io.phonehub.usb
+
+import android.content.ContentValues
+import android.net.Uri
+import android.os.*
+import android.provider.MediaStore
+import java.io.*
+
+internal interface Packets {
+    fun read(buffer: ByteArray): Int
+    fun write(packet: ByteArray)
+}
+
+internal class UsbPackets(fd: ParcelFileDescriptor) : Packets {
+    private val input = FileInputStream(fd.fileDescriptor)
+    private val output = FileOutputStream(fd.fileDescriptor)
+    override fun read(buffer: ByteArray): Int = input.read(buffer)
+    override fun write(packet: ByteArray) = output.write(packet)
+}
+
+internal class Session(
+    private val service: Control,
+    private val channel: Packets,
+    private val cancelled: () -> Boolean,
+    private val traffic: () -> Unit = {},
+) {
+    private val resolver=service.contentResolver
+    private val downloads=MediaStore.Downloads.EXTERNAL_CONTENT_URI
+    private val ui=ScreenUi(service)
+    private var pending:Uri?=null
+    private var sink:OutputStream?=null
+    private fun send(tag:Char,data:ByteArray,count:Int=data.size) {
+        require(count<=16000)
+        // Odd transfer size forces a USB short packet even for aligned payloads.
+        val packet=ByteArray(3+count+count%2)
+        packet[0]=tag.code.toByte()
+        packet[1]=(count shr 8).toByte()
+        packet[2]=count.toByte()
+        data.copyInto(packet,3,0,count)
+        channel.write(packet)
+        traffic()
+    }
+    private fun stream(source:InputStream) {
+        val buf=ByteArray(16000)
+        source.use {
+            while(true) {
+                val n=it.read(buf)
+                if(n<0) break
+                send('D',buf,n)
+            }
+        }
+        ok()
+    }
+    private var recording = false
+    private var recorded: String? = null
+
+    private fun ok(text: String = "OK") {
+        if (recording) recorded = text else send('O', text.toByteArray())
+    }
+
+    private fun runOnce(input: String) {
+        val id = input.substringBefore(' ')
+        val command = input.substringAfter(' ', "")
+        require(command.substringBefore(' ') in tracked)
+        val result = service.commandJournal.execute(id, command) {
+            recording = true
+            try {
+                execute(command)
+                checkNotNull(recorded)
+            } finally {
+                recording = false
+                recorded = null
+            }
+        }
+        ok("$id $result")
+    }
+
+    private companion object {
+        val tracked = setOf("tap", "swipe", "click", "feed_swipe", "feed_guarded", "lock",
+            "share_to", "fill_field", "text_in", "hide_keyboard", "text", "open", "home",
+            "back", "recent", "share", "end")
+    }
+    private fun cleanup() {
+        runCatching { sink?.close() }
+        sink=null
+        pending?.let { runCatching { resolver.delete(it,null,null) } }
+        pending=null
+    }
+    private fun lookup(name:String):Uri {
+        require(name.isNotBlank() && name!="." && name!=".." && '/' !in name && '\\' !in name)
+        val id=resolver.query(downloads,arrayOf("_id"),"relative_path=? AND _display_name=?",
+            arrayOf("Download/PhoneHub/",name),null)!!.use {
+            check(it.moveToFirst()) { "File unavailable" }
+            it.getLong(0)
+        }
+        return Uri.withAppendedPath(downloads,id.toString())
+    }
+    private fun publishedName(uri:Uri):String {
+        return resolver.query(uri,arrayOf("_display_name"),null,null,null)!!.use {
+            check(it.moveToFirst()) { "File unavailable" }
+            it.getString(0)
+        }
+    }
+    private fun files():String {
+        val result=org.json.JSONArray()
+        resolver.query(downloads,arrayOf("_display_name","mime_type","_size"),
+            "relative_path=? AND is_pending=0",arrayOf("Download/PhoneHub/"),"date_added DESC")?.use { cursor ->
+            while(result.length()<200 && cursor.moveToNext()) {
+                result.put(org.json.JSONObject().put("name",cursor.getString(0))
+                    .put("mime",cursor.getString(1)).put("size",cursor.getLong(2)))
+            }
+        }
+        return result.toString()
+    }
+    fun run() {
+        val buf=ByteArray(16384)
+        try {
+            while(true) {
+                if (cancelled()) return
+                val n=channel.read(buf)
+                if (cancelled()) return
+                if(n<0) return
+                require(n>=3)
+                val size=(buf[1].toInt() and 255)*256+(buf[2].toInt() and 255)
+                require(size<=16000 && n==3+size+size%2)
+                synchronized(service.commandLock) {
+                    if (cancelled()) return
+                    try {
+                        handle(buf, size)
+                    } catch(e:Exception) {
+                        cleanup()
+                        if (cancelled()) return
+                        send('E',e.toString().take(500).toByteArray())
+                    }
+                }
+            }
+        } finally { cleanup() }
+    }
+
+    private fun handle(buf: ByteArray, size: Int) {
+        if(buf[0].toInt()==68) {
+            sink!!.write(buf,3,size)
+            ok()
+            return
+        }
+        require(buf[0] == 'C'.code.toByte())
+        execute(String(buf,3,size,Charsets.UTF_8))
+    }
+
+    private fun execute(command: String) {
+        val parts=command.split(" ")
+        when(parts.first()) {
+            "ping" -> ok("PhoneHub/1 "+Build.MODEL)
+            "identity" -> ok(service.identity())
+            "agent_version" -> ok(service.packageManager.getPackageInfo(service.packageName, 0).versionName.orEmpty())
+            "features" -> ok("scenario,screen_state,share_to,media_name,projection,selectors_v2,feed_v1,link_inbox,health_v1,editor_v1,feed_guard_v2,usb_watch_v1,usb_background_v1,wss_v1,receipts_v1")
+            "run_once" -> runOnce(command.substringAfter(' ', ""))
+            "command_results" -> {
+                val ids = command.substringAfter(' ', "").split(',')
+                ok(org.json.JSONArray(service.commandJournal.applied(ids)).toString())
+            }
+            "network_setup" -> {
+                check(channel is UsbPackets) { "Сетевую привязку можно настроить только по кабелю" }
+                service.configureNetwork(command.substringAfter(" "))
+                ok("Сетевая привязка получена")
+            }
+            "preview" -> {
+                val frame=ProjectionCapture.frame ?: error("Предпросмотр недоступен")
+                stream(frame.inputStream())
+            }
+            "capture_start" -> {
+                val requested=parts.getOrNull(1)
+                require(requested=="preview" || requested=="record")
+                check(ProjectionCapture.mode=="off") { "Захват уже активен" }
+                service.startActivity(android.content.Intent(service,ProjectionRequest::class.java)
+                    .putExtra("record",requested=="record")
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                ok()
+            }
+            "capture_status" -> ok(org.json.JSONObject()
+                .put("mode",ProjectionCapture.mode)
+                .put("message",ProjectionCapture.message).toString())
+            "capture_stop" -> {
+                if(ProjectionCapture.mode in listOf("preview","record")) {
+                    service.startService(android.content.Intent(service,ProjectionCapture::class.java)
+                        .setAction(ProjectionCapture.STOP))
+                }
+                ok()
+            }
+            "links" -> stream(SharedLinks.list(service).byteInputStream())
+            "ack_links" -> {
+                val payload=org.json.JSONArray(command.substringAfter(" "))
+                require(payload.length()<=300)
+                val ids=(0 until payload.length()).map { payload.getString(it) }.toSet()
+                SharedLinks.acknowledge(service,ids)
+                ok()
+            }
+            "files" -> stream(files().byteInputStream())
+            "feed_swipe" -> { ui.swipeFeed(command.substringAfter(" ")); ok() }
+            "feed_guarded" -> { ui.guardedFeed(org.json.JSONObject(command.substringAfter(" "))); ok() }
+            "health" -> ok(Health.read(service))
+            "state" -> ok(ui.state())
+            "wake" -> { ui.wake(); ok() }
+            "lock" -> { check(service.performGlobalAction(8)); ok() }
+            "tree" -> stream(ui.tree().byteInputStream())
+            "exists" -> ok(if(ui.inspect(command.substringAfter(" "),false)) "yes" else "no")
+            "click" -> { check(ui.inspect(command.substringAfter(" "),true)); ok() }
+            "fixture" -> {
+                service.startActivity(android.content.Intent(service,UsbFixture::class.java)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                ok()
+            }
+            "share_to" -> {
+                val data=org.json.JSONObject(command.substringAfter(" "))
+                service.shareFile(lookup(data.getString("name")),data.getString("package"),data.optString("caption"))
+                ok()
+            }
+            "fill_field" -> { ui.fillEditor(org.json.JSONObject(command.substringAfter(" "))); ok() }
+            "text_in" -> {
+                val args=org.json.JSONObject(command.substringAfter(" "))
+                service.setText(args.getString("value"),args.getString("package"))
+                ok()
+            }
+            "hide_keyboard" -> {
+                val ime=service.windows.any { it.type==android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+                if(ime) check(service.performGlobalAction(1))
+                ok()
+            }
+            "text" -> { service.setText(command.substringAfter(" ")); ok() }
+            "open" -> { service.launchApp(command.substringAfter(" ")); ok() }
+            "home","back","recent" -> {
+                check(service.performGlobalAction(when(command) { "home" -> 2; "recent" -> 3; else -> 1 }))
+                ok()
+            }
+            "tap","swipe" -> { service.gesture(parts); ok() }
+            "shot" -> stream(service.capture().inputStream())
+            "put","get","share" -> {
+                val name=command.substringAfter(" ")
+                require(name.isNotBlank() && name!="." && name!=".." && '/' !in name && '\\' !in name)
+                if(command.startsWith("put ")) {
+                    cleanup()
+                    val values=ContentValues().apply {
+                        put("_display_name",name)
+                        put("relative_path","Download/PhoneHub/")
+                        put("is_pending",1)
+                    }
+                    val mime=android.webkit.MimeTypeMap.getSingleton()
+                        .getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
+                    if(mime!=null) values.put("mime_type",mime)
+                    val uri=resolver.insert(downloads,values)!!
+                    pending=uri
+                    sink=resolver.openOutputStream(uri)!!
+                    ok()
+                } else {
+                    val uri=lookup(name)
+                    if(parts.first()=="share") { service.shareFile(uri); ok() }
+                    else stream(resolver.openInputStream(uri)!!)
+                }
+            }
+            "abort_put" -> { cleanup(); ok() }
+            "end" -> {
+                sink!!.close()
+                sink=null
+                check(resolver.update(pending!!,ContentValues().apply { put("is_pending",0) },null,null)==1)
+                val published=pending!!
+                pending=null
+                ok("FILE "+publishedName(published))
+            }
+            else -> error("Unknown command")
+        }
+    }
+}

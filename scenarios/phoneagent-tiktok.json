@@ -1,0 +1,451 @@
+{
+  "name": "TikTok • с главной",
+  "steps": [
+    {
+      "op": "wake"
+    },
+    {
+      "op": "open",
+      "package": "com.zhiliaoapp.musically"
+    },
+    {
+      "op": "wait_for_app",
+      "package": "com.zhiliaoapp.musically",
+      "timeout_ms": 6000
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Не разрешать",
+          "clickable": true
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Don’t allow",
+          "clickable": true
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Don't allow",
+          "clickable": true
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "No permitir",
+          "clickable": true
+        }
+      ],
+      "action": "click_if_present",
+      "timeout_ms": 1800
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "caption_edit"
+        }
+      ],
+      "action": "require_absent",
+      "timeout_ms": 100
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.zhiliaoapp.musically",
+          "description_contains": "Главная",
+          "clickable": true
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "description_contains": "Home",
+          "clickable": true
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "description_contains": "Inicio",
+          "clickable": true
+        }
+      ],
+      "action": "click_if_present",
+      "timeout_ms": 3000,
+      "skip_if": [
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "lsq",
+          "clickable": true
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "qti",
+          "text": "Видео"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "qti",
+          "text": "Videos"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "qti",
+          "text": "Vídeos"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "dp3"
+        }
+      ]
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "ipv",
+          "description": "Создать",
+          "clickable": true
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "description_contains": "Создать",
+          "clickable": true
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "description_contains": "Create",
+          "clickable": true
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "description_contains": "Crear",
+          "clickable": true
+        }
+      ],
+      "action": "click",
+      "timeout_ms": 8500,
+      "skip_if": [
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "lsq",
+          "clickable": true
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "qti",
+          "text": "Видео"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "qti",
+          "text": "Videos"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "qti",
+          "text": "Vídeos"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "dp3"
+        }
+      ]
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "upload_hot_area",
+          "clickable": true
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "bib",
+          "clickable": true
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "description_contains": "Загрузить"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Загрузить"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "description_contains": "Upload"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Upload"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "description_contains": "Subir"
+        }
+      ],
+      "action": "click",
+      "timeout_ms": 8500,
+      "skip_if": [
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "qti",
+          "text": "Видео"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "qti",
+          "text": "Videos"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "qti",
+          "text": "Vídeos"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "dp3"
+        }
+      ]
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "qti",
+          "text": "Видео"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "qti",
+          "text": "Videos"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "qti",
+          "text": "Vídeos"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "dp3"
+        }
+      ],
+      "action": "wait",
+      "timeout_ms": 8500
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Видео"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Videos"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Vídeos"
+        }
+      ],
+      "action": "click_if_present",
+      "timeout_ms": 2000
+    },
+    {
+      "op": "select_media",
+      "package": "com.zhiliaoapp.musically",
+      "timeout_ms": 20000,
+      "duration_fallback": true
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "ojk"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "contains": "Далее"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "contains": "Next"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "contains": "Siguiente"
+        }
+      ],
+      "action": "click",
+      "timeout_ms": 15000
+    },
+    {
+      "op": "wait",
+      "ms": 1500
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.zhiliaoapp.musically",
+          "description_contains": "Удалить звук",
+          "clickable": true
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "description_contains": "Remove sound",
+          "clickable": true
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "description_contains": "Eliminar sonido",
+          "clickable": true
+        }
+      ],
+      "action": "click_if_present",
+      "timeout_ms": 3000
+    },
+    {
+      "op": "advance_editor",
+      "ready": [
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "caption_edit"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "contains": "Add description"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "contains": "Опишите"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "contains": "Describe your video"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "contains": "Añade una descripción"
+        }
+      ],
+      "next": [
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "ojk"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "btn_next"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Next"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Далее"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Siguiente"
+        }
+      ],
+      "timeout_ms": 14000,
+      "max_steps": 3
+    },
+    {
+      "op": "fill_field",
+      "selectors": [
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "caption_edit"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "contains": "Add description"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "contains": "Опишите"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "contains": "Describe your video"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "contains": "Añade una descripción"
+        }
+      ],
+      "field": "caption",
+      "timeout_ms": 8000
+    },
+    {
+      "op": "hide_keyboard"
+    },
+    {
+      "op": "publish_any",
+      "targets": [
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "btn_post"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Post",
+          "clickable": true
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Опубликовать",
+          "clickable": true
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Publicar",
+          "clickable": true
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "description_contains": "Опубликовать",
+          "clickable": true
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "description_contains": "Post",
+          "clickable": true
+        }
+      ],
+      "confirmations": [
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Video posted"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Published successfully"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Видео опубликовано"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Публикация отправлена"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Video publicado"
+        }
+      ],
+      "timeout_ms": 90000
+    }
+  ]
+}

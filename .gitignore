@@ -1,0 +1,16 @@
+/target/
+/apkbuild/
+/dist/
+/*.exe
+/*.pdb
+/.env
+/.env.*
+/*.log
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.jks
+*.keystore
+*.p12
+*.pfx

@@ -1,0 +1,205 @@
+{
+  "name": "Threads • с главной",
+  "steps": [
+    {
+      "op": "wake"
+    },
+    {
+      "op": "open",
+      "package": "com.instagram.barcelona"
+    },
+    {
+      "op": "wait_for_app",
+      "package": "com.instagram.barcelona",
+      "timeout_ms": 6000
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.instagram.barcelona",
+          "id": "barcelona_tab_main_feed"
+        }
+      ],
+      "action": "click_if_present",
+      "timeout_ms": 2500
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.instagram.barcelona",
+          "id": "barcelona_tab_create"
+        }
+      ],
+      "action": "click",
+      "timeout_ms": 15000
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.instagram.barcelona",
+          "id": "new_thread_screen_composer"
+        }
+      ],
+      "action": "wait",
+      "timeout_ms": 20000
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.instagram.barcelona",
+          "description_contains": "Remove attachment"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "description_contains": "Удалить вложение"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "description_contains": "Eliminar archivo adjunto"
+        }
+      ],
+      "action": "require_absent",
+      "timeout_ms": 100
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.instagram.barcelona",
+          "id": "new_thread_screen_gallery_button"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "description_contains": "Add photos and videos"
+        }
+      ],
+      "action": "click",
+      "timeout_ms": 15000
+    },
+    {
+      "op": "select_media",
+      "package": "com.instagram.barcelona",
+      "timeout_ms": 20000
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.instagram.barcelona",
+          "text": "Done"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "text": "Готово"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "text": "Listo"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "text": "Hecho"
+        }
+      ],
+      "action": "click",
+      "timeout_ms": 15000
+    },
+    {
+      "op": "find_any",
+      "selectors": [
+        {
+          "package": "com.instagram.barcelona",
+          "description_contains": "Remove attachment"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "description_contains": "Удалить вложение"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "description_contains": "Удалить прикреплённый"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "description_contains": "Eliminar archivo adjunto"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "description_contains": "Quitar archivo adjunto"
+        }
+      ],
+      "action": "wait",
+      "timeout_ms": 40000
+    },
+    {
+      "op": "fill_field",
+      "selectors": [
+        {
+          "package": "com.instagram.barcelona",
+          "id": "new_thread_screen_composer"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "contains": "Start a thread"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "contains": "Начните ветку"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "contains": "Inicia un hilo"
+        }
+      ],
+      "field": "caption",
+      "timeout_ms": 8000
+    },
+    {
+      "op": "hide_keyboard"
+    },
+    {
+      "op": "publish_any",
+      "targets": [
+        {
+          "package": "com.instagram.barcelona",
+          "id": "new_thread_screen_post_button"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "text": "Post"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "text": "Опубликовать"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "text": "Publicar"
+        }
+      ],
+      "confirmations": [
+        {
+          "package": "com.instagram.barcelona",
+          "text": "Thread posted"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "text": "Your thread was posted"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "text": "Ветка опубликована"
+        },
+        {
+          "package": "com.instagram.barcelona",
+          "text": "Se publicó tu hilo"
+        }
+      ],
+      "timeout_ms": 90000
+    }
+  ]
+}

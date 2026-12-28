@@ -1,0 +1,654 @@
+use crate::{
+    jobs::{Job, Status},
+    scenario::{Scenario, Step},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::{self, Read};
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Platform {
+    TikTok,
+    Reels,
+    Shorts,
+    Facebook,
+    Threads,
+}
+
+pub const PLATFORMS: [Platform; 5] = [
+    Platform::TikTok,
+    Platform::Reels,
+    Platform::Shorts,
+    Platform::Facebook,
+    Platform::Threads,
+];
+
+impl Platform {
+    pub fn default_route(self) -> &'static str {
+        if self == Self::TikTok {
+            self.phoneagent()
+        } else {
+            self.editor()
+        }
+    }
+
+    pub fn phoneagent(self) -> &'static str {
+        match self {
+            Self::TikTok => "@phoneagent-tiktok",
+            Self::Reels => "@phoneagent-reels",
+            Self::Shorts => "@phoneagent-shorts",
+            Self::Facebook => "@phoneagent-facebook",
+            Self::Threads => "@phoneagent-threads",
+        }
+    }
+
+    pub fn editor(self) -> &'static str {
+        match self {
+            Self::TikTok => "@editor-tiktok",
+            Self::Reels => "@editor-reels",
+            Self::Shorts => "@editor-shorts",
+            Self::Facebook => "@editor-facebook",
+            Self::Threads => "@editor-threads",
+        }
+    }
+    pub fn detail(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::TikTok => ("TikTok", "com.zhiliaoapp.musically", "@tiktok"),
+            Self::Reels => ("Instagram Reels", "com.instagram.android", "@reels"),
+            Self::Shorts => ("YouTube Shorts", "com.google.android.youtube", "@shorts"),
+            Self::Facebook => ("Facebook", "com.facebook.katana", "@facebook"),
+            Self::Threads => ("Threads", "com.instagram.barcelona", "@threads"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Draft,
+    Publish,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Plan {
+    pub platform: Platform,
+    pub mode: Mode,
+    pub fingerprint: String,
+    pub size: u64,
+    #[serde(default)]
+    pub manual_start: bool,
+    #[serde(default)]
+    pub telegram: Option<TelegramArchive>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telegram_request: Option<TelegramRequest>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramRequest {
+    pub bot: String,
+    pub chat: i64,
+    pub update: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TelegramSource {
+    pub bot: String,
+    pub chat: i64,
+    pub message: i64,
+    pub topic: i64,
+    pub posted: u64,
+    pub fingerprint: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TelegramArchive {
+    pub source: TelegramSource,
+    pub destination: i64,
+    pub platforms: std::collections::BTreeSet<Platform>,
+    pub remove_source: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ResultInfo {
+    pub at: u64,
+    pub text: String,
+}
+
+pub fn validate_route(route: &Scenario, platform: Platform, mode: Mode) -> Result<(), String> {
+    route.validate()?;
+    if route.needs_review() {
+        return Err("Уберите шаги review из маршрута".into());
+    }
+    let package = platform.detail().1;
+    let mut shared = false;
+    let mut publish = 0;
+    for step in &route.steps {
+        let same = match step {
+            Step::Open { package: target }
+            | Step::WaitForApp {
+                package: target, ..
+            }
+            | Step::CaptionIn { package: target }
+            | Step::TextIn {
+                package: target, ..
+            } => target == package,
+            Step::Share { package: target } => {
+                let same = target.as_deref() == Some(package);
+                shared |= same;
+                same
+            }
+            Step::SelectMedia {
+                package: target, ..
+            } => {
+                let same = target == package;
+                shared |= same;
+                same
+            }
+            Step::AdvanceEditor { ready, next, .. } => {
+                ready.iter().chain(next).all(|s| s.package == package)
+            }
+            Step::FillField { selectors, .. } => selectors.iter().all(|s| s.package == package),
+            Step::SetAudience {
+                open,
+                made_for_kids,
+                general,
+                choice,
+            } => {
+                if mode == Mode::Publish && choice.is_none() {
+                    return Err("Укажите возрастную аудиторию YouTube".into());
+                }
+                open.iter()
+                    .chain(made_for_kids)
+                    .chain(general)
+                    .all(|s| s.package == package)
+            }
+            Step::PublishAny {
+                targets,
+                confirmations,
+                confirm_gate,
+                confirm_targets,
+                ..
+            } => {
+                if !shared {
+                    return Err("Перед публикацией нужен шаг передачи или выбора видео".into());
+                }
+                publish += 1;
+                targets
+                    .iter()
+                    .chain(confirmations)
+                    .chain(confirm_gate)
+                    .chain(confirm_targets)
+                    .all(|s| s.package == package)
+            }
+            Step::Click { selector } | Step::WaitFor { selector, .. } => {
+                selector.package == package
+            }
+            Step::FindAny {
+                selectors, skip_if, ..
+            } => selectors
+                .iter()
+                .chain(skip_if)
+                .all(|selector| selector.package == package),
+            Step::Publish {
+                target,
+                confirmation,
+                ..
+            } => {
+                if !shared {
+                    return Err("Перед публикацией нужен шаг передачи видео".into());
+                }
+                publish += 1;
+                target.package == package && confirmation.package == package
+            }
+            Step::Caption | Step::Text { .. } => false,
+            _ => true,
+        };
+        if !same {
+            return Err("Маршрут содержит действие для другого пакета или ввод без пакета".into());
+        }
+    }
+    if !shared {
+        return Err("Маршрут должен передать или выбрать ролик в целевой площадке".into());
+    }
+    if publish > 1
+        || ((publish > 0 || mode == Mode::Publish)
+            && !matches!(
+                route.steps.last(),
+                Some(Step::Publish { .. } | Step::PublishAny { .. })
+            ))
+    {
+        return Err("Для публикации нужен один завершающий шаг с подтверждением результата".into());
+    }
+    Ok(())
+}
+
+pub fn save_route(
+    route: &Scenario,
+    platform: Platform,
+    prefs: &mut crate::prefs::Preferences,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+    validate_route(route, platform, Mode::Draft)?;
+    let json = serde_json::to_vec_pretty(route)?;
+    if json.len() > 262_144 {
+        return Err("Сценарий слишком большой".into());
+    }
+    let revision = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let key = platform.phoneagent().trim_start_matches('@');
+    let path = crate::prefs::data_path(&format!("route-{key}-{}.json", revision.as_nanos()))?;
+    let mut next = prefs.clone();
+    next.routes
+        .insert(platform, path.to_string_lossy().into_owned());
+    // Queue entries keep their own copies. Commit the new revision only after it is saved.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    let saved = file.write_all(&json).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(error) = saved.and_then(|_| crate::prefs::write("preferences.json", &next)) {
+        let _ = std::fs::remove_file(path);
+        return Err(error.into());
+    }
+    *prefs = next;
+    Ok(())
+}
+
+pub fn fingerprint(path: &Path, mut stop: impl FnMut() -> bool) -> io::Result<(String, u64)> {
+    let mut file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("Нужен обычный файл"));
+    }
+    let mut hasher = Sha256::new();
+    let mut count = 0u64;
+    let mut buffer = vec![0; 128 * 1024];
+    loop {
+        if stop() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Остановлено"));
+        }
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+        count += u64::try_from(n).expect("buffer length");
+    }
+    if count == 0 {
+        return Err(io::Error::other("Пустой видеофайл"));
+    }
+    Ok((format!("{:x}", hasher.finalize()), count))
+}
+
+pub fn awaits_start(job: &Job) -> bool {
+    job.status == Status::Waiting
+        && job
+            .publication
+            .as_ref()
+            .is_some_and(|plan| plan.mode == Mode::Publish && plan.manual_start)
+}
+
+pub fn manual_key(job: &Job) -> Option<(&str, &str, u64, &str)> {
+    let plan = job.publication.as_ref()?;
+    awaits_start(job).then_some((&job.phone, &job.path, job.at, &plan.fingerprint))
+}
+
+pub fn manual_batch(queue: &[Job], first: usize) -> Vec<usize> {
+    let Some(key) = queue.get(first).and_then(manual_key) else {
+        return Vec::new();
+    };
+    queue
+        .iter()
+        .enumerate()
+        .filter_map(|(i, job)| (manual_key(job) == Some(key)).then_some(i))
+        .collect()
+}
+
+pub fn release_first(queue: &mut [Job], phone: &str, now: u64) -> usize {
+    let Some(first) = queue
+        .iter()
+        .position(|job| job.phone == phone && awaits_start(job))
+    else {
+        return 0;
+    };
+    let batch = manual_batch(queue, first);
+    for &i in &batch {
+        let job = &mut queue[i];
+        if let Some(plan) = &mut job.publication {
+            plan.manual_start = false;
+            job.at = now;
+        }
+    }
+    batch.len()
+}
+
+pub fn duplicate(queue: &[Job], job: &Job, now: u64) -> bool {
+    let Some(plan) = job.publication.as_ref() else {
+        return false;
+    };
+    queue.iter().any(|existing| {
+        let Some(prior) = existing.publication.as_ref() else {
+            return false;
+        };
+        if existing.phone != job.phone
+            || prior.platform != plan.platform
+            || prior.mode != plan.mode
+            || prior.fingerprint != plan.fingerprint
+        {
+            return false;
+        }
+        match existing.status {
+            Status::Waiting | Status::Running | Status::Uncertain => true,
+            Status::Done => {
+                now.saturating_sub(existing.result.as_ref().map_or(existing.at, |r| r.at))
+                    < 72 * 3600
+            }
+            Status::Failed | Status::Cancelled => false,
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publish_first_releases_only_the_selected_phones_first_video() {
+        let job = |phone, path, platform, manual_start| {
+            let mut plan = serde_json::json!({
+                "platform": platform, "mode":"publish", "fingerprint":"same-content", "size":9
+            });
+            if manual_start {
+                plan["manual_start"] = true.into();
+            }
+            serde_json::from_value::<Job>(serde_json::json!({
+                "phone":phone, "model":"Test", "path":path, "at":42, "status":"Waiting",
+                "publication":plan
+            }))
+            .unwrap()
+        };
+        let mut queue = [
+            job("a", "scheduled.mp4", "tik_tok", false),
+            job("a", "first.mp4", "tik_tok", true),
+            job("a", "first.mp4", "reels", true),
+            job("b", "first.mp4", "tik_tok", true),
+            job("a", "second.mp4", "tik_tok", true),
+        ];
+        assert_eq!(manual_batch(&queue, 1), [1, 2]);
+        assert!(!awaits_start(&queue[0]));
+        assert_eq!(release_first(&mut queue, "a", 100), 2);
+        assert_eq!(
+            queue.map(|job| (job.at, awaits_start(&job))),
+            [
+                (42, false),
+                (100, false),
+                (100, false),
+                (42, true),
+                (42, true)
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_share_only_supports_a_draft() {
+        let route = crate::scenario::load_ref("@tiktok").unwrap();
+        assert!(validate_route(&route, Platform::TikTok, Mode::Draft).is_ok());
+        assert!(validate_route(&route, Platform::TikTok, Mode::Publish).is_err());
+        assert!(validate_route(&route, Platform::Reels, Mode::Draft).is_err());
+    }
+
+    #[test]
+    fn phoneagent_routes_check_uploaded_filename_and_stop_before_publish() {
+        let filename = "PhoneHub route fixture.mp4";
+        for platform in PLATFORMS {
+            let mut route = crate::scenario::load_ref(platform.phoneagent()).unwrap();
+            let (_, package, _) = platform.detail();
+            let mut excluded = Vec::new();
+            for step in &mut route.steps {
+                if let Step::SetAudience { choice, .. } = step {
+                    *choice = Some(false);
+                }
+                if let Step::FindAny {
+                    selectors,
+                    action: crate::scenario::FindAction::RequireAbsent,
+                    ..
+                } = step
+                {
+                    excluded.extend(selectors.iter().map(|s| serde_json::to_value(s).unwrap()));
+                }
+            }
+            validate_route(&route, platform, Mode::Draft).unwrap();
+            validate_route(&route, platform, Mode::Publish).unwrap();
+            let Some(Step::PublishAny { targets, .. }) = route.steps.last() else {
+                panic!("Missing publication targets");
+            };
+            let targets = targets
+                .iter()
+                .map(|s| serde_json::to_value(s).unwrap())
+                .collect::<Vec<_>>();
+            let mut opened = false;
+            let mut selected = false;
+            let mut filled = false;
+            let mut checked_final = false;
+            let (_, reached_finish) = route
+                .run_mode(
+                    "Тест маршрута",
+                    Some(filename),
+                    false,
+                    || false,
+                    |_, _, _| {},
+                    |cmd| {
+                        if matches!(cmd, "wake" | "hide_keyboard") {
+                            return Ok("OK".into());
+                        }
+                        if cmd == "state" {
+                            assert!(opened);
+                            return Ok(serde_json::json!({
+                                "screen": true, "locked": false, "package": package
+                            })
+                            .to_string());
+                        }
+                        let (op, payload) = cmd.split_once(' ').unwrap();
+                        if op == "open" {
+                            assert_eq!(payload, package);
+                            opened = true;
+                            return Ok("OK".into());
+                        }
+                        assert!(opened);
+                        let selector: serde_json::Value = serde_json::from_str(payload)?;
+                        if targets.contains(&selector) {
+                            assert_eq!(op, "exists");
+                            assert!(filled);
+                            checked_final = true;
+                        }
+                        match op {
+                            "exists" => {
+                                let present =
+                                    selector["text"] != filename && !excluded.contains(&selector);
+                                Ok(if present { "yes" } else { "no" }.into())
+                            }
+                            "click" => {
+                                selected |= selector["description"] == filename;
+                                Ok("OK".into())
+                            }
+                            "fill_field" => {
+                                assert!(selected);
+                                filled = true;
+                                Ok("OK".into())
+                            }
+                            _ => panic!("Unexpected command {op}"),
+                        }
+                    },
+                )
+                .unwrap_or_else(|error| panic!("{platform:?}: {error}"));
+            assert!(reached_finish && checked_final);
+        }
+    }
+
+    #[test]
+    fn built_in_editors_complete_dry_passes_and_checked_publication() {
+        use crate::scenario::{MediaField, Step};
+        for platform in super::PLATFORMS {
+            let mut route = crate::scenario::load_ref(platform.editor()).unwrap();
+            let package = platform.detail().1;
+            for step in &mut route.steps {
+                if let Step::SetAudience { choice, .. } = step {
+                    *choice = Some(false);
+                }
+            }
+            assert!(validate_route(&route, platform, Mode::Draft).is_ok());
+            assert!(validate_route(&route, platform, Mode::Publish).is_ok());
+            for live in [false, true] {
+                struct Fixture {
+                    uploaded: bool,
+                    audience: bool,
+                    posted: bool,
+                    confirm: bool,
+                    field: bool,
+                }
+                let mut device = Fixture {
+                    uploaded: false,
+                    audience: false,
+                    posted: false,
+                    confirm: false,
+                    field: false,
+                };
+                let (ready, publish, success, gate, follow) = {
+                    let ready = route
+                        .steps
+                        .iter()
+                        .find_map(|s| match s {
+                            Step::AdvanceEditor { ready, .. } => Some(&ready[0]),
+                            _ => None,
+                        })
+                        .unwrap();
+                    let Step::PublishAny {
+                        targets,
+                        confirmations,
+                        confirm_gate,
+                        confirm_targets,
+                        ..
+                    } = route.steps.last().unwrap()
+                    else {
+                        panic!("missing final step")
+                    };
+                    (
+                        ready,
+                        &targets[0],
+                        &confirmations[0],
+                        confirm_gate.first(),
+                        confirm_targets.first(),
+                    )
+                };
+                let same = |a: &serde_json::Value, b: &crate::scenario::Selector| {
+                    *a == serde_json::to_value(b).unwrap()
+                };
+                let result = route
+                    .run_mode(
+                        "Заголовок
+Описание",
+                        Some("fixture.mp4"),
+                        live,
+                        || false,
+                        |_, _, _| {},
+                        |cmd| {
+                            if cmd == "wake" || cmd == "hide_keyboard" {
+                                return Ok("OK".into());
+                            }
+                            let (op, body) = cmd
+                                .split_once(' ')
+                                .ok_or("missing fixture command payload")?;
+                            let body: serde_json::Value = serde_json::from_str(body)?;
+                            if op == "share_to" {
+                                assert_eq!(body["package"], package);
+                                assert_eq!(body["name"], "fixture.mp4");
+                                device.uploaded = true;
+                                return Ok("OK".into());
+                            }
+                            if op == "fill_field" {
+                                assert!(device.uploaded && same(&body["selector"], ready));
+                                let title = route.steps.iter().any(|step| {
+                                    matches!(
+                                        step,
+                                        Step::FillField {
+                                            field: MediaField::Title,
+                                            ..
+                                        }
+                                    )
+                                });
+                                assert_eq!(
+                                    body["value"],
+                                    if title {
+                                        "Заголовок"
+                                    } else {
+                                        "Заголовок
+Описание"
+                                    }
+                                );
+                                device.field = true;
+                                return Ok("OK".into());
+                            }
+                            if op == "exists" {
+                                let found = if same(&body, publish) {
+                                    device.field
+                                } else if same(&body, ready) {
+                                    device.uploaded
+                                } else if same(&body, success) {
+                                    device.posted
+                                } else if gate.is_some_and(|s| same(&body, s))
+                                    || follow.is_some_and(|s| same(&body, s))
+                                {
+                                    device.confirm
+                                } else if body["text"] == "Select audience" {
+                                    !device.audience
+                                } else if body["text"] == "No, it's not made for kids" {
+                                    device.audience
+                                } else {
+                                    false
+                                };
+                                return Ok(if found { "yes" } else { "no" }.into());
+                            }
+                            assert_eq!(op, "click");
+                            if body["text"] == "Select audience" {
+                                device.audience = true;
+                            } else if body["text"] == "No, it's not made for kids" {
+                                device.audience = false;
+                            } else if same(&body, publish) {
+                                assert!(live && device.field && !device.posted);
+                                if gate.is_some() {
+                                    device.confirm = true;
+                                } else {
+                                    device.posted = true;
+                                }
+                            } else if follow.is_some_and(|s| same(&body, s)) {
+                                assert!(live && device.confirm && !device.posted);
+                                device.posted = true;
+                                device.confirm = false;
+                            } else {
+                                panic!("unexpected click");
+                            }
+                            Ok("OK".into())
+                        },
+                    )
+                    .unwrap();
+                assert!(device.field);
+                assert_eq!(device.posted, live);
+                assert_eq!(result.1, !live);
+            }
+        }
+    }
+
+    #[test]
+    fn fingerprint_detects_changed_media() {
+        let base =
+            std::env::temp_dir().join(format!("phonehub-fingerprint-{}.txt", std::process::id()));
+        std::fs::write(&base, b"first").unwrap();
+        let initial = fingerprint(&base, || false).unwrap();
+        std::fs::write(&base, b"other").unwrap();
+        let changed = fingerprint(&base, || false).unwrap();
+        std::fs::remove_file(base).unwrap();
+        assert_ne!(initial.0, changed.0);
+        assert_eq!(initial.1, changed.1);
+    }
+}

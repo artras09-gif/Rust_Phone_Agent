@@ -1,0 +1,1408 @@
+use crate::network::{Channel, Network};
+use crate::receipts::Store;
+use rusb::{Device, DeviceHandle, Direction, GlobalContext, TransferType};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::Path,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc::{Receiver, Sender},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Handle = DeviceHandle<GlobalContext>;
+const TIME: Duration = Duration::from_secs(12);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+#[derive(Clone)]
+pub struct Phone {
+    pub key: String,
+    pub aoa: bool,
+    pub initial_idle: bool,
+    device: Option<Device<GlobalContext>>,
+    pub paired: Option<String>,
+}
+pub fn scan() -> Result<Vec<Phone>> {
+    let mut list = Vec::new();
+    for device in rusb::devices()?.iter() {
+        let Ok(d) = device.device_descriptor() else {
+            continue;
+        };
+        let aoa =
+            d.vendor_id() == 0x18d1 && matches!(d.product_id(), 0x2d00 | 0x2d01 | 0x2d04 | 0x2d05);
+        let initial_idle = (d.vendor_id(), d.product_id()) == (0x18d1, 0x4ee7);
+        let initial_mode = d.vendor_id() == 0x2717 || initial_idle;
+        if !aoa && !initial_mode {
+            continue;
+        }
+        let ports = device.port_numbers().unwrap_or_default();
+        let route = if ports.is_empty() {
+            format!("addr {}", device.address())
+        } else {
+            ports
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(".")
+        };
+        list.push(Phone {
+            key: format!("USB {} / {}", device.bus_number(), route),
+            aoa,
+            initial_idle,
+            device: Some(device),
+            paired: None,
+        });
+    }
+    list.sort_by_key(|p| p.key.clone());
+    Ok(list)
+}
+pub fn with_network(mut phones: Vec<Phone>, network: &Network) -> Vec<Phone> {
+    for (port, id) in network.phones() {
+        if let Some(phone) = phones.iter_mut().find(|phone| phone.key == port) {
+            phone.paired = Some(id);
+        } else {
+            phones.push(Phone {
+                key: port,
+                aoa: false,
+                initial_idle: false,
+                device: None,
+                paired: Some(id),
+            });
+        }
+    }
+    phones
+}
+
+impl Phone {
+    pub fn switch(&self) -> Result<()> {
+        let h = self.device.as_ref().ok_or("USB не подключён")?.open()?;
+        let mut ver = [0; 2];
+        if h.read_control(0xc0, 51, 0, 0, &mut ver, TIME)? != 2 || u16::from_le_bytes(ver) == 0 {
+            return Err("AOA unavailable".into());
+        }
+        for (i, s) in [
+            "PhoneHub",
+            "PhoneHub USB",
+            "USB control",
+            "1",
+            "",
+            "PhoneHub01",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let v = format!("{s}\0");
+            if h.write_control(0x40, 52, 0, i as u16, v.as_bytes(), TIME)? != v.len() {
+                return Err("AOA setup".into());
+            }
+        }
+        h.write_control(0x40, 53, 0, 0, &[], TIME)?;
+        drop(h);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            if scan()?
+                .iter()
+                .any(|phone| phone.aoa && phone.key == self.key)
+            {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        Err("Телефон не перешёл в AOA после запроса".into())
+    }
+    fn open(&self) -> Result<Link> {
+        let h = self.device.as_ref().ok_or("USB не подключён")?.open()?;
+        let config = self
+            .device
+            .as_ref()
+            .ok_or("USB не подключён")?
+            .config_descriptor(0)?;
+        let alt = config
+            .interfaces()
+            .next()
+            .and_then(|i| i.descriptors().next())
+            .ok_or("Interface")?;
+        let ep = |dir| {
+            alt.endpoint_descriptors()
+                .find(|e| e.direction() == dir && e.transfer_type() == TransferType::Bulk)
+                .map(|e| e.address())
+                .ok_or("Bulk endpoint")
+        };
+        h.claim_interface(alt.interface_number())?;
+        Ok(Link::new(Transport::Usb {
+            h,
+            input: ep(Direction::In)?,
+            output: ep(Direction::Out)?,
+        }))
+    }
+}
+struct Link {
+    medium: Transport,
+    receipt_target: std::cell::OnceCell<(String, Store)>,
+}
+
+enum Transport {
+    Usb {
+        h: Handle,
+        input: u8,
+        output: u8,
+    },
+    Network(Arc<Channel>),
+    #[cfg(test)]
+    MockUsb(Sender<Vec<u8>>, Receiver<Vec<u8>>),
+}
+#[derive(serde::Deserialize)]
+struct DisplayState {
+    screen: bool,
+    locked: bool,
+    package: String,
+}
+
+fn packet(tag: u8, data: &[u8]) -> Vec<u8> {
+    let mut v = vec![tag, (data.len() >> 8) as u8, data.len() as u8];
+    v.extend(data);
+    if v.len() % 2 == 0 {
+        v.push(0)
+    }
+    v
+}
+impl Link {
+    fn new(medium: Transport) -> Self {
+        Self {
+            medium,
+            receipt_target: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn network_channel(&self) -> Option<&Arc<Channel>> {
+        match &self.medium {
+            Transport::Network(channel) => Some(channel),
+            Transport::Usb { .. } => None,
+            #[cfg(test)]
+            Transport::MockUsb(..) => None,
+        }
+    }
+
+    fn reconcile_commands(&self) -> Result<usize> {
+        let Some((phone, store)) = self.receipt_target.get() else {
+            return Ok(0);
+        };
+        let ids = store.unconfirmed(phone)?;
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let query = format!("command_results {}", ids.join(","));
+        let response = self.probe(&query)?;
+        let applied = serde_json::from_str::<Vec<String>>(&response)?;
+        Ok(store.confirm(phone, &ids, &applied)?)
+    }
+
+    fn send(&self, tag: u8, data: &[u8]) -> Result<()> {
+        self.send_timeout(tag, data, TIME)
+    }
+    fn send_timeout(&self, tag: u8, data: &[u8], timeout: Duration) -> Result<()> {
+        if data.len() > 16000 {
+            return Err("Packet size".into());
+        }
+        let v = packet(tag, data);
+        match &self.medium {
+            Transport::Usb { h, output, .. } => {
+                if h.write_bulk(*output, &v, timeout)? != v.len() {
+                    return Err("Short write".into());
+                }
+            }
+            Transport::Network(channel) => channel.send(v, timeout)?,
+            #[cfg(test)]
+            Transport::MockUsb(tx, _) => tx.send(v)?,
+        }
+        Ok(())
+    }
+    fn request(&self, cmd: &str, sink: &mut dyn Write) -> Result<String> {
+        self.send(b'C', cmd.as_bytes())?;
+        self.receive(cmd, sink)
+    }
+    fn ping(&self) -> Result<String> {
+        self.ping_with(PROBE_TIMEOUT)
+    }
+    fn ping_with(&self, timeout: Duration) -> Result<String> {
+        self.send_timeout(b'C', b"ping", timeout)?;
+        Ok(self
+            .receive_timeout("ping", &mut std::io::sink(), timeout)?
+            .strip_prefix("PhoneHub/1 ")
+            .ok_or("Unexpected USB peer")?
+            .to_owned())
+    }
+    fn probe(&self, cmd: &str) -> Result<String> {
+        self.send_timeout(b'C', cmd.as_bytes(), PROBE_TIMEOUT)?;
+        self.receive_timeout(cmd, &mut std::io::sink(), PROBE_TIMEOUT)
+    }
+    fn receive(&self, cmd: &str, sink: &mut dyn Write) -> Result<String> {
+        self.receive_timeout(cmd, sink, TIME)
+    }
+    fn receive_timeout(
+        &self,
+        cmd: &str,
+        sink: &mut dyn Write,
+        timeout: Duration,
+    ) -> Result<String> {
+        let mut v = [0; 16384];
+        let mut total = 0usize;
+        loop {
+            let n = match &self.medium {
+                Transport::Usb { h, input, .. } => h.read_bulk(*input, &mut v, timeout)?,
+                Transport::Network(channel) => channel.receive(&mut v, timeout)?,
+                #[cfg(test)]
+                Transport::MockUsb(_, rx) => {
+                    let packet = rx.recv_timeout(timeout)?;
+                    v[..packet.len()].copy_from_slice(&packet);
+                    packet.len()
+                }
+            };
+            let len = u16::from_be_bytes([v[1], v[2]]) as usize;
+            if len > 16000 || n != 3 + len + len % 2 {
+                return Err("Invalid frame".into());
+            }
+            let payload = &v[3..3 + len];
+            match v[0] {
+                b'O' => return Ok(String::from_utf8_lossy(payload).into_owned()),
+                b'E' => return Err(String::from_utf8_lossy(payload).into_owned().into()),
+                b'D' => {
+                    total += len;
+                    if matches!(cmd, "ping" | "identity" | "features") {
+                        return Err("Неожиданный поток данных во время проверки связи".into());
+                    }
+                    if matches!(cmd, "shot" | "tree" | "preview" | "files" | "links")
+                        && total > 32000000
+                    {
+                        return Err("Image too large".into());
+                    }
+                    sink.write_all(payload)?
+                }
+                _ => return Err("Unknown packet".into()),
+            }
+        }
+    }
+    fn command(&self, cmd: &str) -> Result<String> {
+        let kind = cmd.split_once(' ').map_or(cmd, |(kind, _)| kind);
+        if let Some((phone, store)) = self
+            .receipt_target
+            .get()
+            .filter(|_| crate::receipts::tracked(kind))
+        {
+            let id = store.record(phone, kind)?;
+            let wire = format!("run_once {id} {cmd}");
+            let response = self
+                .request(&wire, &mut std::io::sink())
+                .map_err(|error| format!("Проверьте телефон · команда {id} · {error}"))?;
+            let result = response
+                .strip_prefix(id.as_str())
+                .and_then(|value| value.strip_prefix(' '))
+                .ok_or_else(|| {
+                    format!("Проверьте телефон · команда {id} · не совпал идентификатор ответа")
+                })?;
+            store.confirm(phone, std::slice::from_ref(&id), std::slice::from_ref(&id))?;
+            return Ok(result.to_owned());
+        }
+        self.request(cmd, &mut std::io::sink())
+    }
+    fn display_state(&self) -> Result<DisplayState> {
+        Ok(serde_json::from_str(&self.probe("state")?)?)
+    }
+
+    fn wake_display(&self) -> Result<String> {
+        match self.display_state().map(|state| state.screen) {
+            Ok(true) => return Ok("Экран включён".into()),
+            Ok(false) => {}
+            Err(_) => return self.command("wake"),
+        }
+        let _ = self.probe("wake");
+        std::thread::sleep(Duration::from_millis(450));
+        if self.display_state()?.screen {
+            return Ok("Экран включён".into());
+        }
+
+        self.send_hid_wake()?;
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(200));
+            if self.display_state()?.screen {
+                return Ok("Экран включён".into());
+            }
+        }
+        Err("Android принял команду пробуждения, но экран не включился".into())
+    }
+
+    fn unlock_by_swipe(&self) -> Result<String> {
+        self.wake_display()?;
+        let state = self.display_state()?;
+        if state.screen && !state.locked {
+            return Ok("Экран разблокирован".into());
+        }
+        if !state.screen || state.package != "com.android.systemui" {
+            return Err("Не удалось подтвердить системный экран блокировки".into());
+        }
+
+        // A single normal lock-screen swipe. Android handles any authentication prompt.
+        self.probe("swipe 5000 8600 5000 2400")?;
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(200));
+            let state = self.display_state()?;
+            if state.screen && !state.locked {
+                return Ok("Экран разблокирован".into());
+            }
+        }
+        Err("После свайпа Android не снял блокировку".into())
+    }
+
+    fn send_hid_wake(&self) -> Result<()> {
+        // AOA 2.0 HID requests use the control endpoint; this device has one wake key.
+        const HID_ID: u16 = 0x5048;
+        const REGISTER: u8 = 54;
+        const UNREGISTER: u8 = 55;
+        const DESCRIPTOR: u8 = 56;
+        const EVENT: u8 = 57;
+        const WAKE_KEY: &[u8] = &[
+            0x05, 0x01, // Generic Desktop usage page
+            0x09, 0x80, // System Control
+            0xa1, 0x01, // Application collection
+            0x09, 0x83, // System Wake Up
+            0x15, 0x00, 0x25, 0x01, // Logical values 0..1
+            0x75, 0x01, 0x95, 0x01, 0x81, 0x02, // One input bit
+            0x75, 0x07, 0x95, 0x01, 0x81, 0x03, // Seven padding bits
+            0xc0, // End collection
+        ];
+        let Transport::Usb { h, .. } = &self.medium else {
+            return Err("Телефон не подтвердил пробуждение по сети".into());
+        };
+        let control = |request, index, data: &[u8]| -> Result<()> {
+            let count = h.write_control(0x40, request, HID_ID, index, data, PROBE_TIMEOUT)?;
+            if count != data.len() {
+                return Err("Неполная команда USB HID".into());
+            }
+            Ok(())
+        };
+
+        control(REGISTER, WAKE_KEY.len() as u16, &[])?;
+        let result = (|| {
+            control(DESCRIPTOR, 0, WAKE_KEY)?;
+            // Android registers the input device asynchronously.
+            std::thread::sleep(Duration::from_millis(500));
+            control(EVENT, 0, &[1])?;
+            std::thread::sleep(Duration::from_millis(80));
+            control(EVENT, 0, &[0])
+        })();
+        let cleanup = control(UNREGISTER, 0, &[]);
+        result.and(cleanup)
+    }
+
+    fn identity(&self) -> Option<String> {
+        self.probe("identity").ok().filter(|value| {
+            value.len() == 36 && value.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        })
+    }
+    fn capabilities(&self) -> Capabilities {
+        let response = self.probe("features").unwrap_or_default();
+        let mut result = Capabilities::default();
+        for feature in response.split(',') {
+            match feature {
+                "scenario" => result.scenarios = true,
+                "projection" => result.projection = true,
+                "selectors_v2" => result.selectors_v2 = true,
+                "feed_v1" => result.feed = true,
+                "feed_guard_v2" => result.feed_guard = true,
+                "usb_watch_v1" => result.usb_watch = true,
+                "usb_background_v1" => result.usb_background = true,
+                "link_inbox" => result.links = true,
+                "health_v1" => result.health = true,
+                "editor_v1" => result.editor = true,
+                "receipts_v1" => result.receipts = true,
+                _ => {}
+            }
+        }
+        result
+    }
+    fn upload(&self, path: &str, cancelled: impl Fn() -> bool) -> Result<String> {
+        self.upload_checked(path, None, cancelled)
+    }
+
+    fn upload_checked(
+        &self,
+        path: &str,
+        plan: Option<&crate::posting::Plan>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let mut file = File::open(path)?;
+        if let Some(plan) = plan {
+            if file.metadata()?.len() != plan.size {
+                return Err("Размер видео изменился после постановки в очередь".into());
+            }
+        }
+        let name = Path::new(path).file_name().ok_or("File")?.to_string_lossy();
+        if cancelled() {
+            return Err("Отправка остановлена".into());
+        }
+        self.command(&format!("put {name}"))?;
+        let sent = (|| -> Result<()> {
+            let mut checksum = plan.map(|_| Sha256::new());
+            let mut buffer = [0; 16000];
+            loop {
+                if cancelled() {
+                    return Err("Отправка остановлена".into());
+                }
+                let n = file.read(&mut buffer)?;
+                if n == 0 {
+                    break;
+                }
+                if let Some(digest) = &mut checksum {
+                    digest.update(&buffer[..n]);
+                }
+                self.send(b'D', &buffer[..n])?;
+                self.receive("chunk", &mut std::io::sink())?;
+            }
+            if let Some((hash, plan)) = checksum.zip(plan) {
+                if format!("{:x}", hash.finalize()) != plan.fingerprint {
+                    return Err("Видео изменилось после постановки в очередь".into());
+                }
+            }
+            if cancelled() {
+                return Err("Отправка остановлена".into());
+            }
+            Ok(())
+        })();
+        if let Err(error) = sent {
+            let _ = self.command("abort_put");
+            return Err(error);
+        }
+        let response = self.command("end")?;
+        Ok(response.strip_prefix("FILE ").unwrap_or(&name).to_owned())
+    }
+
+    fn read_tree_command(&self, command: &str) -> Result<String> {
+        if command == "unlock-swipe" {
+            return self.unlock_by_swipe();
+        }
+        if let Some(package) = command.strip_prefix("open ") {
+            return self.open_app(package);
+        }
+        if command == "tree" {
+            let mut content = Vec::new();
+            self.request(command, &mut content)?;
+            Ok(String::from_utf8(content)?)
+        } else {
+            self.command(command)
+        }
+    }
+
+    fn wait_for_package(&self, package: &str, timeout: Duration) -> Result<bool> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let state = self.display_state()?;
+            if !state.screen || state.locked {
+                return Err("Экран выключен или телефон заблокирован".into());
+            }
+            if state.package == package {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(180));
+        }
+    }
+
+    fn open_app(&self, package: &str) -> Result<String> {
+        const LAUNCHER: &str = "com.miui.home";
+        const PHONEHUB: &str = "io.phonehub.usb";
+        let command = format!("open {package}");
+        let label = match package {
+            "com.zhiliaoapp.musically" => "TikTok",
+            "com.google.android.youtube" => "YouTube",
+            _ => return self.command(&command),
+        };
+        self.unlock_by_swipe()?;
+        if self.display_state()?.package == package {
+            return Ok("Приложение уже открыто".into());
+        }
+        self.command(&command)?;
+        if self.wait_for_package(package, Duration::from_secs(3))? {
+            return Ok("Приложение открыто".into());
+        }
+
+        let mut cards = (None, None);
+        if self.display_state()?.package == LAUNCHER {
+            let tree = self.read_tree_command("tree")?;
+            cards = (
+                recent_card(&tree, label)?,
+                recent_card(&tree, "PhoneHub USB")?,
+            );
+        }
+        if cards.0.is_none() && cards.1.is_none() {
+            self.command("recent")?;
+            if self.wait_for_package(LAUNCHER, Duration::from_secs(2))? {
+                std::thread::sleep(Duration::from_millis(550));
+                let tree = self.read_tree_command("tree")?;
+                cards = (
+                    recent_card(&tree, label)?,
+                    recent_card(&tree, "PhoneHub USB")?,
+                );
+            }
+        }
+        if let Some(selector) = cards.0 {
+            self.command(&format!("click {selector}"))?;
+            if self.wait_for_package(package, Duration::from_secs(5))? {
+                return Ok("Приложение открыто из недавних".into());
+            }
+        } else if let Some(selector) = cards.1 {
+            self.command(&format!("click {selector}"))?;
+            if self.wait_for_package(PHONEHUB, Duration::from_secs(3))? {
+                self.command(&command)?;
+                if self.wait_for_package(package, Duration::from_secs(6))? {
+                    return Ok("Приложение открыто из PhoneHub".into());
+                }
+            }
+        }
+
+        self.command("home")?;
+        if self.wait_for_package(LAUNCHER, Duration::from_secs(2))? {
+            let shortcut =
+                |text| serde_json::json!({"package": LAUNCHER, "id": "icon_title", "text": text});
+            let target = shortcut(label);
+            let mut found = self.command(&format!("exists {target}"))? == "yes";
+            if !found && label == "YouTube" {
+                let folder = shortcut("Google");
+                if self.command(&format!("exists {folder}"))? == "yes" {
+                    self.command(&format!("click {folder}"))?;
+                    std::thread::sleep(Duration::from_millis(500));
+                    found = self.command(&format!("exists {target}"))? == "yes";
+                }
+            }
+            if found {
+                self.command(&format!("click {target}"))?;
+                if self.wait_for_package(package, Duration::from_secs(6))? {
+                    return Ok("Приложение открыто с рабочего стола".into());
+                }
+            }
+        }
+
+        Err(
+            format!("Android не открыл {label}. Откройте приложение на телефоне и повторите")
+                .into(),
+        )
+    }
+
+    fn review_feed_frame(
+        &self,
+        config: &crate::feed::Config,
+        vision: &crate::api::VisionSlot,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Option<crate::feed::VisionReview>> {
+        let client = vision.read().ok().and_then(|value| value.clone());
+        let Some(client) = client.filter(|client| client.active()) else {
+            return Ok(None);
+        };
+        if cancelled()
+            || !crate::feed::frame_allowed(config.platform, |cmd| self.read_tree_command(cmd))?
+        {
+            return Ok(None);
+        }
+        let mut frame = Vec::new();
+        self.request("shot", &mut frame)?;
+        if cancelled()
+            || !client.active()
+            || !crate::feed::frame_allowed(config.platform, |cmd| self.read_tree_command(cmd))?
+        {
+            return Ok(None);
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let preferences = config.preferences.clone();
+        let platform = config.platform;
+        let worker = client.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(worker.review(&frame, platform, &preferences));
+        });
+        loop {
+            if cancelled() || !client.active() {
+                return Ok(None);
+            }
+            match receiver.recv_timeout(Duration::from_millis(100)) {
+                Ok(result) => return result.map(Some).map_err(Into::into),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            }
+        }
+    }
+
+    fn run_job(
+        &self,
+        request: &crate::jobs::Run,
+        tx: &Sender<Event>,
+        vision: &crate::api::VisionSlot,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<String> {
+        let task = &request.job;
+        let job_id = request.id;
+        if self.identity().as_deref() != Some(task.phone.as_str()) {
+            return Err("Подключён другой телефон".into());
+        }
+        if let Some(config) = &task.analytics {
+            if !self.capabilities().selectors_v2 {
+                return Err("Для аналитики нужен APK 0.5 или новее".into());
+            }
+            let _ = tx.send(Event::Progress(format!(
+                "{} • Сбор статистики",
+                config.platform.detail().0
+            )));
+            let snapshot = crate::analytics::collect(
+                config,
+                &cancelled,
+                |cmd| {
+                    if cmd == "tree" {
+                        let mut bytes = Vec::new();
+                        self.request(cmd, &mut bytes)?;
+                        Ok(String::from_utf8(bytes)?)
+                    } else {
+                        self.command(cmd)
+                    }
+                },
+                || {
+                    let mut jpeg = Vec::new();
+                    self.request("shot", &mut jpeg)?;
+                    Ok(jpeg)
+                },
+                |jpeg| crate::analytics::save_shot(&task.phone, config.platform, jpeg),
+            )?;
+            let shown = snapshot.count();
+            let _ = tx.send(Event::Analytics(job_id, snapshot));
+            return Ok(format!(
+                "{} • Снимок сохранён · подтверждено показателей: {shown}",
+                config.platform.detail().0
+            ));
+        }
+        if let Some(config) = &task.feed {
+            let capabilities = self.capabilities();
+            if !capabilities.feed {
+                return Err("Для просмотра лент нужен APK 0.6".into());
+            }
+            let report = crate::feed::run(
+                config,
+                &cancelled,
+                |report| {
+                    let _ = tx.send(Event::Progress(format!(
+                        "{} • Снимков интерфейса {} · свайпов {} · возвратов {}",
+                        config.platform.title(),
+                        report.samples,
+                        report.swipes,
+                        report.recoveries
+                    )));
+                },
+                |cmd| self.read_tree_command(cmd),
+                &request.feed_history,
+                capabilities.feed_guard,
+                |config| self.review_feed_frame(config, vision, &cancelled),
+            );
+            let outcome = report.outcome.clone();
+            let success = outcome == "Завершено";
+            let _ = tx.send(Event::FeedReport(job_id, report));
+            return if success {
+                Ok(format!("{} • {outcome}", config.platform.title()))
+            } else {
+                Err(outcome.into())
+            };
+        }
+        if let Some(scenario) = &task.scenario {
+            if scenario.needs_review() {
+                return Err("В сценарии есть неперенесённые шаги".into());
+            }
+            let capabilities = self.capabilities();
+            if !capabilities.scenarios {
+                return Err("Для сценариев нужен APK 0.3".into());
+            }
+            if scenario.needs_editor_agent() && !capabilities.editor {
+                return Err("Для проверки полей редактора нужен APK 0.9".into());
+            }
+            if scenario.needs_extended_agent() && !capabilities.selectors_v2 {
+                return Err("Для этого сценария нужен APK 0.5".into());
+            }
+        }
+        if let Some(plan) = &task.publication {
+            let route = task
+                .scenario
+                .as_ref()
+                .ok_or("Маршрут публикации не задан")?;
+            crate::posting::validate_route(route, plan.platform, plan.mode)?;
+        }
+        let file = if task.path.is_empty() {
+            None
+        } else {
+            Some(self.upload_checked(&task.path, task.publication.as_ref(), &cancelled)?)
+        };
+        if let Some(scenario) = &task.scenario {
+            let live = task
+                .publication
+                .as_ref()
+                .is_some_and(|plan| plan.mode == crate::posting::Mode::Publish);
+            let (count, stopped_before_publish) = scenario.run_mode(
+                &task.caption,
+                file.as_deref(),
+                live,
+                cancelled,
+                |index, total, operation| {
+                    let _ = tx.send(Event::Progress(format!("{index}/{total} • {operation}")));
+                },
+                |cmd| {
+                    if cmd == "select_recent_tiktok_video" {
+                        let duration = crate::media::duration_seconds(Path::new(&task.path))
+                            .ok_or("Не удалось прочитать длительность переданного ролика")?;
+                        select_tiktok_video(duration, |command| self.read_tree_command(command))
+                    } else {
+                        self.read_tree_command(cmd)
+                    }
+                },
+            )?;
+            if stopped_before_publish {
+                return Ok("Пробный прогон • кнопка публикации найдена".into());
+            }
+            if let Some(plan) = &task.publication {
+                let title = plan.platform.detail().0;
+                return Ok(if live {
+                    format!("{title} • подтверждение публикации получено")
+                } else {
+                    format!("{title} • видео передано в редактор")
+                });
+            }
+            return Ok(format!("Сценарий выполнен • {count} шагов"));
+        }
+        Ok(format!("Передано • {}", file.ok_or("Нужен файл")?))
+    }
+    fn execute(&self, cmd: &str, events: &Sender<Event>) -> Result<String> {
+        if cmd == "wake" {
+            return self.wake_display();
+        }
+        if cmd == "unlock-swipe" {
+            return self.unlock_by_swipe();
+        }
+        if let Some(path) = cmd.strip_prefix("put ") {
+            return Ok(format!("Передано • {}", self.upload(path, || false)?));
+        }
+        if matches!(
+            cmd,
+            "tree" | "state" | "capture_status" | "files" | "links" | "health"
+        ) {
+            let data = if matches!(cmd, "tree" | "files" | "links") {
+                let mut bytes = Vec::new();
+                self.request(cmd, &mut bytes)?;
+                String::from_utf8(bytes)?
+            } else {
+                self.command(cmd)?
+            };
+            tx_diagnostic(events, cmd, data);
+            return Ok("Диагностика получена".into());
+        }
+        if matches!(cmd, "shot" | "preview") {
+            let mut data = Vec::new();
+            self.request(cmd, &mut data)?;
+            let img = image::load_from_memory(&data)?.to_rgba8();
+            let color = eframe::egui::ColorImage::from_rgba_unmultiplied(
+                [img.width() as usize, img.height() as usize],
+                &img,
+            );
+            events
+                .send(Event::Screen(color, data, cmd == "preview"))
+                .ok();
+            return Ok("Снимок получен".into());
+        }
+        if cmd.starts_with("get ") {
+            let suffix = std::path::Path::new(cmd.strip_prefix("get ").unwrap_or_default())
+                .extension()
+                .and_then(|s| s.to_str())
+                .filter(|s| s.len() <= 12 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+                .unwrap_or("bin");
+            let path = destination(suffix);
+            let mut f = File::create_new(&path)?;
+            if let Err(e) = self.request(cmd, &mut f) {
+                drop(f);
+                std::fs::remove_file(&path).ok();
+                return Err(e);
+            }
+            return Ok(path.display().to_string());
+        }
+        if let Some(package) = cmd.strip_prefix("open ") {
+            self.open_app(package)
+        } else {
+            self.command(cmd)
+        }
+    }
+}
+
+fn recent_card(tree: &str, title: &str) -> Result<Option<serde_json::Value>> {
+    let nodes: Vec<serde_json::Value> = serde_json::from_str(tree)?;
+    let mut matching = nodes.iter().filter_map(|node| {
+        let description = node["description"].as_str()?;
+        let name = description.split([',', '，']).next()?.trim();
+        (node["package"] == "com.miui.home"
+            && node["id"] == ""
+            && node["clickable"] == true
+            && name.eq_ignore_ascii_case(title))
+        .then_some(description)
+    });
+    let first = matching.next();
+    if matching.next().is_some() {
+        return Ok(None);
+    }
+    Ok(first.map(|description| {
+        serde_json::json!({"package":"com.miui.home", "description":description, "clickable":true})
+    }))
+}
+pub fn destination(ext: &str) -> std::path::PathBuf {
+    let id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    std::env::current_exe().unwrap().with_file_name(format!(
+        "Hub-{}-{id}.{ext}",
+        std::thread::current()
+            .name()
+            .unwrap_or("usb")
+            .replace(['/', ':'], "_")
+    ))
+}
+fn tx_diagnostic(events: &Sender<Event>, kind: &str, data: String) {
+    events.send(Event::Diagnostic(kind.to_owned(), data)).ok();
+}
+#[derive(Default, Clone, Copy)]
+pub struct Capabilities {
+    pub scenarios: bool,
+    pub projection: bool,
+    pub selectors_v2: bool,
+    pub feed: bool,
+    pub feed_guard: bool,
+    pub usb_watch: bool,
+    pub usb_background: bool,
+    pub links: bool,
+    pub health: bool,
+    pub editor: bool,
+    pub receipts: bool,
+}
+
+fn tiktok_first_video(tree: &str, duration: f64) -> Result<Option<serde_json::Value>> {
+    const TIKTOK: &str = "com.zhiliaoapp.musically";
+    let nodes: Vec<serde_json::Value> = serde_json::from_str(tree)?;
+    let mut badges = nodes.iter().filter_map(|node| {
+        let id = node["id"].as_str()?;
+        let label = node["text"].as_str()?;
+        if node["package"] != TIKTOK || !matches!(id.rsplit('/').next()?, "gtc" | "dp3" | "gs5") {
+            return None;
+        }
+        let (minutes, seconds) = label.split_once(':')?;
+        let minutes = u32::from_str_radix(minutes, 10).ok()?;
+        let seconds = u32::from_str_radix(seconds, 10).ok()?;
+        (seconds < 60).then_some((id, label, f64::from(minutes) * 60. + f64::from(seconds)))
+    });
+    let Some((id, label, first)) = badges.next() else {
+        return Ok(None);
+    };
+    if (first - duration).abs() >= 1. || badges.any(|(_, _, time)| (time - duration).abs() < 1.) {
+        return Ok(None);
+    }
+    Ok(Some(
+        serde_json::json!({"package":TIKTOK, "id":id, "text":label}),
+    ))
+}
+#[derive(Default)]
+pub struct SessionHealth {
+    pub last_reply: Option<Instant>,
+    pub last_round_trip: Option<Duration>,
+    pub answered: u64,
+    pub missed: u64,
+    pub recoveries: u64,
+    pub lost_at: Option<Instant>,
+}
+
+fn select_tiktok_video(
+    duration: f64,
+    mut send: impl FnMut(&str) -> Result<String>,
+) -> Result<String> {
+    let selector = tiktok_first_video(&send("tree")?, duration)?
+        .ok_or("Первый ролик TikTok не совпал по длительности или найдено несколько совпадений")?;
+    send(&format!("click {selector}"))
+}
+
+impl SessionHealth {
+    pub fn connected(&mut self, now: Instant) {
+        if self.lost_at.take().is_some() {
+            self.recoveries += 1;
+            self.last_round_trip = None;
+        }
+        self.last_reply = Some(now);
+    }
+
+    pub fn lost(&mut self, now: Instant) {
+        if self.last_reply.is_some() {
+            self.lost_at.get_or_insert(now);
+        }
+    }
+
+    pub fn ping(&mut self, latency: Option<Duration>, now: Instant) {
+        if let Some(duration) = latency {
+            self.answered += 1;
+            self.last_reply = Some(now);
+            self.last_round_trip = Some(duration);
+        } else {
+            self.missed += 1;
+        }
+    }
+}
+
+fn check_heartbeat(peer: &Link, tx: &Sender<Event>) -> Result<String> {
+    let start = Instant::now();
+    let result = peer.ping();
+    let latency = result.as_ref().ok().map(|_| start.elapsed());
+    let _ = tx.send(Event::Heartbeat(latency));
+    result
+}
+
+pub enum Event {
+    Recovering,
+    Heartbeat(Option<Duration>),
+    Ready(String, Option<String>, Capabilities, bool),
+    Diagnostic(String, String),
+    Progress(String),
+    Job(usize, bool, String),
+    JobDeferred(usize),
+    FeedReport(usize, crate::feed::Report),
+    Analytics(usize, crate::analytics::Snapshot),
+    Message(String),
+    Screen(eframe::egui::ColorImage, Vec<u8>, bool),
+}
+
+struct Peer {
+    session: u64,
+    link: Link,
+    model: String,
+    identity: Option<String>,
+    capabilities: Capabilities,
+}
+
+impl Peer {
+    fn connect(link: Link, receipts: Option<&Store>) -> Result<Self> {
+        static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+        let model = link.ping()?;
+        let identity = link.identity();
+        let capabilities = link.capabilities();
+        if let Some((id, receipts)) = identity
+            .as_ref()
+            .filter(|_| capabilities.receipts)
+            .zip(receipts)
+        {
+            let _ = link.receipt_target.set((id.clone(), receipts.clone()));
+        }
+        Ok(Self {
+            session: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
+            link,
+            model,
+            identity,
+            capabilities,
+        })
+    }
+
+    fn announce(&self, tx: &Sender<Event>) {
+        let _ = tx.send(Event::Ready(
+            self.model.clone(),
+            self.identity.clone(),
+            self.capabilities,
+            self.link.network_channel().is_some(),
+        ));
+    }
+}
+
+fn accept_reconnection(expected: Option<&str>, observed: Option<&str>) -> bool {
+    expected.is_none() || expected == observed
+}
+
+fn defer_pending(command: &str, tx: &Sender<Event>) {
+    if let Some(raw) = command.strip_prefix("job-json ") {
+        if let Ok(request) = serde_json::from_str::<crate::jobs::Run>(raw) {
+            let _ = tx.send(Event::JobDeferred(request.id));
+        }
+    }
+}
+pub fn worker(
+    p: Phone,
+    rx: Receiver<String>,
+    tx: Sender<Event>,
+    generation: Arc<AtomicU64>,
+    vision: crate::api::VisionSlot,
+    network: Network,
+) -> Result<()> {
+    run_worker(
+        p,
+        rx,
+        tx,
+        generation,
+        vision,
+        network,
+        Store::profile()?,
+        open_usb,
+    )
+}
+
+fn open_usb(port: &str, receipts: &Store) -> (bool, Option<Peer>) {
+    let phone = scan()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|phone| phone.aoa && phone.key == port);
+    let present = phone.is_some();
+    let peer = phone.and_then(|phone| Peer::connect(phone.open().ok()?, Some(receipts)).ok());
+    (present, peer)
+}
+
+fn run_worker(
+    p: Phone,
+    rx: Receiver<String>,
+    tx: Sender<Event>,
+    generation: Arc<AtomicU64>,
+    vision: crate::api::VisionSlot,
+    network: Network,
+    receipts: Store,
+    open_usb: impl Fn(&str, &Store) -> (bool, Option<Peer>) + Clone + Send + 'static,
+) -> Result<()> {
+    if !p.aoa && p.paired.is_none() {
+        p.switch()?;
+        tx.send(Event::Message(
+            "AOA включён • разрешите сеанс на телефоне".into(),
+        ))
+        .ok();
+        return Ok(());
+    }
+
+    let mut expected = p.paired.clone();
+    let mut usb = None::<Peer>;
+    let mut ws = None::<Peer>;
+    let mut last_session = None;
+    let mut network_probe: Option<(Arc<Channel>, Receiver<Option<Peer>>)> = None;
+    let mut next_usb = Instant::now();
+    let mut probing: Option<Receiver<(bool, Option<Peer>)>> = None;
+    let mut heartbeat_at = Instant::now() + Duration::from_secs(4);
+    let mut missing_since = None::<Instant>;
+
+    loop {
+        if ws.as_ref().is_some_and(|peer| {
+            peer.link
+                .network_channel()
+                .is_some_and(|channel| !channel.alive())
+        }) {
+            ws = None;
+        }
+        if let Some(result) = network_probe.as_ref().and_then(|(channel, pending)| {
+            if !channel.alive() {
+                return Some(None);
+            }
+            match pending.try_recv() {
+                Ok(peer) => Some(peer),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            }
+        }) {
+            if let Some((channel, _)) = network_probe.take() {
+                if result.is_none() {
+                    channel.close();
+                }
+            }
+            ws = result;
+        }
+        if ws.is_none() && network_probe.is_none() {
+            if let Some((id, channel)) = expected
+                .as_deref()
+                .filter(|id| network.paired_port(id).as_deref() == Some(p.key.as_str()))
+                .and_then(|id| network.channel(id).map(|channel| (id.to_owned(), channel)))
+            {
+                let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+                let candidate = channel.clone();
+                let receipts = receipts.clone();
+                std::thread::Builder::new()
+                    .name("PhoneHub network probe".into())
+                    .spawn(move || {
+                        let peer = Peer::connect(
+                            Link::new(Transport::Network(candidate)),
+                            Some(&receipts),
+                        )
+                        .ok()
+                        .filter(|peer| peer.identity.as_deref() == Some(id.as_str()));
+                        let _ = probe_tx.send(peer);
+                    })?;
+                network_probe = Some((channel, probe_rx));
+            }
+        }
+        if let Some(result) = probing
+            .as_ref()
+            .and_then(|pending| match pending.try_recv() {
+                Ok(probe) => Some(probe),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((true, None)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            })
+        {
+            probing = None;
+            let (present, peer) = result;
+            if present {
+                missing_since = None;
+            } else if p.paired.is_none()
+                && ws.is_none()
+                && missing_since.get_or_insert_with(Instant::now).elapsed()
+                    >= Duration::from_secs(30)
+            {
+                return Err("Интерфейс AOA исчез с USB-порта".into());
+            }
+            if let Some(peer) = peer {
+                if peer
+                    .identity
+                    .as_deref()
+                    .and_then(|id| network.paired_port(id))
+                    .is_some_and(|port| port != p.key)
+                {
+                    return Err(
+                        "Телефон использует другой USB-порт. Снимите его старую сетевую привязку."
+                            .into(),
+                    );
+                }
+                if accept_reconnection(expected.as_deref(), peer.identity.as_deref()) {
+                    if expected.is_none() {
+                        expected.clone_from(&peer.identity);
+                    }
+                    usb = Some(peer);
+                } else if ws.is_none() && peer.identity.is_some() {
+                    return Err("На USB-порту ответил другой телефон. Проверьте привязку.".into());
+                }
+            }
+        }
+        if usb.is_none() && probing.is_none() && Instant::now() >= next_usb {
+            next_usb = Instant::now() + Duration::from_secs(3);
+            let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+            let port = p.key.clone();
+            let open_usb = open_usb.clone();
+            let receipts = receipts.clone();
+            std::thread::Builder::new()
+                .name("PhoneHub USB probe".into())
+                .spawn(move || {
+                    let _ = probe_tx.send(open_usb(&port, &receipts));
+                })?;
+            probing = Some(probe_rx);
+        }
+        let preferred = ws
+            .as_ref()
+            .map(|peer| (true, peer))
+            .or(usb.as_ref().map(|peer| (false, peer)));
+        let selected = preferred.map(|(_, peer)| peer.session);
+        if last_session != selected {
+            if let Some((_, peer)) = preferred {
+                peer.announce(&tx);
+                if let Ok(count) = peer.link.reconcile_commands() {
+                    if count > 0 {
+                        let _ = tx.send(Event::Message(format!(
+                            "Подтверждения с телефона восстановлены · {count}"
+                        )));
+                    }
+                }
+            } else {
+                let _ = tx.send(Event::Recovering);
+            }
+            last_session = selected;
+        }
+        let cmd = match rx.recv_timeout(Duration::from_millis(300)) {
+            Ok(cmd) => cmd,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if Instant::now() >= heartbeat_at {
+                    heartbeat_at = Instant::now() + Duration::from_secs(4);
+                    if let Some(peer) = &ws {
+                        if check_heartbeat(&peer.link, &tx).is_err() {
+                            if let Some(channel) = peer.link.network_channel() {
+                                channel.close();
+                            }
+                            ws = None;
+                        }
+                        // If the network is in use, also keep the USB connection ready.
+                        if usb.as_ref().is_some_and(|peer| {
+                            peer.link.ping_with(Duration::from_secs(1)).is_err()
+                        }) {
+                            usb = None;
+                        }
+                    } else if usb
+                        .as_ref()
+                        .is_some_and(|peer| check_heartbeat(&peer.link, &tx).is_err())
+                    {
+                        usb = None;
+                    }
+                }
+                continue;
+            }
+        };
+        let Some((via_network, peer)) = preferred else {
+            defer_pending(&cmd, &tx);
+            continue;
+        };
+        let response = if cmd == "pair-network" {
+            let result: Result<String> = usb
+                .as_ref()
+                .ok_or_else(|| {
+                    Box::<dyn std::error::Error>::from("Для привязки нужен рабочий USB-сеанс")
+                })
+                .and_then(|peer| {
+                    let id = peer
+                        .identity
+                        .as_deref()
+                        .ok_or("Телефон не подтвердил идентификатор")?;
+                    let features = peer.link.probe("features")?;
+                    if !features.split(',').any(|feature| feature == "wss_v1") {
+                        return Err("Для подключения по сети нужен APK 0.16".into());
+                    }
+                    let data = network.pairing(id, &p.key)?;
+                    peer.link
+                        .command(&format!("network_setup {data}"))
+                        .map_err(|_| "Телефон не подтвердил сохранение привязки".into())
+                });
+            match result {
+                Ok(message) => {
+                    let _ = tx.send(Event::Message(message));
+                }
+                Err(error) => {
+                    let _ = tx.send(Event::Message(format!("Ошибка привязки • {error}")));
+                }
+            }
+            continue;
+        } else if let Some(raw) = cmd.strip_prefix("job-json ") {
+            let request: crate::jobs::Run = serde_json::from_str(raw)?;
+            let result = peer.link.run_job(&request, &tx, &vision, || {
+                generation.load(Ordering::Acquire) != request.generation
+            });
+            let detail = result
+                .as_ref()
+                .map(String::clone)
+                .unwrap_or_else(|error| error.to_string());
+            let _ = tx.send(Event::Job(request.id, result.is_ok(), detail));
+            result
+        } else {
+            peer.link.execute(&cmd, &tx)
+        };
+
+        match response {
+            Ok(text) => {
+                let _ = tx.send(Event::Message(text));
+            }
+            Err(error) => {
+                let _ = tx.send(Event::Message(format!("Ошибка команды • {error}")));
+                if check_heartbeat(&peer.link, &tx).is_err() {
+                    if via_network {
+                        if let Some(channel) = peer.link.network_channel() {
+                            channel.close();
+                        }
+                        ws = None;
+                    } else {
+                        usb = None;
+                    }
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    mod network_failover {
+        include!("network_failover_test.rs");
+    }
+
+    mod tiktok_route {
+        include!("tiktok_route_test.rs");
+    }
+
+    #[test]
+    fn tiktok_uses_first_duration_only_when_unique() {
+        let badge = |text| {
+            serde_json::json!({
+                "package":"com.zhiliaoapp.musically",
+                "id":"com.zhiliaoapp.musically:id/dp3",
+                "text":text
+            })
+        };
+        let unique = [badge("00:08"), badge("00:05")];
+        let chosen = super::tiktok_first_video(&serde_json::to_string(&unique).unwrap(), 8.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(chosen["text"], "00:08");
+        assert!(
+            super::tiktok_first_video(&serde_json::to_string(&unique).unwrap(), 5.0)
+                .unwrap()
+                .is_none()
+        );
+        let duplicate = [badge("00:08"), badge("00:08")];
+        assert!(
+            super::tiktok_first_video(&serde_json::to_string(&duplicate).unwrap(), 8.0)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn recent_card_uses_unique_task_label_and_ignores_app_info() {
+        let tree = serde_json::json!([
+            {"package":"com.miui.home","id":"","description":"TikTok Lite,Откреплено","clickable":true},
+            {"package":"com.miui.home","id":"com.miui.home:id/icon","description":"Открыть сведения о приложении TikTok","clickable":true},
+            {"package":"com.miui.home","id":"","description":"TikTok,Откреплено","clickable":true},
+            {"package":"com.miui.home","id":"","description":"TikTok,Закреплено","clickable":false}
+        ]);
+        let card = super::recent_card(&tree.to_string(), "TikTok")
+            .unwrap()
+            .unwrap();
+        assert_eq!(card["description"], "TikTok,Откреплено");
+        let mut duplicate = tree.as_array().unwrap().clone();
+        duplicate.push(duplicate[2].clone());
+        assert!(
+            super::recent_card(&serde_json::to_string(&duplicate).unwrap(), "TikTok")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn reconnect_requires_the_previous_phone_when_identity_is_known() {
+        assert!(super::accept_reconnection(Some("same"), Some("same")));
+        assert!(!super::accept_reconnection(Some("same"), Some("other")));
+        assert!(!super::accept_reconnection(Some("same"), None));
+        assert!(super::accept_reconnection(None, Some("same")));
+    }
+
+    #[test]
+    fn health_distinguishes_missed_ping_from_a_reconnected_session() {
+        let start = super::Instant::now();
+        let mut health = super::SessionHealth::default();
+        health.lost(start);
+        assert!(health.lost_at.is_none());
+        health.connected(start);
+        health.ping(None, start);
+        assert_eq!(health.missed, 1);
+        assert!(health.lost_at.is_none());
+        health.lost(start);
+        health.lost(start + super::Duration::from_secs(2));
+        assert_eq!(health.lost_at, Some(start));
+        health.connected(start + super::Duration::from_secs(3));
+        assert_eq!(health.recoveries, 1);
+        assert!(health.lost_at.is_none());
+        health.ping(Some(super::Duration::from_millis(10)), start);
+        assert_eq!(health.answered, 1);
+        assert_eq!(
+            health.last_round_trip,
+            Some(super::Duration::from_millis(10))
+        );
+    }
+
+    #[test]
+    fn framing() {
+        for n in 0..=16000 {
+            let p = super::packet(68, &vec![1; n]);
+            assert_eq!(p.len() % 2, 1);
+            assert_eq!(u16::from_be_bytes([p[1], p[2]]) as usize, n);
+            assert_eq!(&p[3..3 + n], vec![1; n]);
+        }
+    }
+}

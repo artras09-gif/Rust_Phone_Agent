@@ -1,0 +1,12 @@
+{
+  "name": "Передать видео в Facebook",
+  "steps": [
+    {
+      "op": "wake"
+    },
+    {
+      "op": "share",
+      "package": "com.facebook.katana"
+    }
+  ]
+}

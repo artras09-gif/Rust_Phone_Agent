@@ -1,0 +1,135 @@
+{
+  "name": "TikTok • редактор",
+  "steps": [
+    {
+      "op": "wake"
+    },
+    {
+      "op": "share",
+      "package": "com.zhiliaoapp.musically"
+    },
+    {
+      "op": "advance_editor",
+      "ready": [
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "caption_edit"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "contains": "Add description"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "contains": "Опишите"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "contains": "Describe your video"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "contains": "Añade una descripción"
+        }
+      ],
+      "next": [
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "ojk"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "btn_next"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Next"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Далее"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Siguiente"
+        }
+      ],
+      "timeout_ms": 14000,
+      "max_steps": 3
+    },
+    {
+      "op": "fill_field",
+      "selectors": [
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "caption_edit"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "contains": "Add description"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "contains": "Опишите"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "contains": "Describe your video"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "contains": "Añade una descripción"
+        }
+      ],
+      "field": "caption",
+      "timeout_ms": 8000
+    },
+    {
+      "op": "hide_keyboard"
+    },
+    {
+      "op": "publish_any",
+      "targets": [
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "btn_post"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Post"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Опубликовать"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Publicar"
+        }
+      ],
+      "confirmations": [
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Video posted"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Published successfully"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Видео опубликовано"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Публикация отправлена"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "text": "Video publicado"
+        }
+      ],
+      "timeout_ms": 90000
+    }
+  ]
+}
