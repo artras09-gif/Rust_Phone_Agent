@@ -45,6 +45,7 @@ struct Row {
     phone: Phone,
     network: network::Network,
     via_network: bool,
+    usb_notice: String,
     selected: bool,
     present: bool,
     vision: api::VisionSlot,
@@ -72,6 +73,7 @@ impl Row {
             phone,
             network: network::Network::default(),
             via_network: false,
+            usb_notice: String::new(),
             selected: false,
             present: true,
             vision: api::VisionSlot::default(),
@@ -102,6 +104,7 @@ impl Row {
         let vision = self.vision.clone();
         let network = self.network.clone();
         self.capabilities = Capabilities::default();
+        self.usb_notice.clear();
         self.projection_active = false;
         self.status = "Подключение…".into();
         self.retry_at = Some(Instant::now() + Duration::from_secs(8));
@@ -122,6 +125,7 @@ impl Row {
             loop {
                 match rx.try_recv() {
                     Ok(Event::Heartbeat(latency)) => self.health.ping(latency, Instant::now()),
+                    Ok(Event::UsbStandby(message)) => self.usb_notice = message,
                     Ok(Event::Recovering) => {
                         self.health.lost(Instant::now());
                         self.ready = false;

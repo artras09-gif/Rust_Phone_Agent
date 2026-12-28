@@ -1353,7 +1353,12 @@ impl Hub {
                             } else {
                                 "—"
                             };
-                            ui.label(channel).on_hover_text(&row.phone.key);
+                            ui.label(channel)
+                                .on_hover_text(if row.usb_notice.is_empty() {
+                                    row.phone.key.clone()
+                                } else {
+                                    format!("{} · {}", row.phone.key, row.usb_notice)
+                                });
                             let state = if row.ready {
                                 "На связи"
                             } else if row.pipe.is_some() {

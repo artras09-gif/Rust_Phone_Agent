@@ -968,6 +968,7 @@ pub enum Event {
     Heartbeat(Option<Duration>),
     Ready(String, Option<String>, Capabilities, bool),
     Diagnostic(String, String),
+    UsbStandby(String),
     Progress(String),
     Job(usize, bool, String),
     JobDeferred(usize),
@@ -1048,14 +1049,41 @@ pub fn worker(
     )
 }
 
-fn open_usb(port: &str, receipts: &Store) -> (bool, Option<Peer>) {
-    let phone = scan()
+enum UsbProbe {
+    Absent,
+    Pending,
+    SwitchFailed(String),
+    Ready(Peer),
+}
+
+fn should_restore_accessory(phone: &Phone, restore: bool) -> bool {
+    restore && phone.initial_idle && !phone.aoa
+}
+
+fn open_usb(port: &str, receipts: &Store, restore: bool) -> UsbProbe {
+    let Some(phone) = scan()
         .unwrap_or_default()
         .into_iter()
-        .find(|phone| phone.aoa && phone.key == port);
-    let present = phone.is_some();
-    let peer = phone.and_then(|phone| Peer::connect(phone.open().ok()?, Some(receipts)).ok());
-    (present, peer)
+        .find(|phone| phone.key == port)
+    else {
+        return UsbProbe::Absent;
+    };
+    if should_restore_accessory(&phone, restore) {
+        return match phone.switch() {
+            Ok(()) => UsbProbe::Pending,
+            Err(error) => UsbProbe::SwitchFailed(error.to_string()),
+        };
+    }
+    if !phone.aoa {
+        return UsbProbe::Pending;
+    }
+    match phone
+        .open()
+        .and_then(|link| Peer::connect(link, Some(receipts)))
+    {
+        Ok(peer) => UsbProbe::Ready(peer),
+        Err(_) => UsbProbe::Pending,
+    }
 }
 
 fn run_worker(
@@ -1066,7 +1094,7 @@ fn run_worker(
     vision: crate::api::VisionSlot,
     network: Network,
     receipts: Store,
-    open_usb: impl Fn(&str, &Store) -> (bool, Option<Peer>) + Clone + Send + 'static,
+    open_usb: impl Fn(&str, &Store, bool) -> UsbProbe + Clone + Send + 'static,
 ) -> Result<()> {
     if !p.aoa && p.paired.is_none() {
         p.switch()?;
@@ -1083,7 +1111,8 @@ fn run_worker(
     let mut last_session = None;
     let mut network_probe: Option<(Arc<Channel>, Receiver<Option<Peer>>)> = None;
     let mut next_usb = Instant::now();
-    let mut probing: Option<Receiver<(bool, Option<Peer>)>> = None;
+    let mut probing: Option<Receiver<UsbProbe>> = None;
+    let mut retry_switch = Instant::now();
     let mut heartbeat_at = Instant::now() + Duration::from_secs(4);
     let mut missing_since = None::<Instant>;
 
@@ -1139,13 +1168,12 @@ fn run_worker(
             .as_ref()
             .and_then(|pending| match pending.try_recv() {
                 Ok(probe) => Some(probe),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((true, None)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(UsbProbe::Pending),
                 Err(std::sync::mpsc::TryRecvError::Empty) => None,
             })
         {
             probing = None;
-            let (present, peer) = result;
-            if present {
+            if !matches!(result, UsbProbe::Absent) {
                 missing_since = None;
             } else if p.paired.is_none()
                 && ws.is_none()
@@ -1154,7 +1182,11 @@ fn run_worker(
             {
                 return Err("Интерфейс AOA исчез с USB-порта".into());
             }
-            if let Some(peer) = peer {
+            if let UsbProbe::SwitchFailed(ref error) = result {
+                retry_switch = Instant::now() + Duration::from_secs(30);
+                let _ = tx.send(Event::UsbStandby(error.clone()));
+            }
+            if let UsbProbe::Ready(peer) = result {
                 if peer
                     .identity
                     .as_deref()
@@ -1170,6 +1202,7 @@ fn run_worker(
                     if expected.is_none() {
                         expected.clone_from(&peer.identity);
                     }
+                    let _ = tx.send(Event::UsbStandby("USB AOA готов".into()));
                     usb = Some(peer);
                 } else if ws.is_none() && peer.identity.is_some() {
                     return Err("На USB-порту ответил другой телефон. Проверьте привязку.".into());
@@ -1180,12 +1213,16 @@ fn run_worker(
             next_usb = Instant::now() + Duration::from_secs(3);
             let (probe_tx, probe_rx) = std::sync::mpsc::channel();
             let port = p.key.clone();
+            let restore = Instant::now() >= retry_switch
+                && expected
+                    .as_deref()
+                    .is_some_and(|id| network.paired_port(id).as_deref() == Some(port.as_str()));
             let open_usb = open_usb.clone();
             let receipts = receipts.clone();
             std::thread::Builder::new()
                 .name("PhoneHub USB probe".into())
                 .spawn(move || {
-                    let _ = probe_tx.send(open_usb(&port, &receipts));
+                    let _ = probe_tx.send(open_usb(&port, &receipts, restore));
                 })?;
             probing = Some(probe_rx);
         }
@@ -1227,12 +1264,14 @@ fn run_worker(
                             peer.link.ping_with(Duration::from_secs(1)).is_err()
                         }) {
                             usb = None;
+                            let _ = tx.send(Event::UsbStandby("USB AOA не отвечает".into()));
                         }
                     } else if usb
                         .as_ref()
                         .is_some_and(|peer| check_heartbeat(&peer.link, &tx).is_err())
                     {
                         usb = None;
+                        let _ = tx.send(Event::UsbStandby("USB AOA не отвечает".into()));
                     }
                 }
                 continue;
@@ -1300,6 +1339,7 @@ fn run_worker(
                         ws = None;
                     } else {
                         usb = None;
+                        let _ = tx.send(Event::UsbStandby("USB AOA не отвечает".into()));
                     }
                 }
             }
@@ -1362,6 +1402,23 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn restores_paired_usb_only_from_charge_only_mode() {
+        let mut phone = super::Phone {
+            key: "port".into(),
+            aoa: false,
+            initial_idle: false,
+            device: None,
+            paired: None,
+        };
+        assert!(!super::should_restore_accessory(&phone, true));
+        phone.initial_idle = true;
+        assert!(!super::should_restore_accessory(&phone, false));
+        assert!(super::should_restore_accessory(&phone, true));
+        phone.aoa = true;
+        assert!(!super::should_restore_accessory(&phone, true));
     }
 
     #[test]

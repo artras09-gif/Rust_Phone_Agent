@@ -1,4 +1,4 @@
-use super::super::{packet, run_worker, Event, Link, Peer, Phone, Transport};
+use super::super::{packet, run_worker, Event, Link, Peer, Phone, Transport, UsbProbe};
 use crate::{
     jobs::{self, Run, Status},
     network::{tests::Loopback, Network},
@@ -139,12 +139,11 @@ fn lost_answer(saved: bool) {
             to_host.send(packet(b'O', reply.as_bytes())).unwrap();
         }
     });
-    let usb_probe = move |_: &str, store: &Store| {
+    let usb_probe = move |_: &str, store: &Store, restore: bool| {
+        assert!(restore, "the standby port belongs to the saved phone");
         let link = usb_device.lock().unwrap().take();
-        (
-            true,
-            link.and_then(|link| Peer::connect(link, Some(store)).ok()),
-        )
+        link.and_then(|link| Peer::connect(link, Some(store)).ok())
+            .map_or(UsbProbe::Pending, UsbProbe::Ready)
     };
     let (input, rx) = mpsc::channel();
     let (tx, events) = mpsc::channel();
@@ -241,7 +240,10 @@ fn defers_a_job_that_never_reached_either_transport() {
             Default::default(),
             Network::default(),
             store,
-            |_, _| (false, None),
+            |_, _, restore| {
+                assert!(!restore, "unpaired ports must not switch automatically");
+                UsbProbe::Absent
+            },
         )
         .map_err(|error| error.to_string())
     });
