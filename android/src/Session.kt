@@ -11,11 +11,31 @@ internal interface Packets {
     fun write(packet: ByteArray)
 }
 
-internal class UsbPackets(fd: ParcelFileDescriptor) : Packets {
+internal class UsbPackets(
+    fd: ParcelFileDescriptor,
+    private val beginIo: (UsbIoWatchdog.Operation) -> Unit,
+    private val endIo: (Boolean) -> Unit,
+) : Packets {
     private val input = FileInputStream(fd.fileDescriptor)
     private val output = FileOutputStream(fd.fileDescriptor)
-    override fun read(buffer: ByteArray): Int = input.read(buffer)
-    override fun write(packet: ByteArray) = output.write(packet)
+
+    override fun read(buffer: ByteArray): Int =
+        transfer(UsbIoWatchdog.Operation.READ) { input.read(buffer) }
+
+    override fun write(packet: ByteArray) =
+        transfer(UsbIoWatchdog.Operation.WRITE) { output.write(packet) }
+
+    private inline fun <T> transfer(operation: UsbIoWatchdog.Operation, block: () -> T): T {
+        beginIo(operation)
+        var successful = false
+        try {
+            val result = block()
+            successful = true
+            return result
+        } finally {
+            endIo(successful)
+        }
+    }
 }
 
 internal class Session(
@@ -123,10 +143,23 @@ internal class Session(
                 require(n>=3)
                 val size=(buf[1].toInt() and 255)*256+(buf[2].toInt() and 255)
                 require(size<=16000 && n==3+size+size%2)
+                val command = if (buf[0] == 'C'.code.toByte()) {
+                    String(buf, 3, size, Charsets.UTF_8)
+                } else null
+                if (command == "ping") {
+                    ok("PhoneHub/1 " + Build.MODEL)
+                    continue
+                }
                 synchronized(service.commandLock) {
                     if (cancelled()) return
                     try {
-                        handle(buf, size)
+                        if (command != null) {
+                            execute(command)
+                        } else {
+                            require(buf[0] == 'D'.code.toByte())
+                            checkNotNull(sink).write(buf, 3, size)
+                            ok()
+                        }
                     } catch(e:Exception) {
                         cleanup()
                         if (cancelled()) return
@@ -137,20 +170,9 @@ internal class Session(
         } finally { cleanup() }
     }
 
-    private fun handle(buf: ByteArray, size: Int) {
-        if(buf[0].toInt()==68) {
-            sink!!.write(buf,3,size)
-            ok()
-            return
-        }
-        require(buf[0] == 'C'.code.toByte())
-        execute(String(buf,3,size,Charsets.UTF_8))
-    }
-
     private fun execute(command: String) {
         val parts=command.split(" ")
         when(parts.first()) {
-            "ping" -> ok("PhoneHub/1 "+Build.MODEL)
             "identity" -> ok(service.identity())
             "agent_version" -> ok(service.packageManager.getPackageInfo(service.packageName, 0).versionName.orEmpty())
             "features" -> ok("scenario,screen_state,share_to,media_name,projection,selectors_v2,feed_v1,link_inbox,health_v1,editor_v1,feed_guard_v2,usb_watch_v1,usb_background_v1,wss_v1,receipts_v1")

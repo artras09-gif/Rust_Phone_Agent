@@ -33,6 +33,7 @@ internal class AccessorySession(private val service: Control) {
         @Volatile var cancelled = false
             private set
         private var descriptor: ParcelFileDescriptor? = null
+        private val watchdog = UsbIoWatchdog()
 
         @Synchronized fun attach(fd: ParcelFileDescriptor): Boolean {
             if (cancelled) {
@@ -47,6 +48,21 @@ internal class AccessorySession(private val service: Control) {
             cancelled = true
             runCatching { descriptor?.close() }
             descriptor = null
+        }
+
+        @Synchronized fun beginIo(operation: UsbIoWatchdog.Operation) {
+            check(!cancelled)
+            watchdog.begin(operation, SystemClock.elapsedRealtime())
+        }
+
+        @Synchronized fun endIo(successful: Boolean) {
+            watchdog.end(successful)
+        }
+
+        @Synchronized fun closeIfStalled(now: Long): Boolean {
+            if (cancelled || !watchdog.timedOut(now)) return false
+            close()
+            return true
         }
     }
 
@@ -100,6 +116,13 @@ internal class AccessorySession(private val service: Control) {
         monitor()
     }
 
+    fun accessoryDetached() {
+        // The freshly attached accessory can compare equal to the old one.
+        // Invalidate the open descriptor even if enumeration already shows it again.
+        detached()
+        refresh()
+    }
+
     private fun monitor() {
         if (!running) return
         try {
@@ -142,11 +165,13 @@ internal class AccessorySession(private val service: Control) {
             return
         }
         if (active.cancelled) return
+        if (active.closeIfStalled(now)) {
+            status = "ПК не отвечает. Восстанавливаю USB-сеанс."
+            return
+        }
         val last = active.lastTraffic
         if (last == 0L) return
         failures = 0
-        // A connected host can close its window or go idle without losing USB configuration.
-        // A blocking read can accept the next host; ending it prematurely can leave no reader.
         status = if (now - last >= 60000) {
             "USB-сеанс открыт. Ожидаю ПК."
         } else {
@@ -166,7 +191,8 @@ internal class AccessorySession(private val service: Control) {
                     handler.post {
                         if (current === channel && !channel.cancelled) status = "USB-сеанс открыт. Ожидаю ПК."
                     }
-                    Session(service, UsbPackets(fd), { channel.cancelled }) {
+                    val packets = UsbPackets(fd, channel::beginIo, channel::endIo)
+                    Session(service, packets, { channel.cancelled }) {
                         channel.lastTraffic = SystemClock.elapsedRealtime()
                     }.run()
                 }

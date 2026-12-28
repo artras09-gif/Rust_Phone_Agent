@@ -31,11 +31,7 @@ internal class NetworkSession(private val service: Control) {
     fun begin() {
         if (worker != null) return
         val saved = preferences.getString("pair", null) ?: return
-        val pair = runCatching { Pairing(saved) }.getOrElse {
-            status = "Сетевая привязка повреждена. Подключите телефон по USB."
-            return
-        }
-        val connection = Connection(pair)
+        val connection = Connection(saved)
         worker = connection
         status = "Подключаюсь к ПК по сети"
         connection.start()
@@ -86,7 +82,7 @@ internal class NetworkSession(private val service: Control) {
         }
     }
 
-    private inner class Connection(private val pair: Pairing) {
+    private inner class Connection(private val pairingData: String) {
         @Volatile private var running = true
         @Volatile private var active: WebSocket? = null
         private var authenticated = false
@@ -104,11 +100,17 @@ internal class NetworkSession(private val service: Control) {
         }
 
         private fun reconnect() {
+            val pair = try {
+                Pairing(pairingData)
+            } catch (_: Exception) {
+                report(this, "Сетевая привязка повреждена. Подключите телефон по USB.")
+                return
+            }
             var delay = 1000L
             while (running) {
                 authenticated = false
                 try {
-                    connected()
+                    connected(pair)
                 } catch (_: Exception) {
                     // The connection loop also handles TLS failure and server restart.
                 }
@@ -124,7 +126,7 @@ internal class NetworkSession(private val service: Control) {
             }
         }
 
-        private fun connected() {
+        private fun connected(pair: Pairing) {
             val channel = WebSocketPackets()
             val socket = WebSocketFactory()
                 .setSSLContext(pair.tls)

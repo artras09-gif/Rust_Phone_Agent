@@ -68,6 +68,22 @@ mod usb {
         } else {
             let link = phone.open()?;
             println!("Interface claimed");
+            if mode == "usb-recover" {
+                let Transport::Usb { h, input, output } = &link.medium else {
+                    return Err("Не открыт интерфейс USB AOA".into());
+                };
+                h.clear_halt(*input)?;
+                h.clear_halt(*output)?;
+                println!("Каналы чтения и записи USB AOA сброшены");
+                link.send_timeout(b'C', b"ping", PROBE_TIMEOUT)?;
+                println!("Проверочный запрос отправлен по USB AOA");
+                let hello = link.receive_timeout("ping", &mut std::io::sink(), PROBE_TIMEOUT)?;
+                let model = hello
+                    .strip_prefix("PhoneHub/1 ")
+                    .ok_or("Неожиданный ответ по USB AOA")?;
+                println!("Агент ответил: {model}");
+                return Ok(());
+            }
             if mode == "wake-accessory" {
                 link.send_hid_wake()?;
                 println!("AOA wake key sent");

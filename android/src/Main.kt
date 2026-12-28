@@ -93,14 +93,16 @@ class AccessoryAttached : Activity() {
 class Control : AccessibilityService() {
     companion object { @Volatile var active:Control? = null }
     private lateinit var usbSession: AccessorySession
-    private val network by lazy { NetworkSession(this) }
+    private val networkSession = lazy { NetworkSession(this) }
+    private val network by networkSession
     internal val commandLock = Any()
     internal val commandJournal by lazy { CommandJournal(this) }
     private var observingUsb = false
     private val usbEvents = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                UsbManager.ACTION_USB_ACCESSORY_DETACHED, AccessorySession.PERMISSION_CHANGED -> refreshUsb()
+                UsbManager.ACTION_USB_ACCESSORY_DETACHED -> usbSession.accessoryDetached()
+                AccessorySession.PERMISSION_CHANGED -> refreshUsb()
             }
         }
     }
@@ -127,12 +129,24 @@ class Control : AccessibilityService() {
     }
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
     override fun onInterrupt() {}
+    override fun onUnbind(intent: Intent?): Boolean {
+        stopSessions()
+        return super.onUnbind(intent)
+    }
+
     override fun onDestroy() {
-        if (active === this) active = null
-        if (observingUsb) runCatching { unregisterReceiver(usbEvents) }
-        if (::usbSession.isInitialized) usbSession.stop()
-        network.stop()
+        stopSessions()
         super.onDestroy()
+    }
+
+    private fun stopSessions() {
+        if (active === this) active = null
+        if (observingUsb) {
+            observingUsb = false
+            runCatching { unregisterReceiver(usbEvents) }
+        }
+        if (::usbSession.isInitialized) usbSession.stop()
+        if (networkSession.isInitialized()) network.stop()
     }
     fun refreshUsb() = usbSession.refresh()
     fun connectionStatus(): String = listOfNotNull(usbSession.status, network.status).joinToString("\n")
