@@ -77,8 +77,13 @@ impl Configuration {
 #[derive(Default)]
 struct State {
     configuration: Option<Configuration>,
-    server: Option<Arc<AtomicBool>>,
+    server: Option<Listener>,
     online: BTreeMap<String, Arc<Channel>>,
+}
+
+struct Listener {
+    running: Arc<AtomicBool>,
+    worker: thread::JoinHandle<()>,
 }
 
 #[derive(Clone, Default)]
@@ -131,23 +136,39 @@ impl Network {
             state.configuration = Some(config);
         }
         let tls = state.configuration.as_ref().unwrap().tls()?;
-        let running = Arc::new(AtomicBool::new(true));
-        let network = self.clone();
-        let listener_running = running.clone();
-        thread::Builder::new()
-            .name("PhoneHub WSS".into())
-            .spawn(move || network.listen(listener, tls, listener_running, KEEPALIVE_INTERVAL))?;
-        state.server = Some(running);
+        state.server = Some(self.launch(listener, tls, KEEPALIVE_INTERVAL)?);
         Ok(())
     }
 
+    fn launch(
+        &self,
+        listener: TcpListener,
+        tls: Arc<ServerConfig>,
+        keepalive: Duration,
+    ) -> io::Result<Listener> {
+        let running = Arc::new(AtomicBool::new(true));
+        let worker_running = running.clone();
+        let network = self.clone();
+        let worker = thread::Builder::new()
+            .name("PhoneHub WSS".into())
+            .spawn(move || network.listen(listener, tls, worker_running, keepalive))?;
+        Ok(Listener { running, worker })
+    }
+
     pub fn stop(&self) {
-        let mut state = self.0.lock().unwrap();
-        if let Some(server) = state.server.take() {
-            server.store(false, Ordering::Release);
-        }
-        for channel in std::mem::take(&mut state.online).into_values() {
+        let (server, channels) = {
+            let mut state = self.0.lock().unwrap();
+            let server = state.server.take();
+            if let Some(server) = &server {
+                server.running.store(false, Ordering::Release);
+            }
+            (server, std::mem::take(&mut state.online))
+        };
+        for channel in channels.into_values() {
             channel.close();
+        }
+        if let Some(server) = server {
+            let _ = server.worker.join();
         }
     }
 
@@ -277,6 +298,9 @@ impl Network {
                     .cloned()
                     .collect();
                 for channel in active {
+                    if !running.load(Ordering::Acquire) {
+                        break;
+                    }
                     channel.keepalive();
                 }
                 next_ping = Instant::now() + keepalive_interval;
@@ -307,7 +331,7 @@ impl Network {
                     if state
                         .server
                         .as_ref()
-                        .is_some_and(|server| Arc::ptr_eq(server, &running))
+                        .is_some_and(|server| Arc::ptr_eq(&server.running, &running))
                     {
                         state.server = None;
                         for channel in std::mem::take(&mut state.online).into_values() {
@@ -361,7 +385,7 @@ impl Network {
         if !state
             .server
             .as_ref()
-            .is_some_and(|server| Arc::ptr_eq(server, listener))
+            .is_some_and(|server| Arc::ptr_eq(&server.running, listener))
             || !state
                 .configuration
                 .as_ref()
@@ -550,7 +574,6 @@ pub(crate) mod tests {
         address: SocketAddr,
         identity: String,
         certificate: Vec<u8>,
-        join: Option<thread::JoinHandle<()>>,
     }
 
     impl Loopback {
@@ -575,23 +598,17 @@ pub(crate) mod tests {
                 config.devices.insert(identity, Pair { token, port });
             }
             let identity = config.devices.keys().next().unwrap().clone();
-            let running = Arc::new(AtomicBool::new(true));
             let network = Network::default();
             {
                 let mut state = network.0.lock().unwrap();
                 state.configuration = Some(config);
-                state.server = Some(running.clone());
+                state.server = Some(network.launch(listener, tls, keepalive_interval).unwrap());
             }
-            let listener_network = network.clone();
-            let join = thread::spawn(move || {
-                listener_network.listen(listener, tls, running, keepalive_interval)
-            });
             Self {
                 network,
                 address,
                 identity,
                 certificate,
-                join: Some(join),
             }
         }
 
@@ -615,9 +632,6 @@ pub(crate) mod tests {
     impl Drop for Loopback {
         fn drop(&mut self) {
             self.network.stop();
-            if let Some(join) = self.join.take() {
-                let _ = join.join();
-            }
         }
     }
 
@@ -676,6 +690,18 @@ pub(crate) mod tests {
         sockets[0].get_ref().sock.shutdown(Shutdown::Both).unwrap();
         assert!(channels[0].receive(&mut [0; 8], HANDSHAKE_TIMEOUT).is_err());
         assert!(channels[1..].iter().all(|channel| channel.alive()));
+    }
+
+    #[test]
+    fn stopped_listener_releases_port_immediately_and_keeps_existing_pairing() {
+        let lab = Loopback::new("redmi", "USB test");
+        let _phone = lab.paired();
+        for _ in 0..3 {
+            lab.network.stop();
+            lab.network.start(lab.address).unwrap();
+            let _phone = lab.paired();
+            assert!(lab.network.channel("redmi").is_some());
+        }
     }
 
     #[test]

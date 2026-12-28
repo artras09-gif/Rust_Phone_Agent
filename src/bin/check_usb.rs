@@ -26,7 +26,16 @@ mod usb {
     mod monitor {
         include!("diagnostics/usb_monitor.rs");
     }
+    mod pilot {
+        include!("diagnostics/network_pilot.rs");
+    }
     pub fn test() -> Result<()> {
+        if std::env::args().nth(1).as_deref() == Some("network-pilot") {
+            let address = std::env::args()
+                .nth(2)
+                .ok_or("Pass a local IPv4 address and port")?;
+            return pilot::run(address.parse()?);
+        }
         if std::env::args().nth(1).as_deref() == Some("stability-monitor") {
             let path = std::env::args()
                 .nth(2)
@@ -53,6 +62,9 @@ mod usb {
             let mut ver = [0; 2];
             h.read_control(0xc0, 51, 0, 0, &mut ver, TIME)?;
             println!("AOA protocol {}", u16::from_le_bytes(ver));
+            if !matches!(mode.as_str(), "" | "protocol") {
+                return Err("Телефон ещё в обычном режиме USB. Агент по AOA не проверен.".into());
+            }
         } else {
             let link = phone.open()?;
             println!("Interface claimed");
