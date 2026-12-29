@@ -2241,6 +2241,8 @@ impl Hub {
             }
         });
         ui.add_space(12.);
+        self.vision_section(ui);
+        ui.add_space(12.);
         self.mdm_settings(ui, selected.as_deref());
         ui.add_space(12.);
         ui.heading("Имя и группа телефона");
@@ -2737,83 +2739,156 @@ impl Hub {
         }
     }
 
-    fn api_page(&mut self, ui: &mut egui::Ui) {
+    fn vision_section(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Нейросеть для разбора роликов");
+        ui.label(
+            RichText::new(
+                "Модель смотрит на кадр и говорит, о чём ролик. Считать может сервер в своей сети или сервис по API.",
+            )
+            .color(MUTED),
+        );
         ui.add_enabled_ui(self.api_receiver.is_none(), |ui| {
-            if ui.button("DeepSeek").clicked() {
-                self.api_url = crate::api::DEEPSEEK_URL.into();
-                self.api_model = crate::api::DEEPSEEK_VISION_MODEL.into();
-                self.api_key.clear();
-                self.api_result.clear();
-            }
-            ui.add(
-                egui::TextEdit::singleline(&mut self.api_url)
-                    .hint_text("Адрес API, например https://example.net/v1")
-                    .desired_width(500.),
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.api_model)
-                    .hint_text("Имя модели")
-                    .desired_width(300.),
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.api_key)
-                    .password(true)
-                    .hint_text("Ключ API")
-                    .desired_width(300.),
-            );
-            if ui.button("Проверить API").clicked() {
-                let key = if self.api_key.trim().is_empty() {
-                    crate::api::configured_key(&self.api_url)
-                } else {
-                    self.api_key.trim().to_owned()
-                };
-                let (url, model) = (self.api_url.clone(), self.api_model.clone());
-                let (tx, rx) = std::sync::mpsc::channel();
-                self.api_receiver = Some(rx);
-                self.api_result = "Проверяю API…".into();
-                std::thread::spawn(move || {
-                    let result = crate::api::check(&url, &model, &key, "Ответь одним словом OK.");
-                    let _ = tx.send(result);
-                });
-            }
-
-            let active = self.vision.read().ok().and_then(|current| current.clone());
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Включить анализ кадров").clicked() {
-                    let key = if self.api_key.trim().is_empty() {
-                        crate::api::configured_key(&self.api_url)
+                ui.label("Ключ от сервиса");
+                let hint = if self.vision_settings.has_key() {
+                    "Ключ сохранён — впишите новый, чтобы сменить"
+                } else {
+                    "sk-…"
+                };
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.api_key)
+                        .password(true)
+                        .hint_text(hint)
+                        .desired_width(360.),
+                );
+                if ui.button("Вставить ключ").clicked() {
+                    self.insert_vision_key();
+                }
+            });
+            ui.label(
+                RichText::new(
+                    "Этого достаточно: сервис, адрес и модель определятся по ключу, а анализ переключится на облако.",
+                )
+                .small()
+                .color(MUTED),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Где считать");
+                let mut place = self.api_place.clone();
+                egui::ComboBox::from_id_salt("vision-place")
+                    .selected_text(if place == "local" {
+                        "В своей сети"
                     } else {
-                        std::mem::take(&mut self.api_key)
-                    };
-                    match crate::api::VisionClient::for_frames(
-                        &self.api_url,
-                        &self.api_model,
-                        key.trim(),
-                    ) {
-                        Ok(client) => {
-                            if let Ok(mut slot) = self.vision.write() {
-                                if let Some(previous) = slot.replace(std::sync::Arc::new(client)) {
-                                    previous.revoke();
-                                }
-                                self.api_result =
-                                    "Анализ кадров включён на текущий сеанс Windows".into();
+                        "По API"
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut place, "local".into(), "В своей сети");
+                        ui.selectable_value(&mut place, "api".into(), "По API");
+                    });
+                if place != self.api_place {
+                    self.api_place = place;
+                }
+                if self.api_place == "api" {
+                    ui.label("Сервис");
+                    let mut service = self.api_service.clone();
+                    egui::ComboBox::from_id_salt("vision-service")
+                        .selected_text(crate::api::preset_title(&service))
+                        .show_ui(ui, |ui| {
+                            for (id, title, _, _) in crate::api::PRESETS {
+                                ui.selectable_value(&mut service, id.to_owned(), title);
+                            }
+                        });
+                    if service != self.api_service {
+                        self.api_service = service.clone();
+                        if let Some((_, url, model)) = crate::api::preset(&service) {
+                            if !url.is_empty() {
+                                self.api_url = url.to_owned();
+                                self.api_model = model.to_owned();
+                                self.api_manual_model = false;
                             }
                         }
-                        Err(error) => self.api_result = error,
                     }
                 }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Адрес");
+                let hint = if self.api_place == "local" {
+                    crate::api::LOCAL_URL
+                } else {
+                    "https://…/v1"
+                };
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.api_url)
+                        .hint_text(hint)
+                        .desired_width(430.),
+                );
+            });
+            let preset_model = crate::api::preset(&self.api_service)
+                .filter(|entry| !entry.2.is_empty() && self.api_place == "api")
+                .map(|entry| entry.2);
+            if let Some(preset_model) = preset_model {
+                let mut manual = self.api_manual_model;
+                let mut model = self.api_model.clone();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Модель");
+                    egui::ComboBox::from_id_salt("vision-model")
+                        .selected_text(if manual {
+                            "вписать имя модели вручную…"
+                        } else {
+                            preset_model
+                        })
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(!manual, preset_model).clicked() {
+                                model = preset_model.to_owned();
+                                manual = false;
+                            }
+                            if ui
+                                .selectable_label(manual, "вписать имя модели вручную…")
+                                .clicked()
+                            {
+                                manual = true;
+                            }
+                        });
+                });
+                if !manual {
+                    self.api_model = model;
+                }
+                self.api_manual_model = manual;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Имя модели");
+                let changed = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.api_model)
+                            .hint_text("как она называется у сервиса")
+                            .desired_width(300.),
+                    )
+                    .changed();
+                if changed {
+                    if let Some(preset_model) = preset_model {
+                        self.api_manual_model = self.api_model.trim() != preset_model;
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Сохранить").clicked() {
+                    self.save_vision_draft(None);
+                }
+                if ui.button("Проверить API").clicked() {
+                    self.check_vision_api();
+                }
+                if ui.button("Включить анализ кадров").clicked() {
+                    self.enable_vision_analysis();
+                }
+                let active = self.vision.read().ok().and_then(|current| current.clone());
                 if ui
                     .add_enabled(active.is_some(), egui::Button::new("Выключить анализ"))
                     .clicked()
                 {
-                    if let Ok(mut slot) = self.vision.write() {
-                        if let Some(previous) = slot.take() {
-                            previous.revoke();
-                        }
-                    }
-                    self.api_result = "Анализ кадров выключен".into();
+                    self.disable_vision_analysis();
                 }
             });
+            let active = self.vision.read().ok().and_then(|current| current.clone());
             if let Some(client) = active.filter(|client| client.active()) {
                 ui.label(client.label());
                 let frame = self.rows.get(self.focus).and_then(|row| row.frame.as_ref());
@@ -2873,7 +2948,199 @@ impl Hub {
         ui.separator();
         ui.label(&self.api_result);
     }
-}
+
+    fn api_page(&mut self, ui: &mut egui::Ui) {
+        self.vision_section(ui);
+    }
+
+    fn vision_draft_settings(&self) -> Result<crate::api::Settings, String> {
+        let mut next = self.vision_settings.clone();
+        next.place = if self.api_place == "local" {
+            "local".into()
+        } else {
+            "api".into()
+        };
+        next.service = self.api_service.clone();
+        let mut url = self.api_url.trim().to_owned();
+        if url.is_empty() {
+            url = if next.is_local() {
+                crate::api::LOCAL_URL.to_owned()
+            } else {
+                crate::api::preset(&next.service)
+                    .map(|entry| entry.1.to_owned())
+                    .unwrap_or_default()
+            };
+        }
+        if url.is_empty() {
+            return Err("Укажите адрес API".into());
+        }
+        crate::api::validate_address(&url)?;
+        next.url = url;
+        let mut model = self.api_model.trim().to_owned();
+        if model.is_empty() && !next.is_local() {
+            if let Some((_, _, preset_model)) = crate::api::preset(&next.service) {
+                model = preset_model.to_owned();
+            }
+        }
+        if model.is_empty() {
+            return Err("Укажите имя модели".into());
+        }
+        next.model = model;
+        if !self.api_key.trim().is_empty() {
+            next.set_key(self.api_key.trim())?;
+        }
+        Ok(next)
+    }
+
+    fn sync_vision_draft(&mut self) {
+        self.api_place = self.vision_settings.place.clone();
+        self.api_service = self.vision_settings.service.clone();
+        self.api_url = self.vision_settings.address();
+        self.api_model = self.vision_settings.model.clone();
+        let preset_model =
+            crate::api::preset(&self.vision_settings.service).map_or("", |entry| entry.2);
+        self.api_manual_model =
+            preset_model.is_empty() || self.vision_settings.model != preset_model;
+        self.api_key.clear();
+    }
+
+    fn install_vision_client(&mut self, client: crate::api::VisionClient) {
+        if let Ok(mut slot) = self.vision.write() {
+            if let Some(previous) = slot.replace(std::sync::Arc::new(client)) {
+                previous.revoke();
+            }
+        }
+    }
+
+    fn persist_vision_draft(&mut self, analysis: Option<bool>) -> Result<(), String> {
+        let mut next = self.vision_draft_settings()?;
+        if let Some(flag) = analysis {
+            next.analysis = flag;
+        }
+        let client = if next.analysis {
+            Some(next.frames_client()?)
+        } else {
+            None
+        };
+        next.save()
+            .map_err(|error| format!("Настройки нейросети не сохранены • {error}"))?;
+        self.vision_settings = next;
+        if let Some(client) = client {
+            self.install_vision_client(client);
+        }
+        self.sync_vision_draft();
+        Ok(())
+    }
+
+    fn save_vision_draft(&mut self, analysis: Option<bool>) {
+        match self.persist_vision_draft(analysis) {
+            Ok(()) => self.api_result = "Настройки нейросети сохранены".into(),
+            Err(error) => self.api_result = error,
+        }
+    }
+
+    fn insert_vision_key(&mut self) {
+        let key = self.api_key.trim().to_owned();
+        let mut next = self.vision_settings.clone();
+        if let Err(error) = next.apply_key(&key) {
+            self.api_result = error;
+            return;
+        }
+        let mut restart_error = None;
+        let client = if next.analysis {
+            match next.frames_client() {
+                Ok(client) => Some(client),
+                Err(error) => {
+                    next.analysis = false;
+                    restart_error = Some(error);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        match next.save() {
+            Ok(()) => {
+                let service = next.service.clone();
+                self.vision_settings = next;
+                if let Some(client) = client {
+                    self.install_vision_client(client);
+                } else if restart_error.is_some() {
+                    if let Ok(mut slot) = self.vision.write() {
+                        if let Some(previous) = slot.take() {
+                            previous.revoke();
+                        }
+                    }
+                }
+                self.api_result = if let Some(error) = restart_error {
+                    format!("Ключ сохранён, но анализ не перезапущен • {error}")
+                } else {
+                    format!("Ключ сохранён · сервис «{}»", crate::api::preset_title(&service))
+                };
+                self.sync_vision_draft();
+            }
+            Err(error) => self.api_result = format!("Ключ не сохранён • {error}"),
+        }
+    }
+
+    fn enable_vision_analysis(&mut self) {
+        match self.persist_vision_draft(Some(true)) {
+            Ok(()) => {
+                let label = self
+                    .vision
+                    .read()
+                    .ok()
+                    .and_then(|current| current.clone())
+                    .map(|client| client.label())
+                    .unwrap_or_default();
+                self.api_result = if label.is_empty() {
+                    "Анализ кадров включён".into()
+                } else {
+                    format!("Анализ кадров включён и сохранён · {label}")
+                };
+            }
+            Err(error) => self.api_result = error,
+        }
+    }
+
+    fn disable_vision_analysis(&mut self) {
+        if let Ok(mut slot) = self.vision.write() {
+            if let Some(previous) = slot.take() {
+                previous.revoke();
+            }
+        }
+        self.vision_settings.analysis = false;
+        self.api_result = match self.vision_settings.save() {
+            Ok(()) => "Анализ кадров выключен".into(),
+            Err(error) => format!("Анализ выключен, но настройка не сохранена • {error}"),
+        };
+    }
+
+    fn check_vision_api(&mut self) {
+        let settings = match self.vision_draft_settings() {
+            Ok(settings) => settings,
+            Err(error) => {
+                self.api_result = error;
+                return;
+            }
+        };
+        let key = match settings.effective_key() {
+            Ok(key) => key,
+            Err(error) => {
+                self.api_result = error;
+                return;
+            }
+        };
+        let url = settings.address();
+        let model = settings.effective_model();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.api_receiver = Some(rx);
+        self.api_result = "Проверяю API…".into();
+        std::thread::spawn(move || {
+            let result = crate::api::check(&url, &model, &key, "Ответь одним словом OK.");
+            let _ = tx.send(result);
+        });
+    }}
 
 impl Hub {
     fn home_page(&mut self, ui: &mut egui::Ui) {
