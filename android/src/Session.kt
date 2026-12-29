@@ -102,7 +102,7 @@ internal class Session(
         const val ROUTE_CHECK_SHA256 = "599e3fba3224b083a0302947bf1bf669052a8320ff92b115a1d35c2a5e9934ec"
         const val COVER_DIRECTORY = "Pictures/PhoneHub/Covers/"
         val coverName = Regex("phonehub-cover-[0-9a-f]{64}\\.jpg")
-        val tracked = setOf("tap", "swipe", "click", "check_click", "cover_choose", "studio_content", "studio_refresh", "feed_swipe", "feed_guarded", "lock",
+        val tracked = setOf("tap", "swipe", "click", "check_click", "cover_choose", "studio_content", "studio_refresh", "feed_swipe", "feed_guarded", "lock", "close",
             "share_to", "fill_field", "text_in", "hide_keyboard", "text", "open", "home",
             "back", "recent", "share", "end")
     }
@@ -237,7 +237,7 @@ internal class Session(
         when(parts.first()) {
             "identity" -> ok(service.identity())
             "agent_version" -> ok(service.packageManager.getPackageInfo(service.packageName, 0).versionName.orEmpty())
-            "features" -> ok("scenario,screen_state,share_to,media_name,projection,selectors_v2,feed_v1,link_inbox,health_v1,editor_v1,feed_guard_v2,usb_watch_v1,usb_background_v1,wss_v1,receipts_v1,route_check_v1,cover_v1,studio_cover_v1")
+            "features" -> ok("scenario,screen_state,share_to,media_name,projection,selectors_v2,feed_v1,link_inbox,health_v1,editor_v1,feed_guard_v2,usb_watch_v1,usb_background_v1,wss_v1,receipts_v1,route_check_v1,cover_v1,studio_cover_v1,close")
             "run_once" -> runOnce(command.substringAfter(' ', ""))
             "command_results" -> {
                 val ids = command.substringAfter(' ', "").split(',')
@@ -322,6 +322,22 @@ internal class Session(
             "open" -> { service.launchApp(command.substringAfter(" ")); ok() }
             "home","back","recent" -> {
                 check(service.performGlobalAction(when(command) { "home" -> 2; "recent" -> 3; else -> 1 }))
+                ok()
+            }
+            "close" -> {
+                val pkg = command.substringAfter(' ', "").trim()
+                check(service.performGlobalAction(2)) { "Не удалось свернуть приложение" }
+                SystemClock.sleep(400)
+                if (pkg.matches(Regex("[A-Za-z0-9_]+([.][A-Za-z0-9_]+)+"))) {
+                    try {
+                        val manager = checkNotNull(service.getSystemService(android.app.ActivityManager::class.java)) {
+                            "Менеджер приложений недоступен"
+                        }
+                        manager.killBackgroundProcesses(pkg)
+                    } catch (e: SecurityException) {
+                        error("Не удалось закрыть приложение: нет разрешения")
+                    }
+                }
                 ok()
             }
             "tap","swipe" -> { service.gesture(parts); ok() }

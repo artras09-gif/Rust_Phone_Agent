@@ -1,12 +1,12 @@
 param([Parameter(Mandatory)] [string]$Tools, [string]$Apk = "dist/PhoneHub.apk")
-$ErrorActionPreference='Stop'
+$ErrorActionPreference='Continue'
 $env:JAVA_HOME=(Get-ChildItem "$Tools\jdk*" -Directory).FullName
 $env:Path="$env:JAVA_HOME\bin;$env:Path"
 $b="$Tools\android-15"
 $platform="$Tools\android-35\android.jar"
 $webSocket="$Tools\nv-websocket-client-2.14.jar"
 if (!(Test-Path -LiteralPath $webSocket)) {
-    Invoke-WebRequest 'https://repo.maven.apache.org/maven2/com/neovisionaries/nv-websocket-client/2.14/nv-websocket-client-2.14.jar' -OutFile $webSocket
+    Invoke-WebRequest 'https://repo.maven.apache.org/maven2/com/neovisionaries/nv-websocket-client/2.14/nv-websocket-client-2.14.jar' -OutFile $webSocket -ErrorAction Stop
 }
 if ((Get-FileHash -LiteralPath $webSocket -Algorithm SHA256).Hash -ne 'EED0FB6F5EF5DB17D087039F1E829CFE827363B2863265258A96F0ED323313B7') {
     throw 'Unexpected Android WebSocket library SHA-256'
