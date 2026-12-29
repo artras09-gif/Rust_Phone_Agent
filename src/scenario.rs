@@ -59,6 +59,9 @@ pub enum Step {
         #[serde(default)]
         choice: Option<bool>,
     },
+    Cover {
+        flow: crate::cover::Flow,
+    },
     PublishAny {
         targets: Vec<Selector>,
         confirmations: Vec<Selector>,
@@ -487,6 +490,18 @@ impl Scenario {
                             .chain(general)
                             .all(|s| s.package == open[0].package)
                 }
+                Step::Cover { flow } => {
+                    let groups = flow.groups();
+                    groups[..4].iter().all(|group| selector_group(group))
+                        && groups[4..]
+                            .iter()
+                            .all(|group| group.is_empty() || selector_group(group))
+                        && crate::cover::supported(&flow.entry[0].package)
+                        && groups
+                            .into_iter()
+                            .flatten()
+                            .all(|selector| selector.package == flow.entry[0].package)
+                }
                 Step::PublishAny {
                     targets,
                     confirmations,
@@ -544,6 +559,12 @@ impl Scenario {
             .any(|step| matches!(step, Step::Review { .. }))
     }
 
+    pub fn has_cover(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| matches!(step, Step::Cover { .. }))
+    }
+
     pub fn needs_extended_agent(&self) -> bool {
         self.steps.iter().any(|step| match step {
             Step::FindAny { .. }
@@ -594,8 +615,29 @@ impl Scenario {
         media: Option<&str>,
         allow_publish: bool,
         cancelled: impl Fn() -> bool,
+        progress: impl FnMut(usize, usize, &str),
+        send: impl FnMut(&str) -> Result<String, ScenarioError>,
+    ) -> Result<(usize, bool), ScenarioError> {
+        self.run_with_cover(
+            caption,
+            media,
+            allow_publish,
+            cancelled,
+            progress,
+            send,
+            |_| Ok(()),
+        )
+    }
+
+    pub fn run_with_cover(
+        &self,
+        caption: &str,
+        media: Option<&str>,
+        allow_publish: bool,
+        cancelled: impl Fn() -> bool,
         mut progress: impl FnMut(usize, usize, &str),
-        mut send: impl FnMut(&str) -> Result<String, Box<dyn std::error::Error>>,
+        mut send: impl FnMut(&str) -> Result<String, ScenarioError>,
+        mut cover: impl FnMut(&crate::cover::Flow) -> Result<(), ScenarioError>,
     ) -> Result<(usize, bool), Box<dyn std::error::Error>> {
         self.validate()?;
         if caption.len() > 8_000 {
@@ -928,6 +970,7 @@ impl Scenario {
                     Step::Review { reason } => {
                         return Err(format!("Требуется доработка импорта: {reason}").into())
                     }
+                    Step::Cover { flow } => return cover(flow),
                     Step::HideKeyboard => "hide_keyboard".into(),
                     Step::TextIn { package, value } => format!(
                         "text_in {}",

@@ -273,8 +273,10 @@ impl Link {
                     if matches!(cmd, "ping" | "identity" | "features") {
                         return Err("Неожиданный поток данных во время проверки связи".into());
                     }
-                    if matches!(cmd, "shot" | "tree" | "preview" | "files" | "links")
-                        && total > 32000000
+                    if matches!(
+                        cmd,
+                        "shot" | "tree" | "preview" | "files" | "links" | "cover_tree"
+                    ) && total > 32000000
                     {
                         return Err("Image too large".into());
                     }
@@ -418,6 +420,7 @@ impl Link {
                 "editor_v1" => result.editor = true,
                 "receipts_v1" => result.receipts = true,
                 "route_check_v1" => result.route_check = true,
+                "cover_v1" => result.cover = true,
                 _ => {}
             }
         }
@@ -440,11 +443,12 @@ impl Link {
             }
         }
         let name = Path::new(path).file_name().ok_or("File")?.to_string_lossy();
-        self.upload_data(&name, &mut file, plan, cancelled)
+        self.upload_data("put", &name, &mut file, plan, cancelled)
     }
 
     fn upload_data(
         &self,
+        operation: &str,
         name: &str,
         file: &mut impl Read,
         plan: Option<&crate::posting::Plan>,
@@ -454,7 +458,7 @@ impl Link {
         if cancelled() {
             return Err("Отправка остановлена".into());
         }
-        self.command(&format!("put {name}"))?;
+        self.command(&format!("{operation} {name}"))?;
         let sent = (|| -> Result<()> {
             let mut checksum = plan.map(|_| Sha256::new());
             let mut buffer = [0; 16000];
@@ -500,9 +504,35 @@ impl Link {
             return Err("Проверка остановлена".into());
         }
         self.command("clear_route_check")?;
-        let name = self.upload_data(CHECK_NAME, &mut &CHECK_CLIP[..], Some(plan), cancelled)?;
+        let name = self.upload_data(
+            "put",
+            CHECK_NAME,
+            &mut &CHECK_CLIP[..],
+            Some(plan),
+            cancelled,
+        )?;
         if name != CHECK_NAME {
             return Err("Android изменил имя тестового ролика".into());
+        }
+        Ok(name)
+    }
+
+    fn upload_cover(
+        &self,
+        prepared: &crate::cover::Prepared,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let hash = format!("{:x}", Sha256::digest(&prepared.jpeg));
+        let name = format!("phonehub-cover-{hash}.jpg");
+        if cancelled() {
+            return Err("Отправка остановлена".into());
+        }
+        self.command(&format!("drop_cover {name}"))?;
+        let actual =
+            self.upload_data("put_cover", &name, &mut &prepared.jpeg[..], None, cancelled)?;
+        if actual != name {
+            return Err("Android изменил имя обложки".into());
         }
         Ok(name)
     }
@@ -682,6 +712,10 @@ impl Link {
         cancelled: impl Fn() -> bool,
     ) -> Result<String> {
         let task = &request.job;
+        let cover_asset = task
+            .publication
+            .as_ref()
+            .and_then(|plan| plan.cover.as_ref());
         let job_id = request.id;
         if self.identity().as_deref() != Some(task.phone.as_str()) {
             return Err("Подключён другой телефон".into());
@@ -768,6 +802,9 @@ impl Link {
             if crate::posting::is_check(task) && !capabilities.route_check {
                 return Err("Для проверки маршрута нужен APK 0.18".into());
             }
+            if cover_asset.is_some() && (!capabilities.cover || !scenario.has_cover()) {
+                return Err("Для обложки нужен APK 0.19 и шаг обложки в маршруте".into());
+            }
         }
         if let Some(plan) = &task.publication {
             let route = task
@@ -795,7 +832,7 @@ impl Link {
         };
         if let Some(scenario) = &task.scenario {
             use crate::scenario::Step;
-            let blocked = if check_plan.is_some() {
+            let blocked = if check_plan.is_some() || cover_asset.is_some() {
                 match scenario.steps.last() {
                     Some(Step::Publish { target, .. }) => vec![target],
                     Some(Step::PublishAny {
@@ -811,7 +848,7 @@ impl Link {
             let send = |command: &str| {
                 if let Some(selector) = command
                     .strip_prefix("click ")
-                    .filter(|_| !blocked.is_empty())
+                    .filter(|_| check_plan.is_some())
                 {
                     let selector: serde_json::Value = serde_json::from_str(selector)?;
                     return self.command(&format!(
@@ -825,7 +862,9 @@ impl Link {
                 .publication
                 .as_ref()
                 .is_some_and(|plan| plan.mode == crate::posting::Mode::Publish);
-            let (count, stopped_before_publish) = scenario.run_mode(
+            let mut uploaded_cover = None;
+            let mut cover_result = None;
+            let result = scenario.run_with_cover(
                 &task.caption,
                 file.as_deref(),
                 live,
@@ -846,21 +885,61 @@ impl Link {
                         send(cmd)
                     }
                 },
-            )?;
+                |flow| {
+                    if let Some(asset) = cover_asset {
+                        let _ = tx.send(Event::Progress("Обложка • проверяю изображение".into()));
+                        let message = match asset.prepare() {
+                            Ok(image) => match self.upload_cover(&image, &cancelled) {
+                                Ok(name) => {
+                                    uploaded_cover = Some(name);
+                                    crate::cover::apply(self, flow, &image, &blocked, &cancelled)?
+                                }
+                                Err(error)
+                                    if crate::cover::caption_ready(self, flow, &cancelled)? =>
+                                {
+                                    format!("Без обложки · {error}")
+                                }
+                                Err(error) => return Err(error),
+                            },
+                            Err(error) => format!("Без обложки · {error}"),
+                        };
+                        let _ = tx.send(Event::Progress(message.clone()));
+                        cover_result = Some(message);
+                    }
+                    Ok(())
+                },
+            );
+            let (count, stopped_before_publish) = result?;
+            if let Some(name) = uploaded_cover.filter(|_| !cancelled()) {
+                if self.command(&format!("drop_cover {name}")).is_err() {
+                    let _ = tx.send(Event::Progress(
+                        "Обложка осталась в папке PhoneHub на телефоне".into(),
+                    ));
+                }
+            }
+            let add_cover_result = |mut detail: String| {
+                if let Some(outcome) = &cover_result {
+                    detail.push_str(" · ");
+                    detail.push_str(outcome);
+                }
+                detail
+            };
             if stopped_before_publish {
                 if check_plan.is_some() && !cancelled() {
                     self.command("home")?;
                     self.command("clear_route_check")?;
                 }
-                return Ok("Пробный прогон • кнопка публикации найдена".into());
+                return Ok(add_cover_result(
+                    "Пробный прогон • кнопка публикации найдена".into(),
+                ));
             }
             if let Some(plan) = &task.publication {
                 let title = plan.platform.detail().0;
-                return Ok(if live {
+                return Ok(add_cover_result(if live {
                     format!("{title} • подтверждение публикации получено")
                 } else {
                     format!("{title} • видео передано в редактор")
-                });
+                }));
             }
             return Ok(format!("Сценарий выполнен • {count} шагов"));
         }
@@ -926,6 +1005,23 @@ impl Link {
     }
 }
 
+impl crate::cover::Screen for Link {
+    fn command(&self, cmd: &str) -> Result<String> {
+        Link::command(self, cmd)
+    }
+
+    fn cover_snapshot(&self) -> Result<String> {
+        let mut bytes = Vec::new();
+        self.request("cover_tree", &mut bytes)?;
+        Ok(String::from_utf8(bytes)?)
+    }
+
+    fn jpeg(&self) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.request("shot", &mut bytes)?;
+        Ok(bytes)
+    }
+}
 fn recent_card(tree: &str, title: &str) -> Result<Option<serde_json::Value>> {
     let nodes: Vec<serde_json::Value> = serde_json::from_str(tree)?;
     let mut matching = nodes.iter().filter_map(|node| {
@@ -975,6 +1071,7 @@ pub struct Capabilities {
     pub editor: bool,
     pub receipts: bool,
     pub route_check: bool,
+    pub cover: bool,
 }
 
 fn tiktok_first_video(tree: &str, duration: f64) -> Result<Option<serde_json::Value>> {

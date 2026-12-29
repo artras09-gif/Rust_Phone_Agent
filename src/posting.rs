@@ -91,6 +91,7 @@ pub fn check_plan(platform: Platform) -> Plan {
         manual_start: false,
         telegram: None,
         telegram_request: None,
+        cover: None,
     }
 }
 
@@ -106,6 +107,8 @@ pub struct Plan {
     pub telegram: Option<TelegramArchive>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telegram_request: Option<TelegramRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<crate::cover::Asset>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +150,7 @@ pub fn validate_route(route: &Scenario, platform: Platform, mode: Mode) -> Resul
     let package = platform.detail().1;
     let mut shared = false;
     let mut publish = 0;
+    let mut covers = 0;
     for step in &route.steps {
         let same = match step {
             Step::Open { package: target }
@@ -173,6 +177,16 @@ pub fn validate_route(route: &Scenario, platform: Platform, mode: Mode) -> Resul
                 ready.iter().chain(next).all(|s| s.package == package)
             }
             Step::FillField { selectors, .. } => selectors.iter().all(|s| s.package == package),
+            Step::Cover { flow } => {
+                if !shared || publish > 0 || !crate::cover::supported(package) {
+                    return Err("Добавьте обложку после выбора видео и до публикации".into());
+                }
+                covers += 1;
+                flow.groups()
+                    .into_iter()
+                    .flatten()
+                    .all(|selector| selector.package == package)
+            }
             Step::SetAudience {
                 open,
                 made_for_kids,
@@ -234,6 +248,9 @@ pub fn validate_route(route: &Scenario, platform: Platform, mode: Mode) -> Resul
     }
     if !shared {
         return Err("Маршрут должен передать или выбрать ролик в целевой площадке".into());
+    }
+    if covers > 1 || (covers == 1 && publish != 1) {
+        return Err("Для обложки нужен один шаг обложки и завершающая проверка публикации".into());
     }
     if publish > 1
         || ((publish > 0 || mode != Mode::Draft)

@@ -84,6 +84,91 @@
       "op": "hide_keyboard"
     },
     {
+      "op": "cover",
+      "flow": {
+        "entry": [
+          {
+            "package": "com.instagram.android",
+            "contains": "Изменить обложку"
+          },
+          {
+            "package": "com.instagram.android",
+            "contains": "Edit cover"
+          }
+        ],
+        "upload": [
+          {
+            "package": "com.instagram.android",
+            "id": "add_from_gallery"
+          },
+          {
+            "package": "com.instagram.android",
+            "contains": "Добавить из фотопленки"
+          },
+          {
+            "package": "com.instagram.android",
+            "contains": "Add from camera roll"
+          }
+        ],
+        "save": [
+          {
+            "package": "com.instagram.android",
+            "text": "Готово"
+          },
+          {
+            "package": "com.instagram.android",
+            "text": "Done"
+          },
+          {
+            "package": "com.instagram.android",
+            "description_contains": "Готово"
+          },
+          {
+            "package": "com.instagram.android",
+            "description_contains": "Done"
+          }
+        ],
+        "back_to": [
+          {
+            "package": "com.instagram.android",
+            "id": "caption_input_text_view"
+          },
+          {
+            "package": "com.instagram.android",
+            "contains": "Добавьте подпись"
+          },
+          {
+            "package": "com.instagram.android",
+            "contains": "Напишите подпись"
+          },
+          {
+            "package": "com.instagram.android",
+            "contains": "Write a caption"
+          },
+          {
+            "package": "com.instagram.android",
+            "contains": "Add a caption"
+          }
+        ],
+        "preview": [
+          {
+            "package": "com.instagram.android",
+            "id": "current_cover_photo"
+          }
+        ],
+        "cancel": [
+          {
+            "package": "com.instagram.android",
+            "description_contains": "Назад"
+          },
+          {
+            "package": "com.instagram.android",
+            "description_contains": "Back"
+          }
+        ]
+      }
+    },
+    {
       "op": "publish_any",
       "targets": [
         {

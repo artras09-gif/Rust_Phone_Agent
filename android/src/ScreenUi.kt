@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Rect
 import android.os.Bundle
 import android.os.PowerManager
 import android.view.accessibility.AccessibilityNodeInfo
@@ -81,9 +82,13 @@ class ScreenUi(private val service: Control) {
     fun inspect(label: String, click: Boolean): Boolean = inspect(JSONObject(label), click)
 
     fun checkClick(request: JSONObject) {
+        inspect(request.getJSONObject("selector"), true, blockedSelectors(request))
+    }
+
+    private fun blockedSelectors(request: JSONObject): List<JSONObject> {
         val blocked = request.getJSONArray("blocked")
         require(blocked.length() in 1..80)
-        inspect(request.getJSONObject("selector"), true, List(blocked.length()) { blocked.getJSONObject(it) })
+        return List(blocked.length()) { blocked.getJSONObject(it) }
     }
 
     private fun inspect(selector: JSONObject, click: Boolean, blocked: List<JSONObject> = emptyList()): Boolean {
@@ -93,17 +98,71 @@ class ScreenUi(private val service: Control) {
         if (!click) return candidates.isNotEmpty()
         check(candidates.size == 1) { if (candidates.isEmpty()) "Элемент не найден" else "Несколько подходящих элементов" }
         val node = clickTarget(candidates.single(), pkg) ?: error("Элемент нельзя нажать")
+        performClick(node, pkg, snapshot, blocked)
+        return true
+    }
+
+    private fun performClick(
+        node: AccessibilityNodeInfo,
+        pkg: String,
+        snapshot: List<AccessibilityNodeInfo>?,
+        blocked: List<JSONObject>,
+    ) {
         check(blocked.none { forbidden ->
             matches(forbidden, snapshot).any { it == node || clickTarget(it, pkg) == node }
-        }) { "Пробный прогон остановил нажатие кнопки публикации" }
+        }) { "Остановлено нажатие кнопки публикации" }
         check(node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) { "Нажатие отклонено" }
-        return true
     }
 
     private fun clickTarget(node: AccessibilityNodeInfo, pkg: String): AccessibilityNodeInfo? =
         generateSequence(node) { it.parent }.take(6)
             .takeWhile { it.packageName?.toString() == pkg }
             .firstOrNull { it.isClickable && it.isEnabled && it.isVisibleToUser }
+
+    private fun boundsOf(node: AccessibilityNodeInfo): Rect = Rect().apply { node.getBoundsInScreen(this) }
+
+    fun coverTree(): String {
+        val snapshot = nodes()
+        val pkg = snapshot.firstOrNull()?.packageName?.toString().orEmpty()
+        val cells = JSONArray()
+        for (node in snapshot) {
+            if (node.packageName?.toString() != pkg || !node.isVisibleToUser || node.isPassword) continue
+            val bounds = boundsOf(node)
+            if (bounds.left < 0 || bounds.top < 0 || bounds.width() < 24 || bounds.height() < 24) continue
+            val id = node.viewIdResourceName.orEmpty()
+            val kind = node.className?.toString().orEmpty()
+            cells.put(JSONObject()
+                .put("bounds", JSONArray(listOf(bounds.left, bounds.top, bounds.right, bounds.bottom)))
+                .put("image", kind.contains("Image", true) || kind.contains("Texture", true) ||
+                    listOf("thumbnail", "preview", "cover_photo").any { id.contains(it, true) } ||
+                    (node.isClickable && node.text.isNullOrBlank()))
+                .put("id", id))
+            if (cells.length() >= 350) break
+        }
+        return JSONObject().put("package", pkg).put("nodes", cells).toString()
+    }
+
+    fun coverChoose(request: JSONObject) {
+        val pkg = request.getString("package")
+        require(pkg in setOf("com.zhiliaoapp.musically", "com.instagram.android",
+            "com.google.android.providers.media.module", "com.android.providers.media.module",
+            "com.google.android.documentsui", "com.android.documentsui", "com.miui.gallery"))
+        val coordinates = request.getJSONArray("bounds")
+        require(coordinates.length() == 4)
+        val bounds = Rect(coordinates.getInt(0), coordinates.getInt(1), coordinates.getInt(2), coordinates.getInt(3))
+        require(bounds.left >= 0 && bounds.top >= 0 && bounds.width() >= 24 && bounds.height() >= 24)
+        val snapshot = nodes(pkg)
+        val controls = snapshot.asSequence()
+            .filter { it.packageName?.toString() == pkg && it.isVisibleToUser && !it.isPassword && boundsOf(it) == bounds }
+            .mapNotNull { clickTarget(it, pkg) }
+            .filter {
+                val target = boundsOf(it)
+                target.contains(bounds) && target.width() <= bounds.width() + 16 && target.height() <= bounds.height() + 16
+            }
+            .distinct().toList()
+        check(controls.size == 1) { "Клетка галереи изменилась или неоднозначна" }
+        performClick(controls.single(), pkg, snapshot, blockedSelectors(request))
+    }
 
     fun fillEditor(request:JSONObject){
         val selector=request.getJSONObject("selector")

@@ -3,6 +3,8 @@
 mod analytics;
 #[path = "../api.rs"]
 mod api;
+#[path = "../cover.rs"]
+mod cover;
 #[path = "../feed.rs"]
 mod feed;
 #[path = "../jobs.rs"]
@@ -216,6 +218,7 @@ mod usb {
                     manual_start: false,
                     telegram: None,
                     telegram_request: None,
+                    cover: None,
                 };
                 let invalid = crate::posting::Plan {
                     fingerprint: "0".repeat(64),

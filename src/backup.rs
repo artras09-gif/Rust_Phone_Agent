@@ -317,6 +317,27 @@ impl Writer<'_> {
                 }
             }
         }
+        if let Some(plan) = &mut job.publication {
+            if let Some(cover) = &mut plan.cover {
+                let key = self.add(Path::new(&cover.path))?;
+                let intact = if let Some(key) = key {
+                    let (hash, _) = asset_parts(&key)?;
+                    let same = hash == cover.fingerprint && self.assets[&key] == cover.size;
+                    cover.path = key;
+                    same
+                } else {
+                    plan.cover = None;
+                    false
+                };
+                if !intact && matches!(job.status, jobs::Status::Waiting | jobs::Status::Running) {
+                    job.status = jobs::Status::Uncertain;
+                    job.result = Some(crate::posting::ResultInfo {
+                        at: jobs::now(),
+                        text: "Обложка отсутствовала или изменилась при создании копии".into(),
+                    });
+                }
+            }
+        }
         if let Some(snapshot) = &mut job.snapshot {
             if !snapshot.evidence.as_os_str().is_empty() {
                 snapshot.evidence = self
@@ -424,6 +445,15 @@ fn mapped(root: &Path, contents: &BTreeMap<String, u64>, key: &str) -> io::Resul
 fn map_job(root: &Path, contents: &BTreeMap<String, u64>, job: &mut jobs::Job) -> io::Result<()> {
     if !job.path.is_empty() {
         job.path = mapped(root, contents, &job.path)?
+            .to_string_lossy()
+            .into_owned();
+    }
+    if let Some(cover) = job
+        .publication
+        .as_mut()
+        .and_then(|plan| plan.cover.as_mut())
+    {
+        cover.path = mapped(root, contents, &cover.path)?
             .to_string_lossy()
             .into_owned();
     }

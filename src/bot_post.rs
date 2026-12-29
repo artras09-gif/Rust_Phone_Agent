@@ -377,6 +377,7 @@ pub fn jobs_for(
                 manual_start: false,
                 telegram: archive.clone(),
                 telegram_request: Some(draft.key.clone()),
+                cover: None,
             }),
             result: None,
             analytics: None,

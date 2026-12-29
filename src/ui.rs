@@ -265,6 +265,30 @@ impl Hub {
                     ui.checkbox(&mut self.posting_targets[i], platform.detail().0);
                 }
             });
+            if self.posting_targets[0] || self.posting_targets[1] || self.cover_path.is_some() {
+                ui.add_enabled_ui(!busy, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button("Обложка")
+                            .on_hover_text("JPG или PNG · TikTok и Instagram Reels")
+                            .clicked()
+                        {
+                            match choose_file("Обложка JPG, PNG\0*.jpg;*.jpeg;*.png\0\0") {
+                                Ok(Some(path)) => self.cover_path = Some(path),
+                                Ok(None) => {}
+                                Err(error) => self.notice = error,
+                            }
+                        }
+                        if let Some(path) = self.cover_path.as_deref() {
+                            let name = std::path::Path::new(path).file_name().unwrap_or_default();
+                            ui.label(name.to_string_lossy());
+                            if ui.small_button("Убрать").clicked() {
+                                self.cover_path = None;
+                            }
+                        }
+                    });
+                });
+            }
             if self.posting_targets[2] {
                 egui::ComboBox::from_id_salt("shorts-audience")
                     .selected_text(match self.youtube_audience {
@@ -389,6 +413,19 @@ impl Hub {
                         });
                         if let Some(result) = &job.result {
                             ui.label(RichText::new(&result.text).color(MUTED));
+                        }
+                        if let Some(asset) = job
+                            .publication
+                            .as_ref()
+                            .and_then(|plan| plan.cover.as_ref())
+                        {
+                            let name = std::path::Path::new(&asset.path)
+                                .file_name()
+                                .unwrap_or_default();
+                            ui.label(
+                                RichText::new(format!("Обложка · {}", name.to_string_lossy()))
+                                    .color(MUTED),
+                            );
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

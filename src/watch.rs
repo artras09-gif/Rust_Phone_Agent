@@ -279,6 +279,7 @@ fn prepare(
                 manual_start: false,
                 telegram: None,
                 telegram_request: None,
+                cover: None,
             }),
             result: None,
             analytics: None,

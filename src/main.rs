@@ -6,6 +6,7 @@ mod bot;
 mod bot_fleet;
 mod bot_post;
 mod calendar;
+mod cover;
 mod digest;
 mod feed;
 mod inbox;
@@ -243,6 +244,7 @@ struct Hub {
     link_note: String,
     link_filter: String,
     posting_targets: [bool; 5],
+    cover_path: Option<String>,
     youtube_audience: Option<bool>,
     posting_pending: Option<Receiver<Result<Vec<Job>, String>>>,
     watch_edit: watch::Rule,
@@ -611,7 +613,8 @@ impl Hub {
                 if !self.posting_targets[index] {
                     continue;
                 }
-                let (name, _, _) = platform.detail();
+                let (name, package, _) = platform.detail();
+                let needs_cover = self.cover_path.is_some() && cover::supported(package);
                 let route_name = self
                     .preferences
                     .routes
@@ -628,6 +631,9 @@ impl Hub {
                 }
                 posting::validate_route(&route, platform, mode)
                     .map_err(|e| format!("{name} • {e}"))?;
+                if needs_cover && !route.has_cover() {
+                    return Err(format!("{name} • В назначенном маршруте нет шага обложки"));
+                }
                 let caption = &self.caption;
                 if caption.len() > 8000 {
                     return Err(format!("{name} • Описание слишком длинное"));
@@ -640,6 +646,7 @@ impl Hub {
                 {
                     if (route.needs_extended_agent() && !row.capabilities.selectors_v2)
                         || (route.needs_editor_agent() && !row.capabilities.editor)
+                        || (needs_cover && !row.capabilities.cover)
                     {
                         continue;
                     }
@@ -673,6 +680,7 @@ impl Hub {
                             manual_start,
                             telegram: telegram.clone(),
                             telegram_request: None,
+                            cover: None,
                         }),
                         result: None,
                         analytics: None,
@@ -680,18 +688,30 @@ impl Hub {
                     });
                 }
                 if selected == 0 {
-                    return Err(format!(
-                        "{name} • Выберите телефон с подходящей версией APK"
-                    ));
+                    return Err(if needs_cover {
+                        format!("{name} • Для обложки выберите телефон с APK 0.19")
+                    } else {
+                        format!("{name} • Выберите телефон с подходящей версией APK")
+                    });
                 }
             }
             if result.is_empty() {
                 return Err("Выберите хотя бы одну площадку".into());
             }
+            if self.cover_path.is_some()
+                && !result.iter().any(|job| {
+                    job.publication
+                        .as_ref()
+                        .is_some_and(|plan| cover::supported(plan.platform.detail().1))
+                })
+            {
+                return Err("Для обложки выберите TikTok или Instagram Reels".into());
+            }
             Ok(result)
         })();
         match result {
             Ok(mut tasks) => {
+                let cover_path = self.cover_path.clone();
                 let (tx, rx) = mpsc::channel();
                 self.posting_pending = Some(rx);
                 self.notice = "Проверяю видео и очередь…".into();
@@ -700,6 +720,12 @@ impl Hub {
                     let result = posting::fingerprint(path, || false)
                         .map_err(|e| e.to_string())
                         .and_then(|(hash, size)| {
+                            let asset = cover_path
+                                .as_deref()
+                                .map(std::path::Path::new)
+                                .map(cover::Asset::from_path)
+                                .transpose()
+                                .map_err(|error| error.to_string())?;
                             for task in &mut tasks {
                                 if let Some(plan) = &mut task.publication {
                                     if plan
@@ -713,6 +739,9 @@ impl Hub {
                                     }
                                     plan.fingerprint = hash.clone();
                                     plan.size = size;
+                                    if cover::supported(plan.platform.detail().1) {
+                                        plan.cover = asset.clone();
+                                    }
                                 }
                             }
                             Ok(tasks)
@@ -1115,6 +1144,7 @@ impl Hub {
                         })
                     {
                         self.path.clear();
+                        self.cover_path = None;
                         self.date_time.clear();
                         self.delay_minutes = 0;
                         self.inbox_origin = None;
@@ -1921,6 +1951,11 @@ impl Hub {
                         && (job.feed.is_none() || row.capabilities.feed)
                         && (job.analytics.is_none() || row.capabilities.selectors_v2)
                         && (!posting::is_check(job) || row.capabilities.route_check)
+                        && (job
+                            .publication
+                            .as_ref()
+                            .is_none_or(|plan| plan.cover.is_none())
+                            || row.capabilities.cover)
                         && (!job
                             .scenario
                             .as_ref()

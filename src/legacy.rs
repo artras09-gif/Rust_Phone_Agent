@@ -203,7 +203,31 @@ fn translate(
             Step::Review{reason:"Проверьте начальный экран: старый рецепт возвращает приложение на свою главную вкладку.".into()},
         ]),
         "publish"|"publish_more"=>return Err("нужен явный шаг publish с селектором подтверждения"),
-        "pick_video"|"reel_gallery"|"cover"=>return Err("нужно выбрать нужный файл или настроить передачу через меню Android"),
+        "cover" => {
+            if !crate::cover::supported(package) {
+                return Err("обложка требует отдельного маршрута для этой площадки");
+            }
+            let required = |key| selectors(&value[key], package).ok_or("неподдерживаемые селекторы обложки");
+            let optional = |key| {
+                if value.get(key).is_none() || value[key].as_array().is_some_and(Vec::is_empty) {
+                    Ok(Vec::new())
+                } else {
+                    required(key)
+                }
+            };
+            Step::Cover {
+                flow: crate::cover::Flow {
+                    entry: required("entry")?,
+                    upload: required("upload")?,
+                    save: required("save")?,
+                    back_to: required("back_to")?,
+                    next: optional("next")?,
+                    preview: optional("preview")?,
+                    cancel: optional("cancel")?,
+                }
+            }
+        }
+        "pick_video"|"reel_gallery"=>return Err("нужно выбрать нужный файл или настроить передачу через меню Android"),
         "permissions"=>return Err("системное разрешение требует настройки на телефоне"),
         _=>return Err("этот шаг пока требует ручного переноса"),
     };

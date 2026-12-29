@@ -46,6 +46,7 @@ internal class Session(
 ) {
     private val resolver=service.contentResolver
     private val downloads=MediaStore.Downloads.EXTERNAL_CONTENT_URI
+    private val photos=MediaStore.Images.Media.EXTERNAL_CONTENT_URI
     private val ui=ScreenUi(service)
     private var pending:Uri?=null
     private var sink:OutputStream?=null
@@ -99,7 +100,9 @@ internal class Session(
         const val ROUTE_CHECK_NAME = "PhoneHub route check 724.mp4"
         const val ROUTE_CHECK_SIZE = 42126
         const val ROUTE_CHECK_SHA256 = "599e3fba3224b083a0302947bf1bf669052a8320ff92b115a1d35c2a5e9934ec"
-        val tracked = setOf("tap", "swipe", "click", "check_click", "feed_swipe", "feed_guarded", "lock",
+        const val COVER_DIRECTORY = "Pictures/PhoneHub/Covers/"
+        val coverName = Regex("phonehub-cover-[0-9a-f]{64}\\.jpg")
+        val tracked = setOf("tap", "swipe", "click", "check_click", "cover_choose", "feed_swipe", "feed_guarded", "lock",
             "share_to", "fill_field", "text_in", "hide_keyboard", "text", "open", "home",
             "back", "recent", "share", "end")
     }
@@ -133,6 +136,46 @@ internal class Session(
             "Не совпадает содержимое тестового ролика"
         }
         check(resolver.delete(uri, null, null) == 1) { "Не удалось удалить тестовый ролик" }
+    }
+
+    private fun beginCover(name: String) {
+        require(coverName.matches(name))
+        cleanup()
+        val uri = checkNotNull(resolver.insert(photos, ContentValues().apply {
+            put("_display_name", name)
+            put("relative_path", COVER_DIRECTORY)
+            put("mime_type", "image/jpeg")
+            put("is_pending", 1)
+        }))
+        pending = uri
+        sink = checkNotNull(resolver.openOutputStream(uri))
+    }
+
+    private fun dropCover(name: String) {
+        require(coverName.matches(name))
+        val selection = "relative_path=? AND _display_name=? AND owner_package_name=? AND is_pending=0"
+        val args = arrayOf(COVER_DIRECTORY, name, service.packageName)
+        val uri = checkNotNull(resolver.query(photos, arrayOf("_id"), selection, args, null)).use {
+            if (!it.moveToFirst()) return
+            val result = android.content.ContentUris.withAppendedId(photos, it.getLong(0))
+            check(!it.moveToNext()) { "В папке PhoneHub несколько обложек с одним именем" }
+            result
+        }
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        checkNotNull(resolver.openInputStream(uri)).use { input ->
+            val buffer = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                total += n
+                check(total <= 20 * 1024 * 1024) { "Обложка не совпадает с файлом PhoneHub" }
+                digest.update(buffer, 0, n)
+            }
+        }
+        val hash = digest.digest().joinToString("") { "%02x".format(it) }
+        check(name == "phonehub-cover-$hash.jpg") { "Содержимое обложки изменилось" }
+        check(resolver.delete(uri, null, null) == 1) { "Не удалось удалить обложку PhoneHub" }
     }
     private fun publishedName(uri:Uri):String {
         return resolver.query(uri,arrayOf("_display_name"),null,null,null)!!.use {
@@ -194,7 +237,7 @@ internal class Session(
         when(parts.first()) {
             "identity" -> ok(service.identity())
             "agent_version" -> ok(service.packageManager.getPackageInfo(service.packageName, 0).versionName.orEmpty())
-            "features" -> ok("scenario,screen_state,share_to,media_name,projection,selectors_v2,feed_v1,link_inbox,health_v1,editor_v1,feed_guard_v2,usb_watch_v1,usb_background_v1,wss_v1,receipts_v1,route_check_v1")
+            "features" -> ok("scenario,screen_state,share_to,media_name,projection,selectors_v2,feed_v1,link_inbox,health_v1,editor_v1,feed_guard_v2,usb_watch_v1,usb_background_v1,wss_v1,receipts_v1,route_check_v1,cover_v1")
             "run_once" -> runOnce(command.substringAfter(' ', ""))
             "command_results" -> {
                 val ids = command.substringAfter(' ', "").split(',')
@@ -245,6 +288,10 @@ internal class Session(
             "wake" -> { ui.wake(); ok() }
             "lock" -> { check(service.performGlobalAction(8)); ok() }
             "tree" -> stream(ui.tree().byteInputStream())
+            "cover_tree" -> stream(ui.coverTree().byteInputStream())
+            "cover_choose" -> { ui.coverChoose(org.json.JSONObject(command.substringAfter(" "))); ok() }
+            "put_cover" -> { beginCover(command.substringAfter(" ")); ok() }
+            "drop_cover" -> { dropCover(command.substringAfter(" ")); ok() }
             "exists" -> ok(if(ui.inspect(command.substringAfter(" "),false)) "yes" else "no")
             "click" -> { check(ui.inspect(command.substringAfter(" "),true)); ok() }
             "check_click" -> { ui.checkClick(org.json.JSONObject(command.substringAfter(" "))); ok() }
