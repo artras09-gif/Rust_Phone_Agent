@@ -102,21 +102,23 @@ mod usb {
                 if !link.capabilities().editor {
                     return Err("APK 0.9 is not active".into());
                 }
-                let status: serde_json::Value = serde_json::from_str(&link.command("state")?)?;
-                if status["locked"] == true || status["screen"] == false {
-                    return Err("Test phone screen is locked or off".into());
+                link.open_app("io.phonehub.usb")?;
+                let button = serde_json::json!({"package":"io.phonehub.usb","text":"Проверить ввод"});
+                if link.command(&format!("exists {button}"))? != "yes" {
+                    link.command("fixture")?;
                 }
-                link.command("fixture")?;
+                let text = format!("Тест редактора PhoneHub {}", std::process::id());
                 let route: crate::scenario::Scenario = serde_json::from_value(serde_json::json!({
                     "name":"PhoneHub editor fixture",
                     "steps":[
+                        {"op":"wait_for","selector":button},
                         {"op":"fill_field","field":"caption","selectors":[{"package":"io.phonehub.usb","class_contains":"EditText"}]},
-                        {"op":"find_any","action":"click","selectors":[{"package":"io.phonehub.usb","text":"Проверить ввод"}]},
-                        {"op":"wait_for","selector":{"package":"io.phonehub.usb","text":"Результат: Тест редактора PhoneHub"}}
+                        {"op":"find_any","action":"click","selectors":[button]},
+                        {"op":"wait_for","selector":{"package":"io.phonehub.usb","text":format!("Результат: {text}")}}
                     ]
                 }))?;
                 route.run_mode(
-                    "Тест редактора PhoneHub",
+                    &text,
                     None,
                     false,
                     || false,
