@@ -960,26 +960,27 @@ impl Hub {
 /// открывает в браузере, чтобы рядом с EXE ничего искать не пришлось.
 const INSTRUCTION: &str = include_str!("../ИНСТРУКЦИЯ.html");
 
-// Палитра тёмная и без неоновых акцентов: на тёмном фоне они слепят.
-const INK: Color32 = Color32::from_rgb(220, 225, 233);
-const MUTED: Color32 = Color32::from_rgb(143, 152, 168);
-const ACCENT: Color32 = Color32::from_rgb(230, 92, 117);
-const FEED_ACCENT: Color32 = Color32::from_rgb(84, 188, 206);
-const OK: Color32 = Color32::from_rgb(104, 198, 154);
-const WARNING: Color32 = Color32::from_rgb(232, 177, 98);
-const DANGER: Color32 = Color32::from_rgb(238, 106, 106);
-const LINK: Color32 = Color32::from_rgb(122, 172, 240);
-const CANVAS: Color32 = Color32::from_rgb(14, 16, 20);
-const SURFACE: Color32 = Color32::from_rgb(22, 26, 33);
-const HEADER: Color32 = Color32::from_rgb(17, 20, 25);
-const POPUP: Color32 = Color32::from_rgb(27, 32, 41);
-const BORDER: Color32 = Color32::from_rgb(40, 46, 57);
-const BORDER_HOVER: Color32 = Color32::from_rgb(60, 69, 86);
-const CONTROL: Color32 = Color32::from_rgb(33, 39, 50);
-const CONTROL_HOVER: Color32 = Color32::from_rgb(43, 50, 63);
-const CONTROL_ACTIVE: Color32 = Color32::from_rgb(50, 58, 73);
-const FIELD: Color32 = Color32::from_rgb(16, 19, 25);
-const TAB_HOVER: Color32 = Color32::from_rgb(30, 35, 44);
+// Палитра спокойная: нейтральный графит без синевы и один приглушённый синий акцент.
+// Насыщенные цвета на тёмном фоне слепят, поэтому статусы тоже приглушены.
+const INK: Color32 = Color32::from_rgb(216, 220, 226);
+const MUTED: Color32 = Color32::from_rgb(142, 148, 157);
+const ACCENT: Color32 = Color32::from_rgb(95, 143, 216);
+const FEED_ACCENT: Color32 = Color32::from_rgb(88, 166, 160);
+const OK: Color32 = Color32::from_rgb(95, 169, 139);
+const WARNING: Color32 = Color32::from_rgb(201, 154, 75);
+const DANGER: Color32 = Color32::from_rgb(201, 112, 112);
+const LINK: Color32 = Color32::from_rgb(127, 166, 217);
+const CANVAS: Color32 = Color32::from_rgb(20, 22, 26);
+const SURFACE: Color32 = Color32::from_rgb(27, 30, 35);
+const HEADER: Color32 = Color32::from_rgb(23, 26, 30);
+const POPUP: Color32 = Color32::from_rgb(34, 38, 44);
+const BORDER: Color32 = Color32::from_rgb(46, 51, 59);
+const BORDER_HOVER: Color32 = Color32::from_rgb(67, 74, 84);
+const CONTROL: Color32 = Color32::from_rgb(37, 42, 49);
+const CONTROL_HOVER: Color32 = Color32::from_rgb(46, 52, 60);
+const CONTROL_ACTIVE: Color32 = Color32::from_rgb(55, 62, 71);
+const FIELD: Color32 = Color32::from_rgb(18, 21, 25);
+const TAB_HOVER: Color32 = Color32::from_rgb(35, 39, 46);
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Page {
@@ -1134,13 +1135,13 @@ fn theme_visuals() -> egui::Visuals {
     visuals.window_corner_radius = egui::CornerRadius::same(8);
     visuals.menu_corner_radius = egui::CornerRadius::same(8);
     visuals.extreme_bg_color = FIELD;
-    visuals.faint_bg_color = Color32::from_rgb(18, 21, 27);
-    visuals.code_bg_color = Color32::from_rgb(28, 32, 40);
+    visuals.faint_bg_color = Color32::from_rgb(22, 24, 28);
+    visuals.code_bg_color = Color32::from_rgb(30, 33, 38);
     visuals.hyperlink_color = LINK;
     visuals.warn_fg_color = WARNING;
     visuals.error_fg_color = DANGER;
     visuals.override_text_color = Some(INK);
-    visuals.selection.bg_fill = Color32::from_rgb(62, 45, 55);
+    visuals.selection.bg_fill = Color32::from_rgb(40, 52, 72);
     visuals.selection.stroke = egui::Stroke::new(1_f32, ACCENT);
     visuals.widgets.noninteractive = widget_colors(SURFACE, SURFACE, BORDER, INK, 4, 0.);
     visuals.widgets.inactive = widget_colors(CONTROL, CONTROL, BORDER, INK, 4, 0.);
