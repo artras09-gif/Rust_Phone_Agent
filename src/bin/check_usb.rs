@@ -7,6 +7,8 @@ mod api;
 mod content;
 #[path = "../cover.rs"]
 mod cover;
+#[path = "../escape.rs"]
+mod escape;
 #[path = "../feed.rs"]
 mod feed;
 #[path = "../jobs.rs"]

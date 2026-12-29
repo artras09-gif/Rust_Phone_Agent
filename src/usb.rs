@@ -880,7 +880,7 @@ impl Link {
             } else {
                 Vec::new()
             };
-            let send = |command: &str| {
+            let guarded = |command: &str| {
                 if let Some(selector) = command
                     .strip_prefix("click ")
                     .filter(|_| check_plan.is_some())
@@ -892,6 +892,39 @@ impl Link {
                     ));
                 }
                 self.read_tree_command(command)
+            };
+            let send = |command: &str| guarded(command);
+            let mut recover = |goal: &crate::escape::Goal,
+                               guards: &[crate::scenario::Selector]|
+             -> std::result::Result<bool, Box<dyn std::error::Error>> {
+                let client = vision
+                    .read()
+                    .ok()
+                    .and_then(|value| value.clone())
+                    .filter(|client| client.active());
+                let Some(client) = client else {
+                    return Ok(false);
+                };
+                let mut send = |command: &str| guarded(command);
+                let mut ask =
+                    |question: &str| client.suggest(crate::escape::INSTRUCTIONS, question);
+                let outcome = crate::escape::run(
+                    goal,
+                    guards,
+                    &mut send,
+                    &mut ask,
+                    &cancelled,
+                    |line| {
+                        let _ = tx.send(Event::Progress(line.to_owned()));
+                    },
+                )?;
+                if !outcome.escaped {
+                    let _ = tx.send(Event::Progress(format!(
+                        "Выход не выполнен · {}",
+                        outcome.reason
+                    )));
+                }
+                Ok(outcome.escaped)
             };
             let live = task
                 .publication
@@ -925,7 +958,7 @@ impl Link {
             } else {
                 None
             };
-            let result = scenario.run_with_cover(
+            let result = scenario.run_with_recovery(
                 &task.caption,
                 file.as_deref(),
                 live,
@@ -969,6 +1002,7 @@ impl Link {
                     }
                     Ok(())
                 },
+                &mut recover,
             );
             let (count, stopped_before_publish) = result?;
             if let Some((target, image)) = studio.filter(|_| !stopped_before_publish) {

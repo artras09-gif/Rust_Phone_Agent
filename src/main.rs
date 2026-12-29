@@ -9,6 +9,7 @@ mod calendar;
 mod content;
 mod cover;
 mod digest;
+mod escape;
 mod feed;
 mod inbox;
 mod jobs;

@@ -311,6 +311,17 @@ impl VisionClient {
         Ok("DeepSeek распознал цвета тестового JPEG".into())
     }
 
+    /// Текстовый запрос без изображения: модель выбирает шаг из готового списка.
+    pub fn suggest(&self, instructions: &str, question: &str) -> Result<String, String> {
+        self.complete(
+            serde_json::json!([
+                {"role":"system","content":instructions},
+                {"role":"user","content":question}
+            ]),
+            true,
+        )
+    }
+
     pub fn for_frames(base: &str, model: &str, token: &str) -> Result<Self, String> {
         let client = Self::new(base, model, token)?;
         client.verify_vision_model()?;
