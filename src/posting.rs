@@ -30,6 +30,12 @@ impl Platform {
         crate::cover::supported(self.detail().1) || self == Self::Shorts
     }
 
+    pub fn from_package(package: &str) -> Option<Self> {
+        PLATFORMS
+            .into_iter()
+            .find(|platform| platform.detail().1 == package)
+    }
+
     pub fn default_route(self) -> &'static str {
         if self == Self::TikTok {
             self.phoneagent()
@@ -376,11 +382,38 @@ pub fn load_check_route(
     Ok(route)
 }
 
-pub fn save_route(
+fn route_key(platform: Platform) -> &'static str {
+    platform.phoneagent().trim_start_matches('@')
+}
+
+fn revision_name(reference: &str) -> String {
+    Path::new(reference)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| reference.to_owned())
+}
+
+fn history_file(dir: &Path, platform: Platform) -> std::path::PathBuf {
+    dir.join(format!("route-history-{}.json", route_key(platform)))
+}
+
+fn read_history(
+    dir: &Path,
+    platform: Platform,
+) -> Result<Vec<Option<String>>, Box<dyn std::error::Error>> {
+    match std::fs::read(history_file(dir, platform)) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn save_revision_at(
+    dir: &Path,
     route: &Scenario,
     platform: Platform,
     prefs: &mut crate::prefs::Preferences,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<String, Box<dyn std::error::Error>> {
     use std::io::Write;
     validate_route(route, platform, Mode::Draft)?;
     let json = serde_json::to_vec_pretty(route)?;
@@ -388,11 +421,16 @@ pub fn save_route(
         return Err("Сценарий слишком большой".into());
     }
     let revision = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-    let key = platform.phoneagent().trim_start_matches('@');
-    let path = crate::prefs::data_path(&format!("route-{key}-{}.json", revision.as_nanos()))?;
+    let key = route_key(platform);
+    let path = dir.join(format!("route-{key}-{}.json", revision.as_nanos()));
+    let name = revision_name(&path.to_string_lossy());
     let mut next = prefs.clone();
     next.routes
         .insert(platform, path.to_string_lossy().into_owned());
+    let previous_history = read_history(dir, platform)?;
+    let mut history = previous_history.clone();
+    history.push(prefs.routes.get(&platform).cloned());
+    let history_path = history_file(dir, platform);
     // Queue entries keep their own copies. Commit the new revision only after it is saved.
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -400,12 +438,85 @@ pub fn save_route(
         .open(&path)?;
     let saved = file.write_all(&json).and_then(|_| file.sync_all());
     drop(file);
-    if let Err(error) = saved.and_then(|_| crate::prefs::write("preferences.json", &next)) {
-        let _ = std::fs::remove_file(path);
+    if let Err(error) = saved
+        .and_then(|_| crate::prefs::write_at(&history_path, &history))
+        .and_then(|_| crate::prefs::write_at(&dir.join("preferences.json"), &next))
+    {
+        let _ = std::fs::remove_file(&path);
+        let _ = crate::prefs::write_at(&history_path, &previous_history);
         return Err(error.into());
     }
     *prefs = next;
-    Ok(())
+    Ok(name)
+}
+
+/// Сохранить маршрут как новую ревизию и вернуть имя её файла.
+pub fn save_route_revision(
+    route: &Scenario,
+    platform: Platform,
+    prefs: &mut crate::prefs::Preferences,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let target = crate::prefs::data_path("preferences.json")?;
+    let dir = target
+        .parent()
+        .ok_or("Каталог настроек не найден")?
+        .to_path_buf();
+    save_revision_at(&dir, route, platform, prefs)
+}
+
+pub fn save_route(
+    route: &Scenario,
+    platform: Platform,
+    prefs: &mut crate::prefs::Preferences,
+) -> Result<(), Box<dyn std::error::Error>> {
+    save_route_revision(route, platform, prefs).map(|_| ())
+}
+
+#[allow(dead_code)]
+fn rollback_at(
+    dir: &Path,
+    platform: Platform,
+    prefs: &mut crate::prefs::Preferences,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut history = read_history(dir, platform)?;
+    let previous = history
+        .last()
+        .cloned()
+        .ok_or("Предыдущая ревизия маршрута не найдена")?;
+    let reference = previous.clone();
+    let target = previous.unwrap_or_else(|| platform.default_route().to_owned());
+    let route = crate::scenario::load_ref(&target)
+        .map_err(|error| format!("Ревизия маршрута не прочитана · {error}"))?;
+    validate_route(&route, platform, Mode::Draft)?;
+    let mut next = prefs.clone();
+    match &reference {
+        Some(reference) => {
+            next.routes.insert(platform, reference.clone());
+        }
+        None => {
+            next.routes.remove(&platform);
+        }
+    }
+    history.pop();
+    crate::prefs::write_at(&dir.join("preferences.json"), &next)?;
+    crate::prefs::write_at(&history_file(dir, platform), &history)?;
+    *prefs = next;
+    Ok(revision_name(&target))
+}
+
+/// Откатить площадку к предыдущей ревизии маршрута и вернуть её имя.
+/// Пока не подключено к интерфейсу: ui.rs вне области правки.
+#[allow(dead_code)]
+pub fn rollback_route(
+    platform: Platform,
+    prefs: &mut crate::prefs::Preferences,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let target = crate::prefs::data_path("preferences.json")?;
+    let dir = target
+        .parent()
+        .ok_or("Каталог настроек не найден")?
+        .to_path_buf();
+    rollback_at(&dir, platform, prefs)
 }
 
 pub fn fingerprint(path: &Path, mut stop: impl FnMut() -> bool) -> io::Result<(String, u64)> {
@@ -834,5 +945,111 @@ mod tests {
         file.write_all(CHECK_CLIP).unwrap();
         let duration = crate::media::duration_seconds(file.path()).unwrap();
         assert!((duration - CHECK_SECONDS).abs() < 0.02);
+    }
+
+    fn revision_route(name: &str, text: &str) -> Scenario {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "steps": [
+                {"op": "share", "package": "com.zhiliaoapp.musically"},
+                {"op": "wait_for", "selector": {"package": "com.zhiliaoapp.musically", "text": text}, "timeout_ms": 1000}
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn platforms_are_resolved_by_package() {
+        for platform in PLATFORMS {
+            assert_eq!(Platform::from_package(platform.detail().1), Some(platform));
+        }
+        assert_eq!(Platform::from_package("com.other.app"), None);
+    }
+
+    #[test]
+    fn route_revisions_keep_history_and_roll_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Platform::TikTok;
+        let mut prefs = crate::prefs::Preferences::default();
+        let first = save_revision_at(
+            dir.path(),
+            &revision_route("Первый", "Один"),
+            platform,
+            &mut prefs,
+        )
+        .unwrap();
+        assert!(first.starts_with("route-phoneagent-tiktok-"));
+        assert!(first.ends_with(".json"));
+        let first_path = prefs.routes.get(&platform).cloned().unwrap();
+        let second = save_revision_at(
+            dir.path(),
+            &revision_route("Второй", "Два"),
+            platform,
+            &mut prefs,
+        )
+        .unwrap();
+        assert_ne!(first, second);
+        let second_path = prefs.routes.get(&platform).cloned().unwrap();
+        assert_ne!(first_path, second_path);
+        let saved: crate::prefs::Preferences =
+            serde_json::from_slice(&std::fs::read(dir.path().join("preferences.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved.routes.get(&platform), Some(&second_path));
+        let rolled = rollback_at(dir.path(), platform, &mut prefs).unwrap();
+        assert_eq!(rolled, first);
+        assert_eq!(prefs.routes.get(&platform), Some(&first_path));
+        let saved: crate::prefs::Preferences =
+            serde_json::from_slice(&std::fs::read(dir.path().join("preferences.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved.routes.get(&platform), Some(&first_path));
+        let route = crate::scenario::load_ref(&first_path).unwrap();
+        assert_eq!(route.name, "Первый");
+        let rolled = rollback_at(dir.path(), platform, &mut prefs).unwrap();
+        assert_eq!(rolled, "@phoneagent-tiktok");
+        assert!(!prefs.routes.contains_key(&platform));
+        assert!(rollback_at(dir.path(), platform, &mut prefs).is_err());
+    }
+
+    #[test]
+    fn invalid_route_is_not_saved_as_a_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Platform::TikTok;
+        let mut prefs = crate::prefs::Preferences::default();
+        let bad: Scenario = serde_json::from_value(serde_json::json!({
+            "name": "Чужой пакет",
+            "steps": [{"op": "share", "package": "com.instagram.android"}]
+        }))
+        .unwrap();
+        assert!(save_revision_at(dir.path(), &bad, platform, &mut prefs).is_err());
+        assert!(prefs.routes.is_empty());
+        assert!(!dir.path().join("preferences.json").exists());
+        assert!(!history_file(dir.path(), platform).exists());
+    }
+
+    #[test]
+    fn rollback_keeps_preferences_when_the_previous_revision_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Platform::TikTok;
+        let mut prefs = crate::prefs::Preferences::default();
+        let _ = save_revision_at(
+            dir.path(),
+            &revision_route("Первый", "Один"),
+            platform,
+            &mut prefs,
+        )
+        .unwrap();
+        let first_path = prefs.routes.get(&platform).cloned().unwrap();
+        let _ = save_revision_at(
+            dir.path(),
+            &revision_route("Второй", "Два"),
+            platform,
+            &mut prefs,
+        )
+        .unwrap();
+        let second_path = prefs.routes.get(&platform).cloned().unwrap();
+        std::fs::remove_file(&first_path).unwrap();
+        assert!(rollback_at(dir.path(), platform, &mut prefs).is_err());
+        assert_eq!(prefs.routes.get(&platform), Some(&second_path));
+        assert_eq!(read_history(dir.path(), platform).unwrap().len(), 2);
     }
 }

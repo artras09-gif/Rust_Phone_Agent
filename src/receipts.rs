@@ -14,6 +14,7 @@ pub fn tracked(kind: &str) -> bool {
             | "feed_swipe"
             | "feed_guarded"
             | "lock"
+            | "close"
             | "share_to"
             | "fill_field"
             | "text_in"

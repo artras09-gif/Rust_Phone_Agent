@@ -12,6 +12,7 @@ pub(crate) struct Panel {
     token: String,
     devices: Vec<Device>,
     phone: Option<String>,
+    followed: Option<String>,
     target: Option<String>,
     details: Option<Device>,
     confirmation: Option<(String, String)>,
@@ -74,6 +75,7 @@ impl Panel {
 }
 
 impl Hub {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn open_mdm(&mut self, phone: Option<String>) {
         self.mdm.phone = phone;
         self.mdm.target = None;
@@ -188,6 +190,17 @@ impl Hub {
                     .filter(|name| !name.is_empty())
                     .unwrap_or(&row.model);
                 phones.insert(id.clone(), name.clone());
+            }
+        }
+        if self.mdm.followed.as_deref() != focused {
+            self.mdm.followed = focused.map(str::to_owned);
+            if let Some(id) = focused.filter(|id| phones.contains_key(*id)) {
+                if self.mdm.phone.as_deref() != Some(id) {
+                    self.mdm.phone = Some(id.to_owned());
+                    self.mdm.target = None;
+                    self.mdm.details = None;
+                    self.mdm.confirmation = None;
+                }
             }
         }
         if self.mdm.phone.is_none() {
