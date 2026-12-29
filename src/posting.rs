@@ -259,10 +259,14 @@ pub fn validate_route(route: &Scenario, platform: Platform, mode: Mode) -> Resul
                 selector.package == package
             }
             Step::FindAny {
-                selectors, skip_if, ..
+                selectors,
+                skip_if,
+                only_if,
+                ..
             } => selectors
                 .iter()
                 .chain(skip_if)
+                .chain(only_if)
                 .all(|selector| selector.package == package),
             Step::Publish {
                 target,
@@ -803,7 +807,7 @@ mod tests {
                 Mode::Check,
             )
             .unwrap();
-            route.steps.insert(1, Step::Tap { x: 1, y: 1 });
+            route.steps.insert(1, Step::Tap { x: 1, y: 1, unless: Vec::new(), timeout_ms: 8_000 });
             assert!(validate_route(&route, platform, Mode::Check).is_err());
             route.steps.remove(1);
             route.steps.pop();

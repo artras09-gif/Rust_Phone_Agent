@@ -31,6 +31,10 @@ pub enum Step {
         timeout_ms: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         skip_if: Vec<Selector>,
+        /// Шаг выполняется, только если на экране есть хотя бы один из этих
+        /// элементов.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        only_if: Vec<Selector>,
     },
     AdvanceEditor {
         ready: Vec<Selector>,
@@ -96,6 +100,11 @@ pub enum Step {
     Tap {
         x: u16,
         y: u16,
+        /// Экраны, на которых нажимать по месту нельзя: ждём, пока они уйдут.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unless: Vec<Selector>,
+        #[serde(default = "timeout")]
+        timeout_ms: u64,
     },
     Swipe {
         from: [u16; 2],
@@ -470,12 +479,14 @@ impl Scenario {
                     timeout_ms,
                     action,
                     skip_if,
+                    only_if,
                 } => {
                     selector_group(selectors)
                         && (100..=60_000).contains(timeout_ms)
                         && (skip_if.is_empty()
                             || (matches!(action, FindAction::Click | FindAction::ClickIfPresent)
                                 && selector_group(skip_if)))
+                        && (only_if.is_empty() || selector_group(only_if))
                 }
                 Step::AdvanceEditor {
                     ready,
@@ -571,7 +582,16 @@ impl Scenario {
                 Step::TextIn { package, value } => package_valid(package) && value.len() <= 8_000,
                 Step::CaptionIn { package } => package_valid(package),
                 Step::Text { value } => value.len() <= 8_000,
-                Step::Tap { x, y } => valid_point(&[*x, *y]),
+                Step::Tap {
+                    x,
+                    y,
+                    unless,
+                    timeout_ms,
+                } => {
+                    valid_point(&[*x, *y])
+                        && (unless.is_empty() || selector_group(unless))
+                        && (100..=60_000).contains(timeout_ms)
+                }
                 Step::Swipe { from, to } => valid_point(from) && valid_point(to),
                 Step::Wait { ms } => *ms <= 30_000,
                 _ => true,
@@ -622,6 +642,7 @@ impl Scenario {
                     || selector.class_contains.is_some()
                     || selector.clickable.is_some()
             }
+            Step::Tap { unless, .. } => !unless.is_empty(),
             _ => false,
         })
     }
@@ -846,8 +867,22 @@ impl Scenario {
                         action,
                         timeout_ms,
                         skip_if,
+                        only_if,
                     } => {
                         progress(i + 1, self.steps.len(), "Поиск подходящего элемента");
+                        if !only_if.is_empty() {
+                            let mut allowed = false;
+                            for guard in only_if {
+                                stop()?;
+                                if exists(guard, &mut send)? {
+                                    allowed = true;
+                                    break;
+                                }
+                            }
+                            if !allowed {
+                                return Ok(());
+                            }
+                        }
                         for screen in skip_if {
                             stop()?;
                             if exists(screen, &mut send)? {
@@ -1078,7 +1113,38 @@ impl Scenario {
                         "text_in {}",
                         serde_json::json!({"package":package,"value":caption})
                     ),
-                    Step::Tap { x, y } => format!("tap {x} {y}"),
+                    Step::Tap {
+                        x,
+                        y,
+                        unless,
+                        timeout_ms,
+                    } => {
+                        if !unless.is_empty() {
+                            progress(i + 1, self.steps.len(), "Ожидание смены экрана");
+                            let deadline = Instant::now() + Duration::from_millis(*timeout_ms);
+                            loop {
+                                stop()?;
+                                let mut blocked = false;
+                                for selector in unless {
+                                    stop()?;
+                                    if exists(selector, &mut send)? {
+                                        blocked = true;
+                                        break;
+                                    }
+                                }
+                                if !blocked {
+                                    break;
+                                }
+                                if Instant::now() >= deadline {
+                                    return Err(
+                                        "Экран не сменился — нажатие по месту отменено".into(),
+                                    );
+                                }
+                                pause(Duration::from_millis(500))?;
+                            }
+                        }
+                        format!("tap {x} {y}")
+                    }
                     Step::Swipe { from, to } => {
                         format!("swipe {} {} {} {}", from[0], from[1], to[0], to[1])
                     }
