@@ -577,7 +577,19 @@ impl Link {
         if let Some(package) = command.strip_prefix("open ") {
             return self.open_app(package);
         }
-        if command == "tree" {
+        if let Some(payload) = command.strip_prefix("share_to ") {
+            let args: serde_json::Value = serde_json::from_str(payload)?;
+            let target = args["package"].as_str().ok_or("Не указано приложение для видео")?;
+            if !crate::scenario::package_valid(target) {
+                return Err("Некорректное имя приложения для видео".into());
+            }
+            // MIUI can accept ACTION_SEND without opening its target when the agent is in the background.
+            self.open_app("io.phonehub.usb")?;
+            let response = self.command(command)?;
+            self.wait_for_share_target(target)?;
+            return Ok(response);
+        }
+        if matches!(command, "tree" | "cover_tree") {
             let mut content = Vec::new();
             self.request(command, &mut content)?;
             Ok(String::from_utf8(content)?)
@@ -603,6 +615,35 @@ impl Link {
         }
     }
 
+    fn wait_for_share_target(&self, package: &str) -> Result<()> {
+        const INSTAGRAM: &str = "com.instagram.android";
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut selected_reels = false;
+        loop {
+            let state = self.display_state()?;
+            if !state.screen || state.locked {
+                return Err("Экран выключен или телефон заблокирован".into());
+            }
+            if state.package == package {
+                return Ok(());
+            }
+            if !selected_reels && package == INSTAGRAM && state.package == "android" {
+                let resolver = serde_json::json!({"package":"android","id":"android.miui:id/resolver_grid"});
+                let reels = serde_json::json!({"package":"android","id":"android:id/text1","text":"Reels"});
+                if self.command(&format!("exists {resolver}"))? == "yes"
+                    && self.command(&format!("exists {reels}"))? == "yes"
+                {
+                    self.command(&format!("click {reels}"))?;
+                    selected_reels = true;
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err("После передачи видео редактор не открылся. Проверьте экран телефона".into());
+            }
+            std::thread::sleep(Duration::from_millis(180));
+        }
+    }
+
     fn open_app(&self, package: &str) -> Result<String> {
         const LAUNCHER: &str = "com.miui.home";
         const PHONEHUB: &str = "io.phonehub.usb";
@@ -610,6 +651,7 @@ impl Link {
         let label = match package {
             "com.zhiliaoapp.musically" => "TikTok",
             "com.google.android.youtube" => "YouTube",
+            PHONEHUB => "PhoneHub USB",
             _ => return self.command(&command),
         };
         self.unlock_by_swipe()?;

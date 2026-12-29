@@ -292,3 +292,63 @@ fn missing_local_file_after_read_only_checks_is_retryable() {
     drop(link);
     usb.join().unwrap();
 }
+
+#[test]
+fn video_is_shared_once_after_phonehub_comes_to_the_foreground() {
+    check_video_share("com.google.android.youtube", false);
+}
+
+#[test]
+fn instagram_video_share_selects_only_reels_in_the_android_chooser() {
+    check_video_share("com.instagram.android", true);
+}
+
+fn check_video_share(target: &'static str, use_chooser: bool) {
+    let (usb_out, from_host) = mpsc::channel();
+    let (to_host, usb_in) = mpsc::channel();
+    let link = Link::new(Transport::MockUsb(usb_out, usb_in));
+    let usb = thread::spawn(move || {
+        let mut active = "com.zhiliaoapp.musically";
+        let mut shared = 0;
+        let mut selected = 0;
+        while let Ok(frame) = from_host.recv() {
+            let command = command(&frame);
+            let reply = if command == "state" {
+                serde_json::json!({"screen":true,"locked":false,"package":active}).to_string()
+            } else if command == "open io.phonehub.usb" {
+                active = "io.phonehub.usb";
+                "OK".into()
+            } else if command.starts_with("share_to ") {
+                assert_eq!(active, "io.phonehub.usb");
+                shared += 1;
+                active = if use_chooser { "android" } else { target };
+                "OK".into()
+            } else {
+                assert_eq!(active, "android");
+                let (action, data) = command.split_once(' ').unwrap();
+                let selector: serde_json::Value = serde_json::from_str(data).unwrap();
+                assert_eq!(selector["package"], "android");
+                match action {
+                    "exists" if selector["id"] == "android.miui:id/resolver_grid" => "yes".into(),
+                    "exists" if selector["text"] == "Reels" => "yes".into(),
+                    "click" if selector["text"] == "Reels" && selector["id"] == "android:id/text1" => {
+                        active = target;
+                        selected += 1;
+                        "OK".into()
+                    }
+                    other => panic!("unexpected chooser action: {other} {data}"),
+                }
+            };
+            to_host.send(packet(b'O', reply.as_bytes())).unwrap();
+        }
+        assert_eq!(shared, 1);
+        assert_eq!(selected, usize::from(use_chooser));
+    });
+    let payload = serde_json::json!({"package":target,"name":"fixture.mp4","caption":""});
+    assert_eq!(
+        link.read_tree_command(&format!("share_to {payload}")).unwrap(),
+        "OK"
+    );
+    drop(link);
+    usb.join().unwrap();
+}

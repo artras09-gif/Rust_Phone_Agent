@@ -46,6 +46,16 @@
         {
           "package": "com.zhiliaoapp.musically",
           "id": "caption_edit"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "lj5",
+          "description": "Опубликовать"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "lj5",
+          "description": "Post"
         }
       ],
       "action": "require_absent",

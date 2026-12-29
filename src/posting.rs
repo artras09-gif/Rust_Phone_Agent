@@ -228,6 +228,7 @@ pub fn validate_route(route: &Scenario, platform: Platform, mode: Mode) -> Resul
                 made_for_kids,
                 general,
                 choice,
+                ..
             } => {
                 if mode == Mode::Publish && choice.is_none() {
                     return Err("Укажите возрастную аудиторию YouTube".into());
@@ -320,8 +321,14 @@ fn click_targets(step: &Step) -> Vec<&Selector> {
             open,
             made_for_kids,
             general,
+            dialog,
             ..
-        } => open.iter().chain(made_for_kids).chain(general).collect(),
+        } => open
+            .iter()
+            .chain(made_for_kids)
+            .chain(general)
+            .chain(dialog.iter().flat_map(|dialog| &dialog.close))
+            .collect(),
         _ => Vec::new(),
     }
 }

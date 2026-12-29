@@ -49,7 +49,11 @@ pub fn run(address: SocketAddr) -> Result<()> {
     pilot.check_screen()?;
 
     pilot.network.start(address)?;
-    pilot.message("pair-network")?;
+    if pilot.network.paired_port(&identity).is_none() {
+        pilot.message("pair-network")?;
+    } else {
+        println!("WebSocket: использую сохранённое сопряжение");
+    }
     let (_, online_id, _) = pilot.ready(true)?;
     if online_id != identity {
         return Err("Сетевой канал указал другой телефон".into());

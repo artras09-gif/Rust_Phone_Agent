@@ -337,6 +337,17 @@ mod usb {
     }
 }
 fn main() -> usb::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("deepseek-check") {
+        let token = api::configured_key(api::DEEPSEEK_URL);
+        let result = api::check(
+            api::DEEPSEEK_URL,
+            api::DEEPSEEK_VISION_MODEL,
+            &token,
+            "Проверка зрения PhoneHub",
+        )?;
+        println!("{result}");
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("import-check") {
         let path = std::env::args().nth(2).ok_or("Pass recipes.json")?;
         let book = legacy::LegacyBook::load(std::path::Path::new(&path))?;

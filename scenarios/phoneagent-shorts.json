@@ -239,6 +239,8 @@
     {
       "op": "set_audience",
       "open": [
+        { "package": "com.google.android.youtube", "text": "Укажите аудиторию" },
+        { "package": "com.google.android.youtube", "text": "Аудитория" },
         {
           "package": "com.google.android.youtube",
           "text": "Select audience"
@@ -257,6 +259,7 @@
         }
       ],
       "made_for_kids": [
+        { "package": "com.google.android.youtube", "text": "Видео для детей" },
         {
           "package": "com.google.android.youtube",
           "text": "Yes, it's made for kids"
@@ -271,6 +274,7 @@
         }
       ],
       "general": [
+        { "package": "com.google.android.youtube", "text": "Видео не для детей" },
         {
           "package": "com.google.android.youtube",
           "text": "No, it's not made for kids"
@@ -283,7 +287,24 @@
           "package": "com.google.android.youtube",
           "text": "No, no es contenido creado para niños"
         }
-      ]
+      ],
+      "dialog": {
+        "confirmed_for_kids": [
+          { "package": "com.google.android.youtube", "text": "Это видео отмечено как предназначенное для детей" }
+        ],
+        "confirmed_general": [
+          { "package": "com.google.android.youtube", "text": "Это видео отмечено как не предназначенное для детей" }
+        ],
+        "close": [
+          { "package": "com.google.android.youtube", "description": "Назад", "clickable": true }
+        ],
+        "editor": [
+          { "package": "com.google.android.youtube", "id": "upload_bottom_button" },
+          { "package": "com.google.android.youtube", "text": "Upload Short" },
+          { "package": "com.google.android.youtube", "text": "Загрузить Short" },
+          { "package": "com.google.android.youtube", "text": "Subir Short" }
+        ]
+      }
     },
     {
       "op": "publish_any",

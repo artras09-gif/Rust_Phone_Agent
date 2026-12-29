@@ -62,6 +62,8 @@ pub enum Step {
         general: Vec<Selector>,
         #[serde(default)]
         choice: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dialog: Option<AudienceDialog>,
     },
     Cover {
         flow: crate::cover::Flow,
@@ -184,6 +186,26 @@ pub struct Selector {
     pub class_contains: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clickable: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudienceDialog {
+    pub confirmed_for_kids: Vec<Selector>,
+    pub confirmed_general: Vec<Selector>,
+    pub close: Vec<Selector>,
+    pub editor: Vec<Selector>,
+}
+
+impl AudienceDialog {
+    fn groups(&self) -> [&[Selector]; 4] {
+        [
+            &self.confirmed_for_kids,
+            &self.confirmed_general,
+            &self.close,
+            &self.editor,
+        ]
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -410,7 +432,9 @@ fn find<'a>(
 fn recovery_goal(step: &Step) -> Option<crate::escape::Goal> {
     let (package, selectors) = match step {
         Step::WaitFor { selector, .. } => (selector.package.clone(), vec![selector.clone()]),
-        Step::FindAny { selectors, .. } => (selectors.first()?.package.clone(), selectors.clone()),
+        Step::FindAny { selectors, action, .. } if !matches!(action, FindAction::RequireAbsent) => {
+            (selectors.first()?.package.clone(), selectors.clone())
+        }
         Step::AdvanceEditor { ready, next, .. } => {
             let package = ready.first()?.package.clone();
             let mut all = ready.clone();
@@ -526,6 +550,7 @@ impl Scenario {
                     open,
                     made_for_kids,
                     general,
+                    dialog,
                     ..
                 } => {
                     selector_group(open)
@@ -536,6 +561,12 @@ impl Scenario {
                             .chain(made_for_kids)
                             .chain(general)
                             .all(|s| s.package == open[0].package)
+                        && dialog.as_ref().is_none_or(|dialog| {
+                            dialog.groups().into_iter().all(|group| {
+                                selector_group(group)
+                                    && group.iter().all(|s| s.package == open[0].package)
+                            })
+                        })
                 }
                 Step::Cover { flow } => {
                     let groups = flow.groups();
@@ -996,6 +1027,7 @@ impl Scenario {
                         made_for_kids,
                         general,
                         choice,
+                        dialog,
                     } => {
                         let Some(value) = choice else {
                             if allow_publish {
@@ -1018,7 +1050,34 @@ impl Scenario {
                         .ok_or("Вариант аудитории не найден")?;
                         stop()?;
                         send(&format!("click {}", serde_json::to_string(chosen)?))?;
-                        find(open, 8000, &stop, &pause, &mut send)?
+                        if let Some(dialog) = dialog {
+                            let confirmed = if *value {
+                                &dialog.confirmed_for_kids
+                            } else {
+                                &dialog.confirmed_general
+                            };
+                            let mut outcomes = dialog.editor.clone();
+                            outcomes.extend_from_slice(confirmed);
+                            let shown = find(&outcomes, 8000, &stop, &pause, &mut send)?
+                                .ok_or("YouTube не подтвердил выбор аудитории")?;
+                            if outcomes[..dialog.editor.len()]
+                                .iter()
+                                .any(|entry| std::ptr::eq(entry, shown))
+                            {
+                                return Ok(());
+                            }
+                            let close = find(&dialog.close, 8000, &stop, &pause, &mut send)?
+                                .ok_or("Кнопка возврата из выбора аудитории не найдена")?;
+                            if !exists(shown, &mut send)? {
+                                return Err("Подтверждение выбора аудитории ушло с экрана".into());
+                            }
+                            stop()?;
+                            send(&format!("click {}", serde_json::to_string(close)?))?;
+                        }
+                        let editor = dialog
+                            .as_ref()
+                            .map_or(open.as_slice(), |dialog| dialog.editor.as_slice());
+                        find(editor, 8000, &stop, &pause, &mut send)?
                             .ok_or("Редактор не вернулся после выбора аудитории")?;
                         return Ok(());
                     }
@@ -1204,6 +1263,66 @@ impl Scenario {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_draft_stops_the_route_without_model_recovery() {
+        let route: Scenario = serde_json::from_value(serde_json::json!({
+            "name": "Проверка черновика",
+            "steps": [{
+                "op": "find_any",
+                "action": "require_absent",
+                "selectors": [{"package": "com.zhiliaoapp.musically", "id": "caption_edit"}]
+            }]
+        }))
+        .unwrap();
+        let error = route
+            .run_with_recovery(
+                "",
+                None,
+                false,
+                || false,
+                |_, _, _| {},
+                |cmd| {
+                    assert!(cmd.starts_with("exists "));
+                    Ok("yes".into())
+                },
+                |_| Ok(()),
+                &mut |_, _| panic!("a draft check must not trigger recovery"),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("Открыт предыдущий черновик"));
+    }
+
+    #[test]
+    fn shorts_audience_dialog_returns_to_upload_after_confirming_the_choice() {
+        let mut route = load_ref("@editor-shorts").unwrap();
+        route.steps.retain(|step| matches!(step, Step::SetAudience { .. } | Step::PublishAny { .. }));
+        if let Step::SetAudience { choice, .. } = &mut route.steps[0] {
+            *choice = Some(false);
+        }
+        let mut phase = 0;
+        let result = route.run_mode("", None, false, || false, |_, _, _| {}, |cmd| {
+            let (action, data) = cmd.split_once(' ').unwrap();
+            let selector: serde_json::Value = serde_json::from_str(data)?;
+            let visible = match phase {
+                0 => selector["text"] == "Укажите аудиторию",
+                1 => selector["text"] == "Видео не для детей",
+                2 => selector["text"] == "Это видео отмечено как не предназначенное для детей"
+                    || selector["description"] == "Назад",
+                3 => selector["id"] == "upload_bottom_button",
+                _ => unreachable!(),
+            };
+            if action == "exists" {
+                return Ok(if visible { "yes" } else { "no" }.into());
+            }
+            assert!(visible && phase < 3, "unexpected click: {data}");
+            assert_eq!(action, "click");
+            phase += 1;
+            Ok("OK".into())
+        }).unwrap();
+        assert_eq!(phase, 3);
+        assert_eq!(result, (1, true));
+    }
 
     #[test]
     fn recovery_retries_a_navigation_step_before_side_effects() {
