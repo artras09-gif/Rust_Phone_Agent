@@ -567,7 +567,7 @@ impl Hub {
             ui.heading("Файл уже лежит на компьютере");
             ui.label(
                 RichText::new(
-                    "Укажите путь к видео и нажмите «В очередь» — файл уйдёт на телефон вместе с описанием.",
+                    "Укажите путь к видео и нажмите «Добавить в очередь» — задание появится в списке выше. Публикация начнётся только по кнопке «Опубликовать первое».",
                 )
                 .color(MUTED)
                 .size(12.),
@@ -583,8 +583,9 @@ impl Hub {
                 submit = ui
                     .add_enabled(
                         !busy && self.jobs_available && !self.path.trim().is_empty(),
-                        egui::Button::new("В очередь"),
+                        egui::Button::new("Добавить в очередь"),
                     )
+                    .on_hover_text("Создать задание для выбранного телефона. Само по себе добавление публикацию не запускает.")
                     .clicked();
             });
         });
@@ -812,16 +813,17 @@ impl Hub {
         ui.add_space(10.);
         let enabled = self.rows.iter().any(|r| r.selected && r.ready);
         ui.add_enabled_ui(enabled, |ui| {
-            for (label, cmd) in [
-                ("Получить снимок", "shot"),
-                ("Разблокировать свайпом", "unlock-swipe"),
-                ("Назад", "back"),
-                ("Домой", "home"),
-                ("Свайп вверх", "swipe 5000 8000 5000 2000"),
-                ("Свайп вниз", "swipe 5000 2000 5000 8000"),
+            for (label, cmd, tip) in [
+                ("Получить снимок", "shot", "Сделать снимок экрана телефона."),
+                ("Разблокировать свайпом", "unlock-swipe", "Провести пальцем снизу вверх, чтобы снять блокировку экрана."),
+                ("Назад", "back", "Нажать кнопку «Назад» на телефоне."),
+                ("Домой", "home", "Выйти на главный экран телефона."),
+                ("Свайп вверх", "swipe 5000 8000 5000 2000", "Провести пальцем снизу вверх."),
+                ("Свайп вниз", "swipe 5000 2000 5000 8000", "Провести пальцем сверху вниз."),
             ] {
                 if ui
                     .add_sized([ui.available_width(), 34.], egui::Button::new(label))
+                    .on_hover_text(tip)
                     .clicked()
                 {
                     self.send(cmd.into())
@@ -829,12 +831,24 @@ impl Hub {
             }
         });
         ui.collapsing("Приложения и текст", |ui| {
-            ui.text_edit_singleline(&mut self.command_text);
+            ui.label("Текст для ввода или имя приложения");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.command_text)
+                    .hint_text("например: com.android.settings"),
+            );
             ui.add_enabled_ui(enabled && !self.command_text.is_empty(), |ui| {
-                if ui.button("Ввести в поле").clicked() {
+                if ui
+                    .button("Ввести в поле")
+                    .on_hover_text("Напечатать этот текст в поле, которое открыто на телефоне.")
+                    .clicked()
+                {
                     self.send(format!("text {}", self.command_text));
                 }
-                if ui.button("Открыть по имени пакета").clicked() {
+                if ui
+                    .button("Открыть приложение по имени пакета")
+                    .on_hover_text("Имя пакета — техническое имя приложения, например com.android.settings.")
+                    .clicked()
+                {
                     self.send(format!("open {}", self.command_text.trim()));
                 }
             });
@@ -845,15 +859,30 @@ impl Hub {
         {
             self.path = path.display().to_string()
         }
-        ui.text_edit_singleline(&mut self.path);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.path)
+                .hint_text("путь на ПК или имя файла в Download/PhoneHub"),
+        );
         ui.add_enabled_ui(enabled && !self.path.is_empty(), |ui| {
-            if ui.button("Отправить на телефон").clicked() {
+            if ui
+                .button("Отправить на телефон")
+                .on_hover_text("Скопировать файл с ПК в папку Download/PhoneHub на телефоне.")
+                .clicked()
+            {
                 self.send(format!("put {}", self.path.trim_matches('"')))
             }
-            if ui.button("Получить на ПК").clicked() {
+            if ui
+                .button("Получить на ПК")
+                .on_hover_text("Забрать файл из папки Download/PhoneHub на телефоне.")
+                .clicked()
+            {
                 self.send(format!("get {}", self.path))
             }
-            if ui.button("Поделиться на Android").clicked() {
+            if ui
+                .button("Поделиться на Android")
+                .on_hover_text("Открыть на телефоне меню «Поделиться» для файла, который уже лежит в Download/PhoneHub.")
+                .clicked()
+            {
                 self.send(format!("share {}", self.path))
             }
         });
@@ -2038,12 +2067,13 @@ impl Hub {
             "Открывать экран статистики автоматически",
         );
         ui.horizontal_wrapped(|ui| {
-            ui.label("Период снятия");
+            ui.label("За какой период снимать");
             ui.add(
                 egui::TextEdit::singleline(&mut self.stats_period)
                     .desired_width(260.)
                     .hint_text("пусто — как на экране; вчера, неделя, месяц, год, ДД.ММ.ГГГГ"),
-            );
+            )
+            .on_hover_text("Период, который нужно открыть на экране статистики телефона.");
         });
         ui.label(
             RichText::new(
@@ -2067,7 +2097,7 @@ impl Hub {
             }
         });
         if self.stats_by_post {
-            ui.label(RichText::new("Для замера должны совпасть аккаунт и публикация. Знак ≈ означает округлённое значение на экране.").color(MUTED));
+            ui.label(RichText::new("Чтобы посчитать изменение, аккаунт и публикация должны совпадать с предыдущим снимком. Знак ≈ — число на экране телефона округлено.").color(MUTED));
         } else {
             ui.label(
                 RichText::new("Без точного имени аккаунта динамика между снимками не считается.")
@@ -2100,8 +2130,12 @@ impl Hub {
             .collect::<Vec<_>>();
         rows.sort_by_key(|(_, shot)| std::cmp::Reverse(shot.timestamp));
         let mut export_notice = None;
+        ui.label(
+            RichText::new("В скобках — насколько значение изменилось по сравнению с предыдущим снимком того же аккаунта или публикации.")
+                .color(MUTED),
+        );
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("Замеров: {}", rows.len()));
+            ui.label(format!("Снимков статистики: {}", rows.len()));
             if ui
                 .add_enabled(
                     !rows.is_empty() && !self.stats_export.trim().is_empty(),
@@ -2479,10 +2513,11 @@ impl Hub {
                 .unwrap_or_default();
         }
         let Some(phone) = selected else {
-            ui.label("Выберите подключённый телефон или сохранённую папку.");
+            ui.label("Выберите подключённый телефон или уже сохранённое правило папки.");
             return;
         };
         ui.heading(&self.watch_edit.model);
+        ui.label("Папка с видео на компьютере");
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.watch_edit.folder)
@@ -2519,12 +2554,14 @@ impl Hub {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.radio_value(&mut self.watch_edit.publish, false, "Пробный проход");
+            ui.radio_value(&mut self.watch_edit.publish, false, "Пробный проход")
+                .on_hover_text("Видео готовится на телефоне, но кнопка публикации не нажимается.");
             ui.radio_value(
                 &mut self.watch_edit.publish,
                 true,
                 "Автоматическая публикация по правилу",
-            );
+            )
+            .on_hover_text("Видео сразу публикуется на выбранных площадках без подтверждения.");
         });
         if self.watch_edit.publish {
             ui.horizontal_wrapped(|ui| {
@@ -2534,7 +2571,12 @@ impl Hub {
                 ui.radio_value(&mut self.watch_edit.audience, Some(false), "Не для детей");
             });
         }
-        ui.label("Одноимённый TXT может содержать подпись и строки «куда», «когда», «описание». Исходники остаются в папке.");
+        ui.label(
+            RichText::new(
+                "Рядом с видео можно положить текстовый файл с тем же именем: ролик.mp4 → ролик.txt. В нём пишут строки «куда: рилс, тикток», «когда: завтра 18:30», «описание: текст подписи». Нераспознанные строки попадут в подпись. Файлы остаются в папке.",
+            )
+            .color(MUTED),
+        );
         if ui.button("Сохранить правило").clicked() {
             let mut rule = self.watch_edit.clone();
             rule.folder = rule.folder.trim().trim_matches('"').to_owned();
@@ -2566,10 +2608,18 @@ impl Hub {
                 .desired_width(520.)
                 .hint_text(r"Полный путь, например F:\Копии PhoneHub"));
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Создать копию").clicked() {
+                if ui
+                    .button("Создать копию")
+                    .on_hover_text("Сохранить настройки, очередь заданий, расписание, подборку ссылок и материалы в указанную папку.")
+                    .clicked()
+                {
                     self.run_backup(false);
                 }
-                if ui.button("Восстановить в отдельный профиль").clicked() {
+                if ui
+                    .button("Восстановить в отдельный профиль")
+                    .on_hover_text("Текущие данные не перезаписываются: копия откроется в новом профиле.")
+                    .clicked()
+                {
                     self.run_backup(true);
                 }
             });
@@ -2579,6 +2629,12 @@ impl Hub {
         }
         ui.separator();
         ui.heading("Профиль");
+        ui.label(
+            RichText::new(
+                "Профиль — отдельный набор настроек, очереди заданий и расписания. Восстановленная копия открывается в новом профиле, а текущие данные остаются нетронутыми.",
+            )
+            .color(MUTED),
+        );
         let label = |id: &str| {
             self.backup_profiles
                 .iter()
@@ -3258,14 +3314,17 @@ impl Hub {
     fn feed_page(&mut self, ui: &mut egui::Ui) {
         use crate::feed::Platform;
         ui.horizontal_wrapped(|ui| {
+            ui.label("Площадка");
             for platform in [Platform::TikTok, Platform::Shorts, Platform::Reels] {
                 ui.selectable_value(&mut self.feed_platform, platform, platform.title());
             }
+            ui.label("Длительность сессии");
             ui.add(
                 egui::DragValue::new(&mut self.feed_minutes)
                     .range(1..=240)
                     .suffix(" мин"),
-            );
+            )
+            .on_hover_text("Сколько минут смотреть ленту за один запуск.");
         });
         egui::CollapsingHeader::new("Параметры запуска").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -3353,16 +3412,20 @@ impl Hub {
         for row in &self.tuning {
             ui.horizontal_wrapped(|ui| {
                 row_cell(ui, row.platform.title(), 130.);
-                ui.label(format!("кадров {}", row.frames));
+                ui.label(format!("кадров {}", row.frames))
+                    .on_hover_text("Сколько кадров разобрано за последние сессии.");
                 ui.label(match row.language_share {
                     Some(share) => format!("на нужном языке {}%", (share * 100.).round()),
                     None => "язык не проверяю".to_owned(),
-                });
+                })
+                .on_hover_text("Доля кадров на нужном языке.");
                 ui.label(match row.topic_share {
                     Some(share) => format!("по теме {}%", (share * 100.).round()),
                     None => "тема не задана".to_owned(),
-                });
-                ui.label(format!("сессий {} · лайков {}", row.sessions, row.likes));
+                })
+                .on_hover_text("Доля кадров, подходящих под ваши темы.");
+                ui.label(format!("сессий {} · лайков {}", row.sessions, row.likes))
+                    .on_hover_text("Сессий — сколько раз запускался просмотр ленты. Лайков — сколько роликов отмечено.");
             });
         }
         if self.tuning.iter().all(|row| row.frames == 0) {
@@ -3389,6 +3452,12 @@ impl Hub {
         );
         ui.separator();
         ui.heading("Последние сессии");
+        ui.label(
+            RichText::new(
+                "Сессия — один запуск просмотра ленты. Проверок — сколько роликов проверено, свайпов — сколько раз листали дальше. Оценок — сколько раз модель подтвердила, что открыта лента; без ответа — модель не ответила; остановок — модель увидела чужой экран, и свайп был остановлен. Возвраты — сколько раз удалось вернуться в ленту из числа попыток.",
+            )
+            .color(MUTED),
+        );
         for job in self
             .jobs
             .iter()
@@ -4060,7 +4129,7 @@ impl Hub {
             (true, "Смотреть ленту", "▶", FEED_ACCENT, can_watch),
             (
                 false,
-                "Опубликовать",
+                "Опубликовать первое",
                 "↑",
                 ACCENT,
                 self.first_publication_ready(),
@@ -4096,11 +4165,17 @@ impl Hub {
                         ui.add_sized([ui.available_width(), 78.], button)
                     })
                     .inner;
-                let response = response.on_disabled_hover_text(if watch {
-                    "Для запуска нужен свободный телефон на связи"
-                } else {
-                    "Добавьте видео для выбранного телефона в очереди"
-                });
+                let response = response
+                    .on_hover_text(if watch {
+                        "Запустить просмотр ленты на выбранном телефоне"
+                    } else {
+                        "Отправить на публикацию первое готовое задание из очереди"
+                    })
+                    .on_disabled_hover_text(if watch {
+                        "Для запуска нужен свободный телефон на связи"
+                    } else {
+                        "Добавьте видео для выбранного телефона в очереди"
+                    });
                 if response.clicked() {
                     if watch {
                         self.select_focused_phone();
