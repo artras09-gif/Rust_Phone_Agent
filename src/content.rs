@@ -60,6 +60,16 @@ pub struct Analyzed {
     pub result: Finding,
 }
 
+#[derive(Clone, Debug)]
+pub struct FrameStat {
+    pub phone: String,
+    pub platform: Platform,
+    pub at: u64,
+    pub topic: Option<String>,
+    pub pending: bool,
+    pub problem: Option<String>,
+}
+
 #[derive(Default)]
 pub struct Summary {
     pub pending: usize,
@@ -236,6 +246,51 @@ impl Store {
             Err(error) => self.defer(claim, jobs::now(), &error)?,
         }
         Ok(true)
+    }
+
+    pub fn frames(
+        &self,
+        since: u64,
+        until: u64,
+        phone: Option<&str>,
+    ) -> io::Result<Vec<FrameStat>> {
+        if !self.0.is_file() {
+            return Ok(Vec::new());
+        }
+        let db = self.open()?;
+        let mut query = db
+            .prepare(
+                "SELECT phone, platform, at, result, jpeg IS NOT NULL, last_error FROM content
+             WHERE at >= ?1 AND at < ?2 AND (?3 IS NULL OR phone = ?3) ORDER BY at, id",
+            )
+            .map_err(io::Error::other)?;
+        let rows = query
+            .query_map(params![since, until, phone], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, bool>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .map_err(io::Error::other)?;
+        rows.map(|row| {
+            let (phone, platform, at, result, pending, problem) = row.map_err(io::Error::other)?;
+            let finding = result
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<Finding>(text).ok());
+            Ok(FrameStat {
+                phone,
+                platform: serde_json::from_str(&platform)?,
+                at,
+                topic: finding.as_ref().map(|item| item.topic.clone()),
+                pending,
+                problem: problem.filter(|text| !text.trim().is_empty()),
+            })
+        })
+        .collect()
     }
 
     pub fn summary(&self, phone: Option<&str>, since: u64) -> io::Result<Summary> {
@@ -418,6 +473,40 @@ mod tests {
         let summary = restored.summary(None, 0).unwrap();
         assert_eq!((summary.pending, summary.complete), (0, 1));
         assert_eq!(summary.recent[0].platform, Platform::TikTok);
+    }
+
+    #[test]
+    fn frame_stats_return_topic_pending_and_errors_inside_the_range() {
+        let profile = tempfile::tempdir().unwrap();
+        let phone = "redmi";
+        let store = Store::in_profile(profile.path());
+        store
+            .enqueue(phone, Platform::TikTok, "Лепка", &[1, 2, 3])
+            .unwrap();
+        store
+            .enqueue(phone, Platform::TikTok, "Ремонт", &[4, 5, 6])
+            .unwrap();
+        let now = jobs::now();
+        let claimed = store.claim(now + 1).unwrap().unwrap();
+        let result = Finding::from_answer(
+            r#"{"topic":"Лепка вазы","category":"Керамика","onscreen":"","language":"ru","sponsored":null}"#,
+        )
+        .unwrap();
+        assert!(store.complete(claimed, &result).unwrap());
+        let claimed = store.claim(now + 32).unwrap().unwrap();
+        store
+            .defer(claimed, now + 32, "API недоступен")
+            .unwrap();
+        let frames = store.frames(0, now + 100, Some(phone)).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].topic.as_deref(), Some("Лепка вазы"));
+        assert!(!frames[0].pending);
+        assert!(frames[0].problem.is_none());
+        assert!(frames[1].topic.is_none());
+        assert!(frames[1].pending);
+        assert_eq!(frames[1].problem.as_deref(), Some("API недоступен"));
+        assert!(store.frames(0, 1, Some(phone)).unwrap().is_empty());
+        assert!(store.frames(0, now + 100, Some("other")).unwrap().is_empty());
     }
 
     #[test]

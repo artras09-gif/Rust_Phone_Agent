@@ -269,6 +269,10 @@ struct Hub {
     calendar_kind: CalendarKind,
     feed_edit: feed::Interests,
     feed_editor_device: Option<String>,
+    vision_settings: api::Settings,
+    api_place: String,
+    api_service: String,
+    api_manual_model: bool,
     api_url: String,
     api_model: String,
     api_key: String,
@@ -2254,6 +2258,8 @@ fn main() -> eframe::Result {
                 feed_minutes: 10,
                 feed_open_app: true,
                 feed_recover: true,
+                api_place: "api".into(),
+                api_service: "deepseek".into(),
                 api_url: api::DEEPSEEK_URL.into(),
                 api_model: api::DEEPSEEK_VISION_MODEL.into(),
                 posting_targets: [true, false, false, false, false],
@@ -2271,6 +2277,33 @@ fn main() -> eframe::Result {
                 }
             }
             hub.profile_selected = hub.profile_current.clone();
+            match api::Settings::load() {
+                Ok(mut settings) => {
+                    hub.api_place = settings.place.clone();
+                    hub.api_service = settings.service.clone();
+                    hub.api_url = settings.address();
+                    hub.api_model = settings.model.clone();
+                    let preset_model = api::preset(&settings.service).map_or("", |entry| entry.2);
+                    hub.api_manual_model = preset_model.is_empty() || settings.model != preset_model;
+                    if settings.analysis {
+                        match settings.frames_client() {
+                            Ok(client) => {
+                                if let Ok(mut slot) = hub.vision.write() {
+                                    *slot = Some(Arc::new(client));
+                                }
+                            }
+                            Err(error) => {
+                                settings.analysis = false;
+                                hub.api_result = format!("Анализ кадров не запущен • {error}");
+                            }
+                        }
+                    }
+                    hub.vision_settings = settings;
+                }
+                Err(error) => {
+                    hub.api_result = format!("Настройки нейросети не прочитаны • {error}");
+                }
+            }
             match content::Worker::start(hub.vision.clone()) {
                 Ok(worker) => hub.content_worker = Some(worker),
                 Err(error) => hub.notice = format!("Фоновый разбор не запустился • {error}"),

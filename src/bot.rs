@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub mod daystats;
+
 pub const CLOUD: &str = "https://api.telegram.org";
 pub const CLOUD_LIMIT: u64 = 20 * 1024 * 1024;
 pub const LOCAL_LIMIT: u64 = 2_000 * 1024 * 1024;
@@ -21,6 +23,7 @@ pub struct Settings {
     pub archive_topic: Option<i64>,
     pub archive_delete: bool,
     pub digest: crate::digest::Settings,
+    pub daystats: daystats::Settings,
     pub phone: Option<String>,
     pub endpoint: String,
     pub media_root: String,
@@ -42,6 +45,7 @@ impl Default for Settings {
             archive_topic: None,
             archive_delete: false,
             digest: crate::digest::Settings::default(),
+            daystats: daystats::Settings::default(),
             phone: None,
             endpoint: CLOUD.into(),
             media_root: String::new(),
@@ -99,6 +103,7 @@ impl Settings {
             return Err("Назначьте отдельную тему для публикаций".into());
         }
         self.digest.validate()?;
+        self.daystats.validate()?;
         endpoint(&self.endpoint)?;
         Ok(())
     }
@@ -233,7 +238,7 @@ pub enum Outbound {
     PostResult(crate::posting::TelegramRequest, Result<String, String>),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendError {
     Rejected,
     Unconfirmed,
