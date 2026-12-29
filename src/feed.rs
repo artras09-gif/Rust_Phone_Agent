@@ -27,6 +27,14 @@ impl Platform {
             Self::Reels => "com.instagram.android",
         }
     }
+
+    fn editor_ids(self) -> &'static [&'static str] {
+        match self {
+            Self::TikTok => &["dlm", "lj5", "lk5"],
+            Self::Shorts => &["upload_bottom_button"],
+            Self::Reels => &["save_draft_button", "caption_input_text_view"],
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -400,14 +408,6 @@ fn matching_node<'a>(nodes: &'a [Node], ids: &[&str], titles: &[&str]) -> Option
         .find(|node| ids.contains(&tail(&node.id)) || exact_label(node, titles))
 }
 
-fn dismissals() -> Vec<&'static str> {
-    [BLOCKED_IDS, SHARE_IDS, COMMENT_IDS, SEARCH_IDS, PROFILE_IDS]
-        .into_iter()
-        .flatten()
-        .copied()
-        .collect()
-}
-
 fn halted_titles() -> Vec<&'static str> {
     [BLOCKED_TITLES, SHARE_TITLES, SEARCH_TITLES, PROFILE_TITLES]
         .into_iter()
@@ -417,7 +417,9 @@ fn halted_titles() -> Vec<&'static str> {
 }
 
 fn identify_view(platform: Platform, nodes: &[Node]) -> View<'_> {
-    if matching_node(nodes, BLOCKED_IDS, BLOCKED_TITLES).is_some() {
+    if matching_node(nodes, BLOCKED_IDS, BLOCKED_TITLES).is_some()
+        || matching_node(nodes, platform.editor_ids(), &[]).is_some()
+    {
         return View::Blocked;
     }
     for (kind, ids, titles) in [
@@ -471,11 +473,14 @@ fn action(
     send: &mut impl FnMut(&str) -> Result<String, Error>,
 ) -> Result<(), Error> {
     if guarded {
-        let deny_ids = if swipe {
-            dismissals()
-        } else {
-            BLOCKED_IDS.to_vec()
-        };
+        let mut deny_ids = [BLOCKED_IDS, platform.editor_ids()].concat();
+        if swipe {
+            deny_ids.extend(
+                [SHARE_IDS, COMMENT_IDS, SEARCH_IDS, PROFILE_IDS]
+                    .into_iter()
+                    .flatten(),
+            );
+        }
         let deny_labels = if swipe {
             halted_titles()
         } else {
@@ -2065,6 +2070,36 @@ mod tests {
             identify_view(Platform::Shorts, &nodes),
             View::Blocked
         ));
+    }
+
+    #[test]
+    fn editors_override_a_selected_feed_tab_and_block_guarded_gestures() {
+        for platform in [Platform::TikTok, Platform::Shorts, Platform::Reels] {
+            let nodes: Vec<Node> = serde_json::from_value(serde_json::json!([
+                {"package": platform.package(), "text": prepare_tab(platform)[0], "selected": true},
+                {"package": platform.package(), "id": format!("{}:id/{}", platform.package(), platform.editor_ids()[0])}
+            ])).unwrap();
+            assert!(matches!(
+                identify_view(platform, &nodes[..1]),
+                View::Feed(_)
+            ));
+            assert!(matches!(identify_view(platform, &nodes), View::Blocked));
+            action(platform, &nodes[0], true, true, &mut |command| {
+                let guard: serde_json::Value =
+                    serde_json::from_str(command.strip_prefix("feed_guarded ").unwrap()).unwrap();
+                for id in platform.editor_ids() {
+                    assert!(
+                        guard["deny_ids"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|value| value == id)
+                    );
+                }
+                Ok(String::new())
+            })
+            .unwrap();
+        }
     }
 
     #[test]

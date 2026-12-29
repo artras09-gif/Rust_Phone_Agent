@@ -651,6 +651,7 @@ impl Link {
         let label = match package {
             "com.zhiliaoapp.musically" => "TikTok",
             "com.google.android.youtube" => "YouTube",
+            "com.instagram.android" => "Instagram",
             PHONEHUB => "PhoneHub USB",
             _ => return self.command(&command),
         };
