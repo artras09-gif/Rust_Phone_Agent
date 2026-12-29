@@ -803,8 +803,19 @@ impl Link {
             if !capabilities.feed {
                 return Err("Для просмотра лент нужен APK 0.6".into());
             }
-            let report = crate::feed::run(
-                config,
+            let profile = crate::personality::Store::profile()
+                .and_then(|store| store.load_or_create(&task.phone))
+                .ok();
+            let mut tuned = config.clone();
+            if let Some(profile) = &profile {
+                tuned.preferences.behavior = profile.behavior(&tuned.preferences.behavior);
+            }
+            let seed = profile
+                .as_ref()
+                .map(|profile| profile.session_seed(task.at, job_id as u64));
+            let report = crate::feed::run_with_seed(
+                &tuned,
+                seed,
                 &cancelled,
                 |report| {
                     let _ = tx.send(Event::Progress(format!(

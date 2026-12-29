@@ -19,6 +19,8 @@ mod legacy;
 mod media;
 #[path = "../network.rs"]
 mod network;
+#[path = "../personality.rs"]
+mod personality;
 #[path = "../posting.rs"]
 mod posting;
 #[path = "../prefs.rs"]
