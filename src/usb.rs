@@ -417,6 +417,7 @@ impl Link {
                 "health_v1" => result.health = true,
                 "editor_v1" => result.editor = true,
                 "receipts_v1" => result.receipts = true,
+                "route_check_v1" => result.route_check = true,
                 _ => {}
             }
         }
@@ -432,7 +433,6 @@ impl Link {
         plan: Option<&crate::posting::Plan>,
         cancelled: impl Fn() -> bool,
     ) -> Result<String> {
-        use sha2::{Digest, Sha256};
         let mut file = File::open(path)?;
         if let Some(plan) = plan {
             if file.metadata()?.len() != plan.size {
@@ -440,6 +440,17 @@ impl Link {
             }
         }
         let name = Path::new(path).file_name().ok_or("File")?.to_string_lossy();
+        self.upload_data(&name, &mut file, plan, cancelled)
+    }
+
+    fn upload_data(
+        &self,
+        name: &str,
+        file: &mut impl Read,
+        plan: Option<&crate::posting::Plan>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<String> {
+        use sha2::{Digest, Sha256};
         if cancelled() {
             return Err("Отправка остановлена".into());
         }
@@ -476,7 +487,24 @@ impl Link {
             return Err(error);
         }
         let response = self.command("end")?;
-        Ok(response.strip_prefix("FILE ").unwrap_or(&name).to_owned())
+        Ok(response.strip_prefix("FILE ").unwrap_or(name).to_owned())
+    }
+
+    fn route_check_media(
+        &self,
+        plan: &crate::posting::Plan,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<String> {
+        use crate::posting::{CHECK_CLIP, CHECK_NAME};
+        if cancelled() {
+            return Err("Проверка остановлена".into());
+        }
+        self.command("clear_route_check")?;
+        let name = self.upload_data(CHECK_NAME, &mut &CHECK_CLIP[..], Some(plan), cancelled)?;
+        if name != CHECK_NAME {
+            return Err("Android изменил имя тестового ролика".into());
+        }
+        Ok(name)
     }
 
     fn read_tree_command(&self, command: &str) -> Result<String> {
@@ -725,6 +753,9 @@ impl Link {
             if scenario.needs_extended_agent() && !capabilities.selectors_v2 {
                 return Err("Для этого сценария нужен APK 0.5".into());
             }
+            if crate::posting::is_check(task) && !capabilities.route_check {
+                return Err("Для проверки маршрута нужен APK 0.18".into());
+            }
         }
         if let Some(plan) = &task.publication {
             let route = task
@@ -733,12 +764,51 @@ impl Link {
                 .ok_or("Маршрут публикации не задан")?;
             crate::posting::validate_route(route, plan.platform, plan.mode)?;
         }
-        let file = if task.path.is_empty() {
+        let check_plan = task
+            .publication
+            .as_ref()
+            .filter(|plan| plan.mode == crate::posting::Mode::Check);
+        if check_plan.is_some() {
+            if cancelled() {
+                return Err("Проверка остановлена".into());
+            }
+            self.unlock_by_swipe()?;
+        }
+        let file = if let Some(plan) = check_plan {
+            Some(self.route_check_media(plan, &cancelled)?)
+        } else if task.path.is_empty() {
             None
         } else {
             Some(self.upload_checked(&task.path, task.publication.as_ref(), &cancelled)?)
         };
         if let Some(scenario) = &task.scenario {
+            use crate::scenario::Step;
+            let blocked = if check_plan.is_some() {
+                match scenario.steps.last() {
+                    Some(Step::Publish { target, .. }) => vec![target],
+                    Some(Step::PublishAny {
+                        targets,
+                        confirm_targets,
+                        ..
+                    }) => targets.iter().chain(confirm_targets).collect(),
+                    _ => return Err("Нет кнопки публикации для проверки".into()),
+                }
+            } else {
+                Vec::new()
+            };
+            let send = |command: &str| {
+                if let Some(selector) = command
+                    .strip_prefix("click ")
+                    .filter(|_| !blocked.is_empty())
+                {
+                    let selector: serde_json::Value = serde_json::from_str(selector)?;
+                    return self.command(&format!(
+                        "check_click {}",
+                        serde_json::json!({ "selector": selector, "blocked": blocked })
+                    ));
+                }
+                self.read_tree_command(command)
+            };
             let live = task
                 .publication
                 .as_ref()
@@ -747,21 +817,29 @@ impl Link {
                 &task.caption,
                 file.as_deref(),
                 live,
-                cancelled,
+                &cancelled,
                 |index, total, operation| {
                     let _ = tx.send(Event::Progress(format!("{index}/{total} • {operation}")));
                 },
                 |cmd| {
                     if cmd == "select_recent_tiktok_video" {
-                        let duration = crate::media::duration_seconds(Path::new(&task.path))
-                            .ok_or("Не удалось прочитать длительность переданного ролика")?;
-                        select_tiktok_video(duration, |command| self.read_tree_command(command))
+                        let duration = if check_plan.is_some() {
+                            crate::posting::CHECK_SECONDS
+                        } else {
+                            crate::media::duration_seconds(Path::new(&task.path))
+                                .ok_or("Не удалось прочитать длительность переданного ролика")?
+                        };
+                        select_tiktok_video(duration, send)
                     } else {
-                        self.read_tree_command(cmd)
+                        send(cmd)
                     }
                 },
             )?;
             if stopped_before_publish {
+                if check_plan.is_some() && !cancelled() {
+                    self.command("home")?;
+                    self.command("clear_route_check")?;
+                }
                 return Ok("Пробный прогон • кнопка публикации найдена".into());
             }
             if let Some(plan) = &task.publication {
@@ -884,6 +962,7 @@ pub struct Capabilities {
     pub health: bool,
     pub editor: bool,
     pub receipts: bool,
+    pub route_check: bool,
 }
 
 fn tiktok_first_video(tree: &str, duration: f64) -> Result<Option<serde_json::Value>> {

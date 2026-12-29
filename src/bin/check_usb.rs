@@ -117,6 +117,46 @@ mod usb {
                 )?;
                 println!("Local editor fixture confirmed Android text");
             }
+            if mode == "route-check" {
+                let target = std::env::args()
+                    .nth(2)
+                    .ok_or("Pass a platform, for example shorts")?;
+                let platform: crate::posting::Platform =
+                    serde_json::from_value(serde_json::Value::String(target))?;
+                let route = crate::posting::load_check_route(&Default::default(), platform)?;
+                link.ping()?;
+                let request = crate::jobs::Run {
+                    id: 0,
+                    generation: 0,
+                    feed_history: Default::default(),
+                    job: crate::jobs::Job {
+                        phone: link.identity().ok_or("APK did not return an identity")?,
+                        model: String::new(),
+                        path: String::new(),
+                        at: crate::jobs::now(),
+                        status: crate::jobs::Status::Running,
+                        scenario: Some(route),
+                        caption: "Проверка маршрута PhoneHub".into(),
+                        repeat_minutes: 0,
+                        rule_id: None,
+                        feed: None,
+                        feed_report: None,
+                        publication: Some(crate::posting::check_plan(platform)),
+                        result: None,
+                        analytics: None,
+                        snapshot: None,
+                    },
+                };
+                let (events, logs) = std::sync::mpsc::channel();
+                let result = link.run_job(&request, &events, &Default::default(), || false);
+                for event in logs.try_iter() {
+                    if let Event::Progress(progress) = event {
+                        println!("{progress}");
+                    }
+                }
+                println!("{}", result?);
+                return Ok(());
+            }
             if mode == "fixture" {
                 link.ping()?;
                 if !link.capabilities().scenarios {

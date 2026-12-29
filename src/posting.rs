@@ -1,6 +1,6 @@
 use crate::{
     jobs::{Job, Status},
-    scenario::{Scenario, Step},
+    scenario::{FindAction, Scenario, Selector, Step},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -69,6 +69,29 @@ impl Platform {
 pub enum Mode {
     Draft,
     Publish,
+    Check,
+}
+
+pub const CHECK_CLIP: &[u8] = include_bytes!("../assets/route-check.mp4");
+pub const CHECK_NAME: &str = "PhoneHub route check 724.mp4";
+pub const CHECK_SECONDS: f64 = 7.24;
+
+pub fn is_check(job: &Job) -> bool {
+    job.publication
+        .as_ref()
+        .is_some_and(|plan| plan.mode == Mode::Check)
+}
+
+pub fn check_plan(platform: Platform) -> Plan {
+    Plan {
+        platform,
+        mode: Mode::Check,
+        fingerprint: format!("{:x}", Sha256::digest(CHECK_CLIP)),
+        size: CHECK_CLIP.len() as u64,
+        manual_start: false,
+        telegram: None,
+        telegram_request: None,
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -213,7 +236,7 @@ pub fn validate_route(route: &Scenario, platform: Platform, mode: Mode) -> Resul
         return Err("Маршрут должен передать или выбрать ролик в целевой площадке".into());
     }
     if publish > 1
-        || ((publish > 0 || mode == Mode::Publish)
+        || ((publish > 0 || mode != Mode::Draft)
             && !matches!(
                 route.steps.last(),
                 Some(Step::Publish { .. } | Step::PublishAny { .. })
@@ -221,7 +244,72 @@ pub fn validate_route(route: &Scenario, platform: Platform, mode: Mode) -> Resul
     {
         return Err("Для публикации нужен один завершающий шаг с подтверждением результата".into());
     }
+    if mode == Mode::Check {
+        validate_check_actions(route, platform)?;
+    }
     Ok(())
+}
+
+fn click_targets(step: &Step) -> Vec<&Selector> {
+    match step {
+        Step::Click { selector } => vec![selector],
+        Step::FindAny {
+            selectors,
+            action: FindAction::Click | FindAction::ClickIfPresent,
+            ..
+        } => selectors.iter().collect(),
+        Step::AdvanceEditor { next, .. } => next.iter().collect(),
+        Step::SetAudience {
+            open,
+            made_for_kids,
+            general,
+            ..
+        } => open.iter().chain(made_for_kids).chain(general).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn validate_check_actions(route: &Scenario, platform: Platform) -> Result<(), String> {
+    let official = [platform.phoneagent(), platform.editor()]
+        .map(crate::scenario::load_ref)
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    let safe_clicks = official
+        .iter()
+        .flat_map(|preset| &preset.steps)
+        .flat_map(click_targets)
+        .collect::<Vec<_>>();
+    if route.steps.iter().any(|step| {
+        matches!(step, Step::Tap { .. } | Step::Swipe { .. })
+            || click_targets(step)
+                .iter()
+                .any(|target| !safe_clicks.contains(target))
+    }) {
+        return Err(
+            "Для проверки по расписанию используйте селекторы нажатий из встроенного маршрута"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+pub fn load_check_route(
+    routes: &std::collections::BTreeMap<Platform, String>,
+    platform: Platform,
+) -> Result<Scenario, String> {
+    let reference = routes
+        .get(&platform)
+        .map_or(platform.default_route(), String::as_str);
+    let mut route = crate::scenario::load_ref(reference).map_err(|error| error.to_string())?;
+    validate_route(&route, platform, Mode::Check)?;
+    for step in &mut route.steps {
+        if let Step::SetAudience { choice, .. } = step {
+            // The included test clip is a general-purpose color pattern.
+            *choice = Some(false);
+        }
+    }
+    Ok(route)
 }
 
 pub fn save_route(
@@ -650,5 +738,37 @@ mod tests {
         std::fs::remove_file(base).unwrap();
         assert_ne!(initial.0, changed.0);
         assert_eq!(initial.1, changed.1);
+    }
+    #[test]
+    fn scheduled_checks_require_a_guarded_route_up_to_the_publish_button() {
+        for platform in PLATFORMS {
+            let mut route = crate::scenario::load_ref(platform.phoneagent()).unwrap();
+            validate_route(&route, platform, Mode::Check).unwrap();
+            validate_route(
+                &crate::scenario::load_ref(platform.editor()).unwrap(),
+                platform,
+                Mode::Check,
+            )
+            .unwrap();
+            route.steps.insert(1, Step::Tap { x: 1, y: 1 });
+            assert!(validate_route(&route, platform, Mode::Check).is_err());
+            route.steps.remove(1);
+            route.steps.pop();
+            assert!(validate_route(&route, platform, Mode::Check).is_err());
+        }
+    }
+
+    #[test]
+    fn embedded_check_clip_matches_phone_cleanup_and_tiktok_duration() {
+        use std::io::Write;
+        let plan = check_plan(Platform::TikTok);
+        let agent = include_str!("../android/src/Session.kt");
+        assert!(agent.contains(&plan.fingerprint));
+        assert!(agent.contains(&format!("ROUTE_CHECK_SIZE = {}", plan.size)));
+        assert!(agent.contains(&format!("\"{CHECK_NAME}\"")));
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(CHECK_CLIP).unwrap();
+        let duration = crate::media::duration_seconds(file.path()).unwrap();
+        assert!((duration - CHECK_SECONDS).abs() < 0.02);
     }
 }

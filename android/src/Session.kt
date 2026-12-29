@@ -96,7 +96,10 @@ internal class Session(
     }
 
     private companion object {
-        val tracked = setOf("tap", "swipe", "click", "feed_swipe", "feed_guarded", "lock",
+        const val ROUTE_CHECK_NAME = "PhoneHub route check 724.mp4"
+        const val ROUTE_CHECK_SIZE = 42126
+        const val ROUTE_CHECK_SHA256 = "599e3fba3224b083a0302947bf1bf669052a8320ff92b115a1d35c2a5e9934ec"
+        val tracked = setOf("tap", "swipe", "click", "check_click", "feed_swipe", "feed_guarded", "lock",
             "share_to", "fill_field", "text_in", "hide_keyboard", "text", "open", "home",
             "back", "recent", "share", "end")
     }
@@ -106,14 +109,30 @@ internal class Session(
         pending?.let { runCatching { resolver.delete(it,null,null) } }
         pending=null
     }
-    private fun lookup(name:String):Uri {
+    private fun lookup(name: String): Uri = findDownload(name) ?: error("File unavailable")
+
+    private fun findDownload(name: String): Uri? {
         require(name.isNotBlank() && name!="." && name!=".." && '/' !in name && '\\' !in name)
         val id=resolver.query(downloads,arrayOf("_id"),"relative_path=? AND _display_name=?",
             arrayOf("Download/PhoneHub/",name),null)!!.use {
-            check(it.moveToFirst()) { "File unavailable" }
+            if (!it.moveToFirst()) return null
             it.getLong(0)
         }
         return Uri.withAppendedPath(downloads,id.toString())
+    }
+
+    private fun clearRouteCheck() {
+        val uri = findDownload(ROUTE_CHECK_NAME) ?: return
+        val bytes = ByteArray(ROUTE_CHECK_SIZE)
+        DataInputStream(checkNotNull(resolver.openInputStream(uri))).use {
+            it.readFully(bytes)
+            check(it.read() == -1) { "Не совпадает размер тестового ролика" }
+        }
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+        check(hash.joinToString("") { "%02x".format(it) } == ROUTE_CHECK_SHA256) {
+            "Не совпадает содержимое тестового ролика"
+        }
+        check(resolver.delete(uri, null, null) == 1) { "Не удалось удалить тестовый ролик" }
     }
     private fun publishedName(uri:Uri):String {
         return resolver.query(uri,arrayOf("_display_name"),null,null,null)!!.use {
@@ -175,7 +194,7 @@ internal class Session(
         when(parts.first()) {
             "identity" -> ok(service.identity())
             "agent_version" -> ok(service.packageManager.getPackageInfo(service.packageName, 0).versionName.orEmpty())
-            "features" -> ok("scenario,screen_state,share_to,media_name,projection,selectors_v2,feed_v1,link_inbox,health_v1,editor_v1,feed_guard_v2,usb_watch_v1,usb_background_v1,wss_v1,receipts_v1")
+            "features" -> ok("scenario,screen_state,share_to,media_name,projection,selectors_v2,feed_v1,link_inbox,health_v1,editor_v1,feed_guard_v2,usb_watch_v1,usb_background_v1,wss_v1,receipts_v1,route_check_v1")
             "run_once" -> runOnce(command.substringAfter(' ', ""))
             "command_results" -> {
                 val ids = command.substringAfter(' ', "").split(',')
@@ -218,6 +237,7 @@ internal class Session(
                 ok()
             }
             "files" -> stream(files().byteInputStream())
+            "clear_route_check" -> { clearRouteCheck(); ok() }
             "feed_swipe" -> { ui.swipeFeed(command.substringAfter(" ")); ok() }
             "feed_guarded" -> { ui.guardedFeed(org.json.JSONObject(command.substringAfter(" "))); ok() }
             "health" -> ok(Health.read(service))
@@ -227,6 +247,7 @@ internal class Session(
             "tree" -> stream(ui.tree().byteInputStream())
             "exists" -> ok(if(ui.inspect(command.substringAfter(" "),false)) "yes" else "no")
             "click" -> { check(ui.inspect(command.substringAfter(" "),true)); ok() }
+            "check_click" -> { ui.checkClick(org.json.JSONObject(command.substringAfter(" "))); ok() }
             "fixture" -> {
                 service.startActivity(android.content.Intent(service,UsbFixture::class.java)
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))

@@ -219,6 +219,7 @@ enum CalendarKind {
     #[default]
     Feed,
     Analytics,
+    RouteCheck,
 }
 
 #[derive(Default)]
@@ -1310,6 +1311,55 @@ impl Hub {
         }
     }
 
+    fn route_check_templates(&self) -> Result<Vec<Job>, String> {
+        let mut tasks = Vec::new();
+        for (index, platform) in posting::PLATFORMS.iter().copied().enumerate() {
+            if !self.posting_targets[index] {
+                continue;
+            }
+            let name = platform.detail().0;
+            let route = posting::load_check_route(&self.preferences.routes, platform)
+                .map_err(|error| format!("{name} • {error}"))?;
+            let before = tasks.len();
+            for row in self.rows.iter().filter(|row| row.selected && row.ready) {
+                let Some(phone) = row.identity.clone() else {
+                    continue;
+                };
+                if !row.capabilities.route_check
+                    || !row.capabilities.scenarios
+                    || (route.needs_editor_agent() && !row.capabilities.editor)
+                    || (route.needs_extended_agent() && !row.capabilities.selectors_v2)
+                {
+                    continue;
+                }
+                tasks.push(Job {
+                    phone,
+                    model: row.model.clone(),
+                    path: String::new(),
+                    at: 0,
+                    status: Status::Waiting,
+                    scenario: Some(route.clone()),
+                    caption: "Проверка маршрута PhoneHub".into(),
+                    repeat_minutes: 0,
+                    rule_id: None,
+                    feed: None,
+                    feed_report: None,
+                    publication: Some(posting::check_plan(platform)),
+                    result: None,
+                    analytics: None,
+                    snapshot: None,
+                });
+            }
+            if before == tasks.len() {
+                return Err(format!("{name} • Выберите подключённый телефон с APK 0.18"));
+            }
+        }
+        if tasks.is_empty() {
+            return Err("Выберите хотя бы одну площадку для проверки".into());
+        }
+        Ok(tasks)
+    }
+
     fn add_calendar_rules(&mut self) {
         if !self.calendar_available {
             return;
@@ -1326,6 +1376,7 @@ impl Hub {
                 CalendarKind::Feed => self.feed_templates(0)?,
                 CalendarKind::Analytics => self.analytics_templates(0)?,
                 CalendarKind::Queue => self.templates(0)?,
+                CalendarKind::RouteCheck => self.route_check_templates()?,
             };
             let previous_count = self.rules.len();
             let base = self
@@ -1334,10 +1385,10 @@ impl Hub {
                 .map(|rule| rule.id)
                 .max()
                 .unwrap_or_default();
+            base.checked_add(templates.len() as u64)
+                .ok_or("Слишком много правил")?;
             for (index, template) in templates.into_iter().enumerate() {
-                let id = base
-                    .checked_add(index as u64 + 1)
-                    .ok_or("Слишком много правил")?;
+                let id = base + index as u64 + 1;
                 self.rules.push(calendar::Rule {
                     id,
                     name: self.plan_name.trim().into(),
@@ -1767,10 +1818,23 @@ impl Hub {
             .enumerate()
             .filter_map(|(id, job)| {
                 let result = job.result.as_ref()?;
-                if job.phone != phone
-                    || !matches!(job.status, Status::Done | Status::Uncertain)
-                    || session.sent.contains(&(id, result.at))
-                {
+                if job.phone != phone || session.sent.contains(&(id, result.at)) {
+                    return None;
+                }
+                if posting::is_check(job) {
+                    return matches!(job.status, Status::Failed | Status::Uncertain).then(|| {
+                        (
+                            id,
+                            result.at,
+                            format!(
+                                "Проверка маршрута • {}\n{}",
+                                Self::bot_job_title(job),
+                                result.text
+                            ),
+                        )
+                    });
+                }
+                if !matches!(job.status, Status::Done | Status::Uncertain) {
                     return None;
                 }
                 let status = if job.status == Status::Done {
@@ -1807,13 +1871,42 @@ impl Hub {
                 active.insert(job.phone.clone());
             }
         }
-        for i in 0..self.jobs.len() {
+        let now = jobs::now();
+        let mut expired = Vec::new();
+        for (index, job) in self.jobs.iter_mut().enumerate() {
+            if job.status == Status::Waiting
+                && posting::is_check(job)
+                && now.saturating_sub(job.at) > calendar::RUN_WINDOW_SECONDS
+            {
+                expired.push((index, job.result.take()));
+                job.status = Status::Cancelled;
+                job.result = Some(posting::ResultInfo {
+                    at: now,
+                    text: "Пропущено окно проверки маршрута".into(),
+                });
+            }
+        }
+        if !expired.is_empty() && !self.save_jobs() {
+            for (index, result) in expired {
+                self.jobs[index].status = Status::Waiting;
+                self.jobs[index].result = result;
+            }
+            return;
+        }
+        let (regular, checks): (Vec<_>, Vec<_>) =
+            (0..self.jobs.len()).partition(|&index| !posting::is_check(&self.jobs[index]));
+        for i in regular.into_iter().chain(checks) {
             let job = &self.jobs[i];
             if job.status != Status::Waiting
                 || posting::awaits_start(job)
-                || job.at > jobs::now()
+                || job.at > now
                 || active.contains(&job.phone)
                 || self.preferences.paused_phones.contains(&job.phone)
+                || (posting::is_check(job)
+                    && !self
+                        .rules
+                        .iter()
+                        .any(|rule| Some(rule.id) == job.rule_id && rule.enabled))
             {
                 continue;
             }
@@ -1827,6 +1920,7 @@ impl Hub {
                         && (job.scenario.is_none() || row.capabilities.scenarios)
                         && (job.feed.is_none() || row.capabilities.feed)
                         && (job.analytics.is_none() || row.capabilities.selectors_v2)
+                        && (!posting::is_check(job) || row.capabilities.route_check)
                         && (!job
                             .scenario
                             .as_ref()
@@ -2002,7 +2096,12 @@ impl eframe::App for Hub {
         {
             self.last_plan_check = Some(Instant::now());
             let start = self.jobs.len();
-            if calendar::queue_due(&self.rules, &mut self.jobs, jobs::now()) > 0
+            if calendar::queue_due(
+                &self.rules,
+                &mut self.jobs,
+                jobs::now(),
+                &self.preferences.routes,
+            ) > 0
                 && !self.save_jobs()
             {
                 self.jobs.truncate(start);

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::io;
 
 pub const DAYS: &[&str] = &["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
+pub const RUN_WINDOW_SECONDS: u64 = 1800;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Rule {
@@ -51,7 +52,7 @@ fn eligible<T: TimeZone>(rule: &Rule, now: DateTime<T>) -> Option<u64> {
         let Some(at) = scheduled(&now.timezone(), date.and_time(time)) else {
             continue;
         };
-        if at <= timestamp && timestamp - at <= 1800 && at >= rule.created {
+        if at <= timestamp && timestamp - at <= RUN_WINDOW_SECONDS && at >= rule.created {
             return Some(at);
         }
     }
@@ -70,7 +71,12 @@ pub fn next(rule: &Rule, now: DateTime<Local>) -> Option<u64> {
     })
 }
 
-pub fn queue_due(rules: &[Rule], jobs: &mut Vec<Job>, timestamp: u64) -> usize {
+pub fn queue_due(
+    rules: &[Rule],
+    jobs: &mut Vec<Job>,
+    timestamp: u64,
+    routes: &std::collections::BTreeMap<crate::posting::Platform, String>,
+) -> usize {
     let now = DateTime::<Utc>::from_timestamp(i64::try_from(timestamp).unwrap_or(i64::MAX), 0);
     let Some(now) = now.map(|time| time.with_timezone(&Local)) else {
         return 0;
@@ -94,6 +100,22 @@ pub fn queue_due(rules: &[Rule], jobs: &mut Vec<Job>, timestamp: u64) -> usize {
         job.snapshot = None;
         job.repeat_minutes = 0;
         job.rule_id = Some(rule.id);
+        if let Some(plan) = job
+            .publication
+            .as_ref()
+            .filter(|plan| plan.mode == crate::posting::Mode::Check)
+        {
+            match crate::posting::load_check_route(routes, plan.platform) {
+                Ok(route) => job.scenario = Some(route),
+                Err(text) => {
+                    job.status = Status::Failed;
+                    job.result = Some(crate::posting::ResultInfo {
+                        at: timestamp,
+                        text,
+                    });
+                }
+            }
+        }
         jobs.push(job);
         count += 1;
     }
@@ -160,11 +182,55 @@ mod tests {
             queue_due(
                 std::slice::from_ref(&current),
                 &mut queue,
-                now.timestamp() as u64
+                now.timestamp() as u64,
+                &Default::default(),
             ),
             1
         );
-        assert_eq!(queue_due(&[current], &mut queue, now.timestamp() as u64), 0);
+        assert_eq!(
+            queue_due(
+                &[current],
+                &mut queue,
+                now.timestamp() as u64,
+                &Default::default()
+            ),
+            0
+        );
         assert_eq!(queue[0].rule_id, Some(12));
+    }
+
+    #[test]
+    fn scheduled_check_uses_assigned_route_and_records_invalid_revision() {
+        use crate::posting::{self, Platform};
+        let now = Local::now();
+        let mut current = rule();
+        current.time = now.format("%H:%M").to_string();
+        current.template.publication = Some(posting::check_plan(Platform::Shorts));
+        current.template.path.clear();
+        let mut queue = Vec::new();
+        let routes = [(Platform::Shorts, Platform::Shorts.phoneagent().to_owned())].into();
+        let timestamp = now.timestamp() as u64;
+        assert_eq!(
+            queue_due(&[current.clone()], &mut queue, timestamp, &routes),
+            1
+        );
+        assert!(posting::is_check(&queue[0]));
+        assert!(queue[0].path.is_empty());
+        assert_eq!(
+            queue[0].scenario.as_ref().unwrap().name,
+            crate::scenario::load_ref(Platform::Shorts.phoneagent())
+                .unwrap()
+                .name
+        );
+        assert_eq!(
+            queue_due(&[current.clone()], &mut queue, timestamp, &routes),
+            0
+        );
+
+        current.id += 1;
+        let invalid = [(Platform::Shorts, "@selftest".to_owned())].into();
+        assert_eq!(queue_due(&[current], &mut queue, timestamp, &invalid), 1);
+        assert!(queue[1].status == Status::Failed);
+        assert!(queue[1].result.is_some());
     }
 }

@@ -1423,6 +1423,11 @@ impl Hub {
                 super::CalendarKind::Analytics,
                 "Аналитика",
             );
+            ui.selectable_value(
+                &mut self.calendar_kind,
+                super::CalendarKind::RouteCheck,
+                "Проверка маршрута",
+            );
         });
         if self.calendar_kind == super::CalendarKind::Feed {
             ui.label(format!(
@@ -1432,6 +1437,13 @@ impl Hub {
             ));
         } else if self.calendar_kind == super::CalendarKind::Analytics {
             ui.label("Площадки и имена аккаунтов берутся из раздела «Аналитика».");
+        } else if self.calendar_kind == super::CalendarKind::RouteCheck {
+            ui.horizontal_wrapped(|ui| {
+                for (i, platform) in posting::PLATFORMS.iter().copied().enumerate() {
+                    ui.checkbox(&mut self.posting_targets[i], platform.detail().0);
+                }
+            });
+            ui.label("Требуется APK 0.18. PhoneHub проверит маршрут до кнопки публикации.");
         } else {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Файл из очереди");
@@ -1486,6 +1498,21 @@ impl Hub {
                     toggle = Some(i);
                 }
             });
+            if posting::is_check(&rule.template) {
+                if let Some(result) = self
+                    .jobs
+                    .iter()
+                    .rev()
+                    .find(|job| job.rule_id == Some(rule.id))
+                    .and_then(|job| job.result.as_ref())
+                {
+                    ui.label(format!(
+                        "{} · {}",
+                        jobs::display_time(result.at),
+                        result.text
+                    ));
+                }
+            }
             ui.separator();
         }
         if let Some(i) = toggle {

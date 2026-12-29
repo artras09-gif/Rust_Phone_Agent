@@ -53,7 +53,7 @@ class ScreenUi(private val service: Control) {
         return result
     }
 
-    private fun matches(selector: JSONObject): List<AccessibilityNodeInfo> {
+    private fun matches(selector: JSONObject, snapshot: List<AccessibilityNodeInfo>? = null): List<AccessibilityNodeInfo> {
         val pkg = selector.getString("package")
         val id = selector.optString("id")
         val text = selector.optString("text")
@@ -63,7 +63,7 @@ class ScreenUi(private val service: Control) {
         val cls = selector.optString("class_contains")
         val checkClickable = selector.has("clickable")
         require(pkg.isNotEmpty() && listOf(id,text,contains,desc,substring,cls).any { it.isNotBlank() })
-        return nodes(pkg).filter { node ->
+        return (snapshot ?: nodes(pkg)).filter { node ->
             val labelText=node.text?.toString().orEmpty()
             val description=node.contentDescription?.toString().orEmpty()
             val resourceId=node.viewIdResourceName.orEmpty()
@@ -78,24 +78,32 @@ class ScreenUi(private val service: Control) {
         }
     }
 
-    fun inspect(label: String, click: Boolean): Boolean {
-        val selector=JSONObject(label)
-        val pkg=selector.getString("package")
-        val matches=matches(selector)
-        if (!click) return matches.isNotEmpty()
-        check(matches.size == 1) { if (matches.isEmpty()) "Элемент не найден" else "Несколько подходящих элементов" }
-        var candidate: AccessibilityNodeInfo? = matches.single()
-        for (i in 0..5) {
-            val node = candidate ?: break
-            if (node.packageName?.toString() != pkg) break
-            if (node.isClickable && node.isEnabled && node.isVisibleToUser) {
-                check(node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) { "Нажатие отклонено" }
-                return true
-            }
-            candidate = node.parent
-        }
-        error("Элемент нельзя нажать")
+    fun inspect(label: String, click: Boolean): Boolean = inspect(JSONObject(label), click)
+
+    fun checkClick(request: JSONObject) {
+        val blocked = request.getJSONArray("blocked")
+        require(blocked.length() in 1..80)
+        inspect(request.getJSONObject("selector"), true, List(blocked.length()) { blocked.getJSONObject(it) })
     }
+
+    private fun inspect(selector: JSONObject, click: Boolean, blocked: List<JSONObject> = emptyList()): Boolean {
+        val pkg = selector.getString("package")
+        val snapshot = if (blocked.isEmpty()) null else nodes(pkg)
+        val candidates = matches(selector, snapshot)
+        if (!click) return candidates.isNotEmpty()
+        check(candidates.size == 1) { if (candidates.isEmpty()) "Элемент не найден" else "Несколько подходящих элементов" }
+        val node = clickTarget(candidates.single(), pkg) ?: error("Элемент нельзя нажать")
+        check(blocked.none { forbidden ->
+            matches(forbidden, snapshot).any { it == node || clickTarget(it, pkg) == node }
+        }) { "Пробный прогон остановил нажатие кнопки публикации" }
+        check(node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) { "Нажатие отклонено" }
+        return true
+    }
+
+    private fun clickTarget(node: AccessibilityNodeInfo, pkg: String): AccessibilityNodeInfo? =
+        generateSequence(node) { it.parent }.take(6)
+            .takeWhile { it.packageName?.toString() == pkg }
+            .firstOrNull { it.isClickable && it.isEnabled && it.isVisibleToUser }
 
     fun fillEditor(request:JSONObject){
         val selector=request.getJSONObject("selector")
