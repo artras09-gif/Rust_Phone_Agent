@@ -48,6 +48,8 @@ pub struct Config {
     pub recover: bool,
     #[serde(default)]
     pub vision: bool,
+    #[serde(default)]
+    pub background: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -72,6 +74,10 @@ pub struct Report {
     pub vision_misses: u32,
     #[serde(default)]
     pub vision_vetoes: u32,
+    #[serde(default)]
+    pub background_frames: u32,
+    #[serde(default)]
+    pub background_misses: u32,
 }
 
 #[derive(Deserialize)]
@@ -712,6 +718,7 @@ pub fn run(
     known: &History,
     guarded: bool,
     mut judge: impl FnMut(&Config, &str) -> Result<Option<VisionReview>, Error>,
+    mut record: impl FnMut(&Config, &str) -> Result<bool, Error>,
 ) -> Report {
     let start = Instant::now();
     let mut report = Report::default();
@@ -764,7 +771,7 @@ pub fn run(
             let analysis_start = Instant::now();
             let caption = caption_text(platform, &nodes);
             let local = classify(&caption, &config.preferences);
-            let verdict = if config.vision {
+            let verdict = if config.vision && !config.background {
                 let review = judge(config, &caption).unwrap_or_default();
                 session.guard()?;
                 use_review(local, review, &mut report)?
@@ -810,6 +817,14 @@ pub fn run(
             }
             if let View::Feed(marker) = identify_view(platform, &after) {
                 session.guard()?;
+                if config.background {
+                    if record(config, &caption_text(platform, &after)).unwrap_or(false) {
+                        report.background_frames += 1;
+                    } else {
+                        report.background_misses += 1;
+                    }
+                    session.guard()?;
+                }
                 action(platform, marker, true, guarded, &mut send)?;
                 report.swipes += 1;
                 interrupted = 0;
@@ -844,6 +859,7 @@ mod tests {
             open_app: false,
             recover: false,
             vision: false,
+            background: false,
         };
         let report = run(
             &cfg,
@@ -856,6 +872,7 @@ mod tests {
             &History::new(),
             false,
             |_, _| Ok(None),
+            |_, _| Ok(false),
         );
         assert!(report.outcome.contains("другая программа"));
         assert_eq!(report.swipes, 0);
@@ -883,6 +900,7 @@ mod tests {
             open_app: false,
             recover: false,
             vision: false,
+            background: false,
         };
         let report = run(
             &cfg,
@@ -902,6 +920,7 @@ mod tests {
             &History::new(),
             false,
             |_, _| Ok(None),
+            |_, _| Ok(false),
         );
         assert_eq!(report.samples, 1);
         assert_eq!(report.swipes, 0);
@@ -926,6 +945,7 @@ mod tests {
             open_app: false,
             recover: true,
             vision: false,
+            background: false,
         }
     }
 
@@ -971,6 +991,7 @@ mod tests {
             &History::new(),
             false,
             |_, _| Ok(None),
+            |_, _| Ok(false),
         );
         assert_eq!(
             &spoken[..4],
@@ -1009,6 +1030,7 @@ mod tests {
             &History::new(),
             false,
             |_, _| Ok(None),
+            |_, _| Ok(false),
         );
         assert_eq!(spoken, ["state", "unlock-swipe"]);
         assert_eq!(report.outcome, "Android оставил экран заблокированным");
@@ -1132,6 +1154,7 @@ mod tests {
             &History::new(),
             false,
             |_, _| Ok(None),
+            |_, _| Ok(false),
         );
         assert!(report.outcome.contains("Остановлено"));
         assert_eq!(report.samples, 1);
@@ -1162,9 +1185,50 @@ mod tests {
                     relevance: Verdict::Relevant,
                 }))
             },
+            |_, _| Ok(false),
         );
         assert_eq!(report.swipes, 0);
         assert_eq!(report.samples, 0);
         assert_eq!(report.vision_vetoes, 1);
+    }
+
+    #[test]
+    fn background_capture_does_not_wait_for_a_model_review() {
+        use std::cell::Cell;
+        let stop = Cell::new(false);
+        let snapshots = Cell::new(0);
+        let config = Config {
+            background: true,
+            vision: true,
+            preferences: Interests {
+                excluded: "Керамика".into(),
+                ..Default::default()
+            },
+            ..recovering_config()
+        };
+        let tree = r#"[{"package":"com.google.android.youtube","description":"Pause video"},
+            {"package":"com.google.android.youtube","id":"video_title","text":"Керамика"}]"#;
+        let report = run(
+            &config,
+            || stop.get(),
+            |_| {},
+            |command| match command {
+                "state" => Ok(STATE.into()),
+                "tree" => Ok(tree.into()),
+                _ => panic!("No gesture should follow cancellation"),
+            },
+            &History::new(),
+            false,
+            |_, _| panic!("Background capture must not call synchronous review"),
+            |_, caption| {
+                assert_eq!(caption, "Керамика");
+                snapshots.set(snapshots.get() + 1);
+                stop.set(true);
+                Ok(true)
+            },
+        );
+        assert_eq!(snapshots.get(), 1);
+        assert_eq!(report.background_frames, 1);
+        assert_eq!(report.swipes, 0);
     }
 }

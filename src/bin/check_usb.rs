@@ -3,6 +3,8 @@
 mod analytics;
 #[path = "../api.rs"]
 mod api;
+#[path = "../content.rs"]
+mod content;
 #[path = "../cover.rs"]
 mod cover;
 #[path = "../feed.rs"]

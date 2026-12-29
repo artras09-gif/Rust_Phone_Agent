@@ -6,6 +6,7 @@ mod bot;
 mod bot_fleet;
 mod bot_post;
 mod calendar;
+mod content;
 mod cover;
 mod digest;
 mod feed;
@@ -259,7 +260,11 @@ struct Hub {
     feed_open_app: bool,
     feed_recover: bool,
     feed_vision: bool,
+    feed_background: bool,
     vision: api::VisionSlot,
+    content_worker: Option<content::Worker>,
+    content_view: Option<ui::ContentView>,
+    content_all_phones: bool,
     calendar_kind: CalendarKind,
     feed_edit: feed::Interests,
     feed_editor_device: Option<String>,
@@ -1218,6 +1223,7 @@ impl Hub {
                         open_app: self.feed_open_app,
                         recover: self.feed_recover,
                         vision: self.feed_vision,
+                        background: self.feed_background,
                     }),
                     feed_report: None,
                     publication: None,
@@ -2256,6 +2262,10 @@ fn main() -> eframe::Result {
                 }
             }
             hub.profile_selected = hub.profile_current.clone();
+            match content::Worker::start(hub.vision.clone()) {
+                Ok(worker) => hub.content_worker = Some(worker),
+                Err(error) => hub.notice = format!("Фоновый разбор не запустился • {error}"),
+            }
             hub.refresh_profiles();
             hub.mdm.load();
             match prefs::read("preferences.json") {

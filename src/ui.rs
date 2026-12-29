@@ -3,6 +3,13 @@ use crate::posting;
 use eframe::egui::{self, Color32, RichText};
 use std::time::{Duration, Instant};
 
+pub(super) struct ContentView {
+    phone: Option<String>,
+    days: u64,
+    updated: Instant,
+    summary: Result<crate::content::Summary, String>,
+}
+
 impl Hub {
     fn open_route_editor(&mut self, platform: posting::Platform, reference: &str) {
         self.page = Page::Scenarios;
@@ -1570,6 +1577,7 @@ impl Hub {
 
     fn analytics_page(&mut self, ui: &mut egui::Ui) {
         use crate::posting::PLATFORMS;
+        egui::CollapsingHeader::new("Разбор ленты").show(ui, |ui| self.content_summary(ui));
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.stats_by_post, false, "Аккаунты");
             ui.selectable_value(&mut self.stats_by_post, true, "Публикации");
@@ -1796,6 +1804,77 @@ impl Hub {
             ui.add(egui::Image::new(texture).fit_to_exact_size(size * scale));
             if ui.button("Закрыть снимок").clicked() {
                 self.stats_evidence = None;
+            }
+        }
+    }
+
+    fn content_summary(&mut self, ui: &mut egui::Ui) {
+        let focused = self
+            .rows
+            .get(self.focus)
+            .and_then(|row| row.identity.clone());
+        if focused.is_some() {
+            ui.checkbox(&mut self.content_all_phones, "Все телефоны");
+        }
+        let phone = if self.content_all_phones {
+            None
+        } else {
+            focused
+        };
+        let days = self.stats_days;
+        if self.content_view.as_ref().is_none_or(|view| {
+            view.phone != phone
+                || view.days != days
+                || view.updated.elapsed() >= Duration::from_secs(3)
+        }) {
+            let since = jobs::now().saturating_sub(days * 86400);
+            let summary = crate::content::Store::profile()
+                .and_then(|store| store.summary(phone.as_deref(), since))
+                .map_err(|error| error.to_string());
+            self.content_view = Some(ContentView {
+                phone,
+                days,
+                updated: Instant::now(),
+                summary,
+            });
+        }
+        match &self.content_view.as_ref().unwrap().summary {
+            Ok(report) => {
+                ui.label(format!(
+                    "За {days} дн. · разобрано {} · ожидают {}",
+                    report.complete, report.pending
+                ));
+                if let Some(problem) = &report.problem {
+                    ui.label(RichText::new(problem).color(MUTED));
+                }
+                if !report.categories.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        for (category, count) in &report.categories {
+                            ui.label(format!("{category} · {count}"));
+                        }
+                    });
+                }
+                for clip in &report.recent {
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(clip.platform.title());
+                        ui.label(self.alias_for(&clip.phone, "Телефон"));
+                        ui.label(jobs::display_time(clip.at));
+                        ui.label(RichText::new(&clip.result.topic).strong());
+                        if let Some(true) = clip.result.sponsored {
+                            ui.label("Реклама");
+                        }
+                        if !clip.result.language.is_empty() {
+                            ui.label(&clip.result.language);
+                        }
+                    });
+                    if !clip.result.onscreen.is_empty() {
+                        ui.label(RichText::new(&clip.result.onscreen).color(MUTED));
+                    }
+                }
+            }
+            Err(error) => {
+                ui.label(format!("Разбор ленты недоступен · {error}"));
             }
         }
     }
@@ -2565,11 +2644,16 @@ impl Hub {
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.feed_open_app, "Открыть приложение и вкладку");
                 ui.checkbox(&mut self.feed_recover, "Восстанавливать ленту");
-                let analysis_ready = self.vision.read().is_ok_and(|value| value.is_some());
-                ui.add_enabled(
-                    analysis_ready || self.feed_vision,
-                    egui::Checkbox::new(&mut self.feed_vision, "Оценивать кадры моделью"),
-                );
+                let mut mode = if self.feed_background { 2 } else { usize::from(self.feed_vision) };
+                egui::ComboBox::from_id_salt("feed-frame-analysis")
+                    .selected_text(["Разбор выключен", "Оценивать сразу", "Разбирать в фоне"][mode])
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut mode, 0, "Разбор выключен");
+                        ui.selectable_value(&mut mode, 1, "Оценивать сразу");
+                        ui.selectable_value(&mut mode, 2, "Разбирать в фоне");
+                    }).response.on_hover_text("Фоновый разбор сохраняет кадры на ПК и отправляет их после включения анализа.");
+                self.feed_vision = mode == 1;
+                self.feed_background = mode == 2;
                 ui.checkbox(&mut self.feed_lock_after, "Заблокировать после завершения");
             });
         });
@@ -2632,6 +2716,10 @@ impl Hub {
                     if report.vision_checks + report.vision_misses + report.vision_vetoes > 0 {
                         ui.label(format!("Модель • оценок {} · без ответа {} · остановок {}",
                             report.vision_checks, report.vision_misses, report.vision_vetoes));
+                    }
+                    if report.background_frames + report.background_misses > 0 {
+                        ui.label(format!("Фоновый разбор · кадров {} · пропущено {}",
+                            report.background_frames, report.background_misses));
                     }
                     if report.recovery_attempts > 0 {
                         ui.label(format!("Возвраты {} из {}", report.recoveries, report.recovery_attempts));
@@ -2773,7 +2861,7 @@ impl Hub {
         });
         ui.label(
             RichText::new(
-                "Проверка DeepSeek использует тестовое изображение. Снимки телефона отправляются только по кнопке или в сессиях со включённым анализом.",
+                "Проверка DeepSeek использует тестовое изображение. При включённом анализе PhoneHub отправляет кадры из настроенных сессий и накопленные кадры фонового разбора.",
             )
             .color(MUTED),
         );

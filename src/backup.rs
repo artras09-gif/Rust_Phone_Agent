@@ -20,6 +20,8 @@ pub struct Data {
     telegram_bots: BTreeMap<String, bot::Settings>,
     #[serde(default)]
     inboxes: BTreeMap<String, inbox::State>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    content: Vec<crate::content::Analyzed>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -381,6 +383,7 @@ pub fn create(parent: &Path, profile: &Path, mut data: Data) -> io::Result<Resul
         return Err(invalid("Укажите полный путь к каталогу для копии"));
     }
     data.inboxes = load_inboxes(profile)?;
+    data.content = crate::content::export(profile)?;
     let stage = Stage::new(parent)?;
     let mut writer = Writer {
         root: &stage.path,
@@ -596,6 +599,7 @@ pub fn restore(parent: &Path, base: &Path) -> io::Result<(Profile, ResultInfo)> 
     };
     prefs::write_at(&stage.path.join("preferences.json"), &data.preferences)?;
     prefs::write_at(&stage.path.join("jobs.json"), &data.jobs)?;
+    crate::content::restore(&stage.path, &data.content)?;
     prefs::write_at(&stage.path.join("calendar.json"), &data.calendar)?;
     prefs::write_at(&stage.path.join("links.json"), &data.links)?;
     prefs::write_at(&stage.path.join("telegram-settings.json"), &data.telegram)?;

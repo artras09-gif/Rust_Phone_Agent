@@ -704,6 +704,31 @@ impl Link {
         }
     }
 
+    fn record_feed_frame(
+        &self,
+        config: &crate::feed::Config,
+        phone: &str,
+        caption: &str,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<bool> {
+        let current_caption =
+            || crate::feed::frame_context(config.platform, |cmd| self.read_tree_command(cmd));
+        if cancelled() || current_caption()?.as_deref() != Some(caption) {
+            return Ok(false);
+        }
+        let mut frame = Vec::new();
+        self.request("shot", &mut frame)?;
+        if cancelled() || current_caption()?.as_deref() != Some(caption) {
+            return Ok(false);
+        }
+        let jpeg = crate::api::compact_jpeg(&frame)?;
+        if cancelled() {
+            return Ok(false);
+        }
+        crate::content::Store::profile()?.enqueue(phone, config.platform, caption, &jpeg)?;
+        Ok(true)
+    }
+
     fn run_job(
         &self,
         request: &crate::jobs::Run,
@@ -775,6 +800,7 @@ impl Link {
                 &request.feed_history,
                 capabilities.feed_guard,
                 |config, caption| self.review_feed_frame(config, caption, vision, &cancelled),
+                |config, caption| self.record_feed_frame(config, &task.phone, caption, &cancelled),
             );
             let outcome = report.outcome.clone();
             let success = outcome == "Завершено";
