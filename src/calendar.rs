@@ -351,6 +351,9 @@ pub fn parse_minutes(value: &serde_json::Value) -> Result<(f64, f64), String> {
     Ok((low, high))
 }
 
+/// Характеры телефонов: телефон → склонность к длительности сессий.
+pub type Biases = std::collections::BTreeMap<String, crate::personality::SessionBias>;
+
 struct PlanEntry<'a> {
     index: usize,
     start: u32,
@@ -359,6 +362,35 @@ struct PlanEntry<'a> {
     high: f64,
     id: u64,
     name: &'a str,
+    bias: crate::personality::SessionBias,
+}
+
+/// Длительность сессии: усечённая экспонента внутри диапазона правила.
+/// Среднее задаёт характер телефона, в выходные сессии длиннее.
+fn session_seconds(
+    rng: &mut Rng,
+    low: f64,
+    high: f64,
+    bias: crate::personality::SessionBias,
+    weekend: bool,
+) -> f64 {
+    if !low.is_finite() || !high.is_finite() || low <= 0.0 || high <= low {
+        return low.max(0.0);
+    }
+    let mut mean = low + (high - low) * bias.share();
+    if weekend {
+        mean *= 1.25;
+    }
+    let mean = mean.clamp(low, high);
+    let a = (-low / mean).exp();
+    let b = (-high / mean).exp();
+    let u = rng.unit();
+    let value = -mean * (a - u * (a - b)).ln();
+    if value.is_finite() {
+        value.clamp(low, high)
+    } else {
+        mean
+    }
 }
 
 struct RawSlot {
@@ -441,7 +473,7 @@ fn interleave_parts(parts: Vec<(usize, f64)>, rng: &mut Rng) -> Vec<(usize, f64)
     order
 }
 
-fn mix_group(entries: &[&PlanEntry<'_>], rng: &mut Rng) -> Vec<RawSlot> {
+fn mix_group(entries: &[&PlanEntry<'_>], rng: &mut Rng, weekend: bool) -> Vec<RawSlot> {
     let first = entries.iter().map(|entry| entry.start).min().unwrap_or(0);
     let last_end = entries
         .iter()
@@ -451,7 +483,12 @@ fn mix_group(entries: &[&PlanEntry<'_>], rng: &mut Rng) -> Vec<RawSlot> {
     let span_sec = f64::from(last_end.saturating_sub(first)) * 60.0;
     let mut want: Vec<(usize, f64)> = entries
         .iter()
-        .map(|entry| (entry.index, rng.range(entry.low, entry.high)))
+        .map(|entry| {
+            (
+                entry.index,
+                session_seconds(rng, entry.low, entry.high, entry.bias, weekend),
+            )
+        })
         .collect();
     let total: f64 = want.iter().map(|(_, seconds)| *seconds).sum();
     if span_sec > 0.0 && total > span_sec {
@@ -525,15 +562,31 @@ fn day_seed(day: NaiveDate) -> u64 {
 }
 
 pub fn day_plan(day: NaiveDate, rules: &[PlanRule]) -> Vec<PlannedSlot> {
-    let mut rng = Rng::new(day_seed(day));
-    plan_for_date(day, rules, &mut rng)
+    day_plan_with(day, rules, &Biases::new())
 }
 
+/// План дня с учётом характеров телефонов.
+pub fn day_plan_with(day: NaiveDate, rules: &[PlanRule], biases: &Biases) -> Vec<PlannedSlot> {
+    let mut rng = Rng::new(day_seed(day));
+    plan_for_date_with(day, rules, &mut rng, biases)
+}
+
+#[allow(dead_code)]
 pub fn plan_for_date(
     day: NaiveDate,
     rules: &[PlanRule],
     rng: &mut Rng,
 ) -> Vec<PlannedSlot> {
+    plan_for_date_with(day, rules, rng, &Biases::new())
+}
+
+pub fn plan_for_date_with(
+    day: NaiveDate,
+    rules: &[PlanRule],
+    rng: &mut Rng,
+    biases: &Biases,
+) -> Vec<PlannedSlot> {
+    let weekend = matches!(day.weekday(), Weekday::Sat | Weekday::Sun);
     let mut entries: Vec<PlanEntry<'_>> = Vec::new();
     for (index, rule) in rules.iter().enumerate() {
         if !rule.enabled || !active_on(&rule.days, day.weekday()) {
@@ -545,6 +598,7 @@ pub fn plan_for_date(
         let Some((low, high)) = rule.duration_seconds() else {
             continue;
         };
+        let phone = rule.template.as_ref().map(|job| job.phone.as_str());
         entries.push(PlanEntry {
             index,
             start,
@@ -553,6 +607,10 @@ pub fn plan_for_date(
             high,
             id: rule.id,
             name: &rule.name,
+            bias: phone
+                .and_then(|phone| biases.get(phone))
+                .copied()
+                .unwrap_or(crate::personality::SessionBias::Medium),
         });
     }
     entries.sort_by_key(|entry| entry.start);
@@ -570,11 +628,11 @@ pub fn plan_for_date(
     let mut raw: Vec<RawSlot> = Vec::new();
     for (group, _) in groups {
         if group.len() > 1 {
-            raw.extend(mix_group(&group, rng));
+            raw.extend(mix_group(&group, rng, weekend));
             continue;
         }
         let entry = group[0];
-        let duration = rng.range(entry.low, entry.high);
+        let duration = session_seconds(rng, entry.low, entry.high, entry.bias, weekend);
         let span_sec = f64::from(entry.span) * 60.0;
         let room = (span_sec - (duration + PLAN_OVERHEAD_SECONDS as f64)).max(0.0);
         let offset = (f64::from(entry.start) * 60.0 + rng.range(0.0, room)) % 86400.0;
@@ -611,6 +669,16 @@ pub fn queue_due_plan(
     timestamp: u64,
     routes: &std::collections::BTreeMap<crate::posting::Platform, String>,
 ) -> usize {
+    queue_due_plan_with(plan, jobs, timestamp, routes, &Biases::new())
+}
+
+pub fn queue_due_plan_with(
+    plan: &[PlanRule],
+    jobs: &mut Vec<Job>,
+    timestamp: u64,
+    routes: &std::collections::BTreeMap<crate::posting::Platform, String>,
+    biases: &Biases,
+) -> usize {
     let Some(local) = Utc
         .timestamp_opt(i64::try_from(timestamp).unwrap_or(i64::MAX), 0)
         .single()
@@ -618,7 +686,7 @@ pub fn queue_due_plan(
     else {
         return 0;
     };
-    let slots = day_plan(local.date_naive(), plan);
+    let slots = day_plan_with(local.date_naive(), plan, biases);
     let mut count = 0;
     for slot in slots {
         let Some(rule) = plan.get(slot.rule_index) else {
@@ -781,6 +849,37 @@ mod tests {
         assert_eq!(queue_due(&[current], &mut queue, timestamp, &invalid), 1);
         assert!(queue[1].status == Status::Failed);
         assert!(queue[1].result.is_some());
+    }
+
+    #[test]
+    fn session_seconds_stay_in_range_and_follow_bias_and_weekend() {
+        use crate::personality::SessionBias;
+        let (low, high) = (20.0 * 60.0, 40.0 * 60.0);
+        let average = |bias: SessionBias, weekend: bool| {
+            let mut rng = Rng::new(77);
+            let mut sum = 0.0;
+            for _ in 0..400 {
+                let value = session_seconds(&mut rng, low, high, bias, weekend);
+                assert!(value >= low && value <= high);
+                sum += value;
+            }
+            sum / 400.0
+        };
+        let short = average(SessionBias::Short, false);
+        let medium = average(SessionBias::Medium, false);
+        let long = average(SessionBias::Long, false);
+        assert!(short < medium && medium < long);
+        assert!(average(SessionBias::Medium, true) > medium);
+    }
+
+    #[test]
+    fn day_plan_without_profiles_matches_day_plan_with_profiles() {
+        let rules = vec![PlanRule::default()];
+        let day = NaiveDate::from_ymd_opt(2026, 3, 4).unwrap();
+        assert_eq!(
+            day_plan(day, &rules),
+            day_plan_with(day, &rules, &Biases::new())
+        );
     }
 
     #[test]

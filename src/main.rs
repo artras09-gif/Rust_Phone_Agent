@@ -21,6 +21,7 @@ mod mdm;
 mod mdm_ui;
 mod media;
 mod network;
+mod personality;
 mod posting;
 mod postspec;
 mod prefs;
@@ -1471,13 +1472,23 @@ impl Hub {
                     .push(rule.clone());
             }
         }
+        let store = crate::personality::Store::profile().ok();
+        let mut biases: calendar::Biases = calendar::Biases::new();
+        if let Some(store) = &store {
+            for phone in by_phone.keys() {
+                if let Ok(profile) = store.load_or_create(phone) {
+                    biases.insert(phone.clone(), profile.session_bias);
+                }
+            }
+        }
         let mut total = 0;
         for (_, rules) in by_phone {
-            total += calendar::queue_due_plan(
+            total += calendar::queue_due_plan_with(
                 &rules,
                 &mut self.jobs,
                 now,
                 &self.preferences.routes,
+                &biases,
             );
         }
         total

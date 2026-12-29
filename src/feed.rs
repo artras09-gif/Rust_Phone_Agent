@@ -142,6 +142,13 @@ pub struct Behavior {
     pub watch_excluded: [u64; 2],
     pub watch_other: [u64; 2],
     pub watch_unknown: [u64; 2],
+    pub likes_per_session: [u32; 2],
+    pub like_min_watch_sec: f64,
+    pub read_pause_mu_sec: f64,
+    pub read_pause_sigma: f64,
+    pub read_pause_min_sec: f64,
+    pub read_pause_max_sec: f64,
+    pub thumb_offset: f64,
 }
 
 impl Default for Behavior {
@@ -167,6 +174,13 @@ impl Default for Behavior {
             watch_excluded: [1, 3],
             watch_other: [4, 7],
             watch_unknown: [8, 12],
+            likes_per_session: [2, 4],
+            like_min_watch_sec: 10.0,
+            read_pause_mu_sec: 5.0,
+            read_pause_sigma: 0.45,
+            read_pause_min_sec: 1.5,
+            read_pause_max_sec: 15.0,
+            thumb_offset: 0.0,
         }
     }
 }
@@ -1086,8 +1100,38 @@ fn like_probability(classification: &Classification, verdict: Verdict, behavior:
     }
 }
 
-fn like_point(rng: &mut Rng) -> (u32, u32) {
-    let x = rng.draw(0.18, 0.74, 24, |rng| rng.normal(0.47, 0.09));
+/// Пауза «прочтения» на экране чтения: логнормальное распределение,
+/// ограниченное сверху и снизу, чтобы сессия не замирала и не летела.
+fn read_pause(rng: &mut Rng, behavior: &Behavior) -> f64 {
+    if behavior.read_pause_mu_sec <= 0.0 || behavior.read_pause_max_sec <= 0.0 {
+        return 0.0;
+    }
+    let mu = behavior.read_pause_mu_sec.max(0.5).ln();
+    let sigma = behavior.read_pause_sigma.clamp(0.05, 1.5);
+    let lo = behavior.read_pause_min_sec.max(0.0);
+    let hi = behavior.read_pause_max_sec.max(lo);
+    rng.draw(lo, hi, 12, |rng| rng.lognormal(mu, sigma))
+}
+
+/// Момент лайка внутри просмотра: бюджет сессии, запрет подряд и минимальный досмотр.
+fn planned_like(
+    rng: &mut Rng,
+    behavior: &Behavior,
+    budget: u32,
+    liked_previous: bool,
+    watch_f: f64,
+    eligible: bool,
+) -> Option<f64> {
+    let min_watch = behavior.like_min_watch_sec.max(0.0);
+    if budget == 0 || liked_previous || !eligible || watch_f < min_watch {
+        return None;
+    }
+    Some((like_moment(rng) * watch_f).max(min_watch))
+}
+
+fn like_point(rng: &mut Rng, behavior: &Behavior) -> (u32, u32) {
+    let center = (0.47 + behavior.thumb_offset).clamp(0.2, 0.75);
+    let x = rng.draw(0.18, 0.74, 24, |rng| rng.normal(center, 0.09));
     let y = rng.draw(0.30, 0.68, 24, |rng| rng.normal(0.52, 0.07));
     (
         (x * 10000.0).round().clamp(0.0, 10000.0) as u32,
@@ -1103,7 +1147,7 @@ fn like_gap_ms(rng: &mut Rng, behavior: &Behavior) -> u64 {
 }
 
 fn like_taps(rng: &mut Rng, behavior: &Behavior) -> ((u32, u32), (u32, u32), u64) {
-    let (x, y) = like_point(rng);
+    let (x, y) = like_point(rng, behavior);
     let gap = like_gap_ms(rng, behavior);
     let x2 = (f64::from(x) + rng.normal(0.0, 80.0).round()).clamp(0.0, 10000.0) as u32;
     let y2 = (f64::from(y) + rng.normal(0.0, 70.0).round()).clamp(0.0, 10000.0) as u32;
@@ -1181,8 +1225,9 @@ fn comment_selector(platform: Platform, node: &Node) -> serde_json::Value {
     selector
 }
 
-fn comment_scroll_geometry(rng: &mut Rng) -> (u32, u32, u32) {
-    let x = rng.draw(2500.0, 7500.0, 24, |rng| rng.normal(5000.0, 1000.0));
+fn comment_scroll_geometry(rng: &mut Rng, behavior: &Behavior) -> (u32, u32, u32) {
+    let center = (5000.0 + behavior.thumb_offset * 10000.0).clamp(2500.0, 7500.0);
+    let x = rng.draw(2500.0, 7500.0, 24, |rng| rng.normal(center, 1000.0));
     let y1 = rng.draw(5800.0, 8000.0, 24, |rng| rng.normal(7000.0, 500.0));
     let fraction = rng.draw(0.10, 0.38, 24, |rng| rng.lognormal(-1.5, 0.45));
     let length = (fraction * 10000.0).round().max(500.0);
@@ -1509,7 +1554,7 @@ fn maybe_comments<F: Fn() -> bool>(
         if session.elapsed() {
             break;
         }
-        let (x, y1, length) = comment_scroll_geometry(rng);
+        let (x, y1, length) = comment_scroll_geometry(rng, behavior);
         let y2 = y1.saturating_sub(length);
         let _ = send(&format!("swipe {x} {y1} {x} {y2}"));
         let [read_lo, read_hi] = behavior.comments_read_sec;
@@ -1522,6 +1567,7 @@ fn maybe_comments<F: Fn() -> bool>(
     Ok(true)
 }
 
+#[allow(dead_code)]
 pub fn run(
     config: &Config,
     stop: impl Fn() -> bool,
@@ -1533,6 +1579,29 @@ pub fn run(
     record: impl FnMut(&Config, &str) -> Result<bool, Error>,
 ) -> Report {
     let mut rng = Rng::from_entropy();
+    run_seeded(
+        config, stop, progress, send, known, guarded, judge, record, &mut rng,
+    )
+}
+
+/// Сессия с заданным сидом: одинаковый сид даёт одинаковое поведение.
+/// Без сида случайность берётся из системы, как раньше.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_seed(
+    config: &Config,
+    seed: Option<u64>,
+    stop: impl Fn() -> bool,
+    progress: impl FnMut(&Report),
+    send: impl FnMut(&str) -> Result<String, Error>,
+    known: &History,
+    guarded: bool,
+    judge: impl FnMut(&Config, &str) -> Result<Option<VisionReview>, Error>,
+    record: impl FnMut(&Config, &str) -> Result<bool, Error>,
+) -> Report {
+    let mut rng = match seed {
+        Some(seed) => Rng::new(seed),
+        None => Rng::from_entropy(),
+    };
     run_seeded(
         config, stop, progress, send, known, guarded, judge, record, &mut rng,
     )
@@ -1572,6 +1641,18 @@ fn run_seeded(
         };
         let mut mood = 1.0;
         let mut watched: u32 = 0;
+        let mut like_budget = if human {
+            let [first, second] = behavior.likes_per_session;
+            let (lo, hi) = if second < first {
+                (first, second)
+            } else {
+                (first, second)
+            };
+            rng.integer(u64::from(lo), u64::from(hi)) as u32
+        } else {
+            0
+        };
+        let mut liked_previous = false;
         let mut next_deep = if human {
             let gap = deep_watch_gap(rng, behavior.deep_watch_every, session_daypart);
             if gap == 0 {
@@ -1608,6 +1689,9 @@ fn run_seeded(
             {
                 session.pause(Duration::from_secs(2))?;
             }
+        }
+        if human {
+            session.pause_secs(read_pause(rng, behavior))?;
         }
         let mut interrupted = 0;
         while !session.elapsed() {
@@ -1658,11 +1742,15 @@ fn run_seeded(
                 let cap = behavior.deep_watch_sec.max(20) as f64;
                 watch_f = (watch_f * mood * session_daypart).clamp(0.0, cap);
                 quick_swipe = verdict == Verdict::Excluded;
-                let like_at = if rng.chance(like_probability(&detailed, verdict, behavior)) {
-                    Some(like_moment(rng) * watch_f)
-                } else {
-                    None
-                };
+                let mut liked_this = false;
+                let like_at = planned_like(
+                    rng,
+                    behavior,
+                    like_budget,
+                    liked_previous,
+                    watch_f,
+                    like_probability(&detailed, verdict, behavior) > 0.0,
+                );
                 let elapsed = analysis_start.elapsed().as_secs_f64();
                 let mut remaining = (watch_f - elapsed).max(0.0);
                 if let Some(at) = like_at {
@@ -1675,10 +1763,13 @@ fn run_seeded(
                         remaining -= until_like;
                         if like_current(&session, behavior, rng, &mut send)? {
                             report.likes += 1;
+                            like_budget = like_budget.saturating_sub(1);
+                            liked_this = true;
                         }
                     }
                 }
                 session.pause_secs(remaining)?;
+                liked_previous = liked_this;
             } else {
                 let seconds = legacy_watch_seconds(verdict);
                 session.pause(Duration::from_secs(seconds).saturating_sub(analysis_start.elapsed()))?;
@@ -1696,6 +1787,7 @@ fn run_seeded(
                     report.comments += 1;
                 }
                 last_comments_at = Instant::now();
+                session.pause_secs(read_pause(rng, behavior))?;
                 if session.elapsed() {
                     break;
                 }
@@ -2410,6 +2502,8 @@ mod tests {
         behavior.watch_unknown = [0, 0];
         behavior.watch_excluded = [0, 0];
         behavior.like_second_tap_ms = [70, 70];
+        behavior.like_min_watch_sec = 0.0;
+        behavior.read_pause_mu_sec = 0.0;
         behavior.swipe_pause_sec = [0.0, 0.0];
         behavior.quick_pause_sec = [0.0, 0.0];
         let config = Config {
@@ -2450,6 +2544,32 @@ mod tests {
     }
 
     #[test]
+    fn likes_respect_budget_spacing_and_minimum_watch() {
+        let behavior = Behavior::human();
+        let mut rng = Rng::new(9);
+        assert!(planned_like(&mut rng, &behavior, 0, false, 30.0, true).is_none());
+        assert!(planned_like(&mut rng, &behavior, 2, true, 30.0, true).is_none());
+        assert!(planned_like(&mut rng, &behavior, 2, false, 9.0, true).is_none());
+        assert!(planned_like(&mut rng, &behavior, 2, false, 30.0, false).is_none());
+        let at = planned_like(&mut rng, &behavior, 2, false, 30.0, true).unwrap();
+        assert!(at >= behavior.like_min_watch_sec);
+        assert!(at <= 30.0);
+    }
+
+    #[test]
+    fn read_pause_stays_inside_bounds_and_can_be_disabled() {
+        let mut behavior = Behavior::human();
+        let mut rng = Rng::new(4);
+        for _ in 0..200 {
+            let pause = read_pause(&mut rng, &behavior);
+            assert!(pause >= behavior.read_pause_min_sec);
+            assert!(pause <= behavior.read_pause_max_sec);
+        }
+        behavior.read_pause_mu_sec = 0.0;
+        assert_eq!(read_pause(&mut rng, &behavior), 0.0);
+    }
+
+    #[test]
     fn human_deep_watch_is_scheduled_by_interval() {
         use std::cell::Cell;
         let stop = Cell::new(false);
@@ -2461,6 +2581,7 @@ mod tests {
         behavior.deep_watch_every = [1, 1];
         behavior.deep_watch_sec = 0;
         behavior.watch_relevant = [0, 0];
+        behavior.read_pause_mu_sec = 0.0;
         behavior.swipe_pause_sec = [0.0, 0.0];
         let config = Config {
             preferences: Interests {
