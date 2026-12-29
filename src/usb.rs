@@ -667,7 +667,7 @@ impl Link {
         if cancelled() || current_caption()?.as_deref() != Some(caption) {
             return Ok(None);
         }
-        let Some(request) = client.wait_for_frame(Duration::from_secs(2), cancelled) else {
+        let Some(request) = client.wait_for_frame(client.queue_wait(), cancelled) else {
             return Ok(None);
         };
         if current_caption()?.as_deref() != Some(caption) {
@@ -754,25 +754,43 @@ impl Link {
                 "{} • Сбор статистики",
                 config.platform.detail().0
             )));
-            let snapshot = crate::analytics::collect(
-                config,
-                &cancelled,
-                |cmd| {
-                    if cmd == "tree" {
-                        let mut bytes = Vec::new();
-                        self.request(cmd, &mut bytes)?;
-                        Ok(String::from_utf8(bytes)?)
-                    } else {
-                        self.command(cmd)
-                    }
-                },
-                || {
-                    let mut jpeg = Vec::new();
-                    self.request("shot", &mut jpeg)?;
-                    Ok(jpeg)
-                },
-                |jpeg| crate::analytics::save_shot(&task.phone, config.platform, jpeg),
-            )?;
+            let send = |cmd: &str| -> Result<String> {
+                if cmd == "tree" {
+                    let mut bytes = Vec::new();
+                    self.request(cmd, &mut bytes)?;
+                    Ok(String::from_utf8(bytes)?)
+                } else {
+                    Ok(self.command(cmd)?)
+                }
+            };
+            let shot = || -> Result<Vec<u8>> {
+                let mut jpeg = Vec::new();
+                self.request("shot", &mut jpeg)?;
+                Ok(jpeg)
+            };
+            let destination =
+                |jpeg: &[u8]| -> Result<std::path::PathBuf> {
+                    Ok(crate::analytics::save_shot(
+                        &task.phone,
+                        config.platform,
+                        jpeg,
+                    )?)
+                };
+            let snapshot = match config
+                .period
+                .as_deref()
+                .and_then(crate::analytics::StatsPeriod::parse)
+            {
+                Some(period) => crate::analytics::collect_period(
+                    config,
+                    period,
+                    &cancelled,
+                    send,
+                    shot,
+                    destination,
+                )?,
+                None => crate::analytics::collect(config, &cancelled, send, shot, destination)?,
+            };
             let shown = snapshot.count();
             let _ = tx.send(Event::Analytics(job_id, snapshot));
             return Ok(format!(

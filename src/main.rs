@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod analytics;
 mod api;
+mod autostart;
 mod backup;
 mod bot;
 mod bot_fleet;
@@ -238,6 +239,7 @@ struct Hub {
     stats_posts: std::collections::BTreeMap<posting::Platform, String>,
     stats_accounts: std::collections::BTreeMap<posting::Platform, String>,
     stats_days: u64,
+    stats_period: String,
     stats_export: String,
     stats_evidence: Option<(egui::TextureHandle, std::path::PathBuf)>,
     library: Vec<library::Link>,
@@ -278,6 +280,8 @@ struct Hub {
     api_key: String,
     api_result: String,
     api_receiver: Option<Receiver<Result<String, String>>>,
+    api_models: Vec<String>,
+    api_models_receiver: Option<Receiver<Result<Vec<String>, String>>>,
     inboxes: std::collections::BTreeMap<String, bot_fleet::Session>,
     bot_book: Option<bot_fleet::Book>,
     inbox_selected: Option<String>,
@@ -295,6 +299,9 @@ struct Hub {
     inbox_origin: Option<bot_fleet::Origin>,
     inbox_config: bot::Settings,
     inbox_status: String,
+    summary_period: u8,
+    summary_shown: Option<bot::daystats::Period>,
+    summary_text: String,
     page: Page,
     profile_current: String,
     profile_next: String,
@@ -314,6 +321,12 @@ struct Hub {
     plan_days: [bool; 7],
     plan_time: String,
     plan_name: String,
+    session_name: String,
+    session_window: String,
+    session_minutes: String,
+    session_days: String,
+    session_notice: String,
+    plan_rules: Vec<calendar::PlanRule>,
     last_plan_check: Option<Instant>,
     path: String,
     notice: String,
@@ -339,6 +352,10 @@ struct Hub {
     repeat_minutes: u32,
     log: std::collections::VecDeque<String>,
     log_filter: String,
+    fleet_log_key: String,
+    autostart_on: bool,
+    autostart_check: Option<Instant>,
+    autostart_notice: String,
     auto_connect: bool,
 }
 impl Hub {
@@ -1275,6 +1292,10 @@ impl Hub {
     }
 
     fn analytics_templates(&self, at: u64) -> Result<Vec<Job>, String> {
+        let period = self.stats_period.trim();
+        if !period.is_empty() && analytics::StatsPeriod::parse(period).is_none() {
+            return Err("Период снятия: вчера, неделя, месяц, год или дата ДД.ММ.ГГГГ".into());
+        }
         let mut jobs = Vec::new();
         for row in self
             .rows
@@ -1349,6 +1370,7 @@ impl Hub {
                             open_dashboard: self.stats_open,
                             expected_account: expected_account.clone(),
                             expected_post,
+                            period: (!period.is_empty()).then(|| period.to_owned()),
                         }),
                         snapshot: None,
                     });
@@ -1428,6 +1450,123 @@ impl Hub {
             return Err("Выберите хотя бы одну площадку для проверки".into());
         }
         Ok(tasks)
+    }
+
+    /// План сессий считается отдельно для каждого телефона: свои окна,
+    /// своё чередование и свои задания.
+    fn queue_session_plan(&mut self, now: u64) -> usize {
+        if self.plan_rules.is_empty() {
+            return 0;
+        }
+        let mut by_phone: std::collections::BTreeMap<String, Vec<calendar::PlanRule>> =
+            std::collections::BTreeMap::new();
+        for rule in &self.plan_rules {
+            if let Some(template) = &rule.template {
+                by_phone
+                    .entry(template.phone.clone())
+                    .or_default()
+                    .push(rule.clone());
+            }
+        }
+        let mut total = 0;
+        for (_, rules) in by_phone {
+            total += calendar::queue_due_plan(
+                &rules,
+                &mut self.jobs,
+                now,
+                &self.preferences.routes,
+            );
+        }
+        total
+    }
+
+    fn add_session_plan(&mut self) {
+        let result = (|| -> Result<(), String> {
+            let name = self.session_name.trim().to_owned();
+            if name.is_empty() {
+                return Err("Укажите название плана".into());
+            }
+            let window = self.session_window.trim().to_owned();
+            calendar::parse_window(&window)?;
+            let (low, high) = calendar::parse_minutes(&serde_json::Value::String(
+                self.session_minutes.trim().to_owned(),
+            ))?;
+            let days = calendar::parse_days(&self.session_days)?;
+            let targets = self
+                .rows
+                .iter()
+                .filter(|row| row.selected && row.ready && row.capabilities.feed)
+                .filter_map(|row| row.identity.clone().map(|phone| (phone, row.model.clone())))
+                .collect::<Vec<_>>();
+            if targets.is_empty() {
+                return Err("Отметьте подключённый телефон с поддержкой ленты".into());
+            }
+            let base = self
+                .plan_rules
+                .iter()
+                .map(|rule| rule.id)
+                .max()
+                .unwrap_or(jobs::now())
+                + 1;
+            let created = jobs::now();
+            for (offset, (phone, model)) in targets.into_iter().enumerate() {
+                self.plan_rules.push(calendar::PlanRule {
+                    id: base + offset as u64,
+                    name: name.clone(),
+                    days,
+                    window: window.clone(),
+                    minutes_min: low,
+                    minutes_max: high,
+                    enabled: true,
+                    created,
+                    template: Some(Job {
+                        phone: phone.clone(),
+                        model,
+                        path: String::new(),
+                        at: 0,
+                        status: Status::Waiting,
+                        scenario: None,
+                        caption: String::new(),
+                        repeat_minutes: 0,
+                        rule_id: None,
+                        feed: Some(feed::Config {
+                            platform: self.feed_platform,
+                            minutes: 1,
+                            preferences: self
+                                .preferences
+                                .interests
+                                .get(&phone)
+                                .cloned()
+                                .unwrap_or_default(),
+                            lock_after: self.feed_lock_after,
+                            open_app: self.feed_open_app,
+                            recover: self.feed_recover,
+                            vision: self.feed_vision,
+                            background: self.feed_background,
+                        }),
+                        feed_report: None,
+                        publication: None,
+                        result: None,
+                        analytics: None,
+                        snapshot: None,
+                    }),
+                });
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.session_notice = "План добавлен".into();
+                self.save_session_plan();
+            }
+            Err(text) => self.session_notice = text,
+        }
+    }
+
+    fn save_session_plan(&mut self) {
+        if let Err(error) = calendar::plan_save(&self.plan_rules) {
+            self.session_notice = format!("План не сохранён • {error}");
+        }
     }
 
     fn add_calendar_rules(&mut self) {
@@ -1671,21 +1810,34 @@ impl Hub {
             if session.writer().is_none() {
                 break;
             }
-            let digest_mode = match command {
-                bot::Command::Links => Some(digest::Mode::CommandNew),
-                bot::Command::LinkHistory(limit) => Some(digest::Mode::History(limit)),
-                _ => None,
-            };
-            let text = if let Some(mode) = digest_mode {
-                let library = self.library_available.then_some(self.library.as_slice());
-                if session.queue_digest(mode, thread, library) {
-                    continue;
+            let text = match command {
+                bot::Command::Links | bot::Command::LinkHistory(_) => {
+                    let mode = match command {
+                        bot::Command::LinkHistory(limit) => digest::Mode::History(limit),
+                        _ => digest::Mode::CommandNew,
+                    };
+                    let library = self.library_available.then_some(self.library.as_slice());
+                    if session.queue_digest(mode, thread, library) {
+                        continue;
+                    }
+                    "Подборка недоступна или уже готовится".to_owned()
                 }
-                "Подборка недоступна или уже готовится".into()
-            } else {
-                self.bot_reply(&session.settings, command)
+                bot::Command::StatsSchedule(argument) => {
+                    self.apply_stats_schedule(id, session, argument)
+                }
+                bot::Command::Here(role) => {
+                    self.apply_topic_command(id, session, thread, role, true)
+                }
+                bot::Command::Everywhere(role) => {
+                    self.apply_topic_command(id, session, thread, role, false)
+                }
+                other => self.bot_reply(&session.settings, other),
             };
-            session.send(bot::Outbound::Reply(bot::Reply { text, thread }));
+            session.send(bot::Outbound::Reply(bot::Reply {
+                text,
+                thread,
+                buttons: Vec::new(),
+            }));
         }
         for draft in posts {
             if session.writer().is_none() {
@@ -1697,6 +1849,163 @@ impl Hub {
         self.notify_bot(session);
         session.archive_ready(id, &self.jobs);
         session.schedule_digest(self.library_available.then_some(self.library.as_slice()));
+        self.deliver_daystats(session);
+    }
+
+    /// Ежедневный итог дня: отправляет один раз в настроенный час.
+    fn deliver_daystats(&mut self, session: &mut bot_fleet::Session) {
+        if session.writer().is_none()
+            || session
+                .daystats_check
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+        {
+            return;
+        }
+        session.daystats_check = Some(Instant::now());
+        let settings = session.settings.daystats.clone();
+        if session.daystats_slot.is_none() {
+            // Слоты прошлых дней не досылаются: открыли программу утром —
+            // вчерашний итог уже не новость.
+            let (start, _) = bot::daystats::Period::Day.bounds(jobs::now());
+            session.daystats_slot = start
+                .checked_sub(1)
+                .and_then(|edge| bot::daystats::latest_slot(edge, &settings.hour));
+        }
+        let phone = session.settings.phone.clone();
+        let thread = session
+            .settings
+            .notices_topic
+            .or(session.settings.commands_topic);
+        let mut slot = session.daystats_slot.take();
+        let result = bot::daystats::deliver_due_telegram(
+            &settings,
+            jobs::now(),
+            &mut slot,
+            phone.as_deref(),
+            |text| {
+                if session.send(bot::Outbound::Reply(bot::Reply {
+                text,
+                thread,
+                buttons: Vec::new(),
+            })) {
+                    Ok(())
+                } else {
+                    Err(bot::SendError::Unconfirmed)
+                }
+            },
+        );
+        session.daystats_slot = slot;
+        if result.is_err() {
+            self.notice = "Итог дня не отправлен — Telegram не подтвердил сообщение".into();
+        }
+    }
+
+    /// Команды «/here» и «/everywhere»: привязка дел бота к темам Telegram.
+    fn apply_topic_command(
+        &mut self,
+        id: &str,
+        session: &mut bot_fleet::Session,
+        thread: Option<i64>,
+        role: Option<bot::Role>,
+        here: bool,
+    ) -> String {
+        let mut settings = session.settings.clone();
+        let roles = match role {
+            Some(role) => vec![role],
+            None => vec![
+                bot::Role::Video,
+                bot::Role::Links,
+                bot::Role::Commands,
+                bot::Role::Stats,
+            ],
+        };
+        let target = here.then_some(thread).flatten();
+        for role in &roles {
+            match role {
+                bot::Role::Video => settings.video_topic = target,
+                bot::Role::Links => {
+                    settings.links_topic = target;
+                    settings.digest.topic = target;
+                }
+                bot::Role::Commands => settings.commands_topic = target,
+                bot::Role::Stats => settings.notices_topic = target,
+                bot::Role::Stock => settings.stock_topic = target,
+                bot::Role::Archive => settings.archive_topic = target,
+            }
+        }
+        if let Err(error) = settings.validate() {
+            return format!("Не удалось перенастроить темы • {error}");
+        }
+        let Some(mut book) = self.bot_book.clone() else {
+            return "Привязки Telegram недоступны — темы не сохранены".into();
+        };
+        let Some(binding) = book.0.get_mut(id) else {
+            return "Привязка не найдена — темы не сохранены".into();
+        };
+        binding.settings = settings.clone();
+        if let Err(error) = book.save() {
+            return format!("Темы не сохранены • {error}");
+        }
+        self.bot_book = Some(book);
+        session.settings = settings.clone();
+        if self.inbox_selected.as_deref() == Some(id) {
+            self.set_bot_data(settings);
+        }
+        if !here {
+            return match role {
+                Some(role) => format!("Готово: {} — во всех темах", role.title()),
+                None => "Готово: бот снова работает во всех темах".into(),
+            };
+        }
+        let place = match thread {
+            Some(topic) => format!("в теме {topic}"),
+            None => "во всём чате".to_owned(),
+        };
+        match role {
+            Some(role) => format!(
+                "Готово: {} — {place}. В других темах бот этим не занимается. Вернуть как было — /everywhere {}",
+                role.title(),
+                role.title()
+            ),
+            None => format!(
+                "Готово: видео, ссылки, команды и статистика — {place}. В других темах бот молчит. Вернуть как было — /everywhere"
+            ),
+        }
+    }
+
+    /// Команда «/stats каждый день …»: меняет расписание итога дня и сохраняет его.
+    fn apply_stats_schedule(
+        &mut self,
+        id: &str,
+        session: &mut bot_fleet::Session,
+        argument: Option<String>,
+    ) -> String {
+        let mut settings = session.settings.daystats.clone();
+        let (text, changed) = bot::daystats::apply_stats_command(
+            bot::daystats::StatsCommand::Schedule(argument),
+            &mut settings,
+            session.settings.phone.as_deref(),
+            jobs::now(),
+        );
+        if !changed {
+            return text;
+        }
+        let Some(mut book) = self.bot_book.clone() else {
+            return format!("{text}\nПривязки Telegram недоступны — настройка не сохранена");
+        };
+        let Some(binding) = book.0.get_mut(id) else {
+            return format!("{text}\nПривязка не найдена — настройка не сохранена");
+        };
+        binding.settings.daystats = settings.clone();
+        if let Err(error) = book.save() {
+            return format!("{text}\nНастройка не сохранена • {error}");
+        }
+        self.bot_book = Some(book);
+        session.settings.daystats = settings.clone();
+        if self.inbox_selected.as_deref() == Some(id) {
+            self.inbox_config.daystats = settings;
+        }
+        text
     }
 
     fn set_bot_data(&mut self, settings: bot::Settings) {
@@ -1749,7 +2058,7 @@ impl Hub {
             return "В настройках PhoneHub не привязан телефон".into();
         };
         match command{
-            Command::Help=>"/post — ответьте на видео для черновика публикации. /status — телефон, /queue — задания, /stats — последние замеры, /links — новые ссылки, /links 20 — последние 20, /stop и /resume — пауза, /cancel N — отмена ожидающего задания.".into(),
+            Command::Help=>"/post — ответьте на видео для черновика публикации. /status — телефон, /queue — задания, /stats — последние замеры, /stats неделя — замеры за период (вчера, неделя, месяц, год, дата), /stats каждый день 10:00 — ежедневный итог дня (выкл — отключить), /links — новые ссылки, /links 20 — последние 20, /here и /everywhere — темы, /retry N — повторить задание с ошибкой, /stop и /resume — пауза, /cancel N — отмена ожидающего задания.".into(),
             Command::Status=>{
                 let ready=self.rows.iter().any(|row| row.identity.as_deref()==Some(phone.as_str())&&row.ready);
                 let wait=self.jobs.iter().filter(|job|job.phone==phone&&job.status==Status::Waiting).count();
@@ -1767,16 +2076,49 @@ impl Hub {
 ")}
             }
             Command::Stats=>{
-                let mut seen=std::collections::BTreeSet::new();
-                let lines=self.jobs.iter().rev().filter(|job|job.phone==phone)
-                    .filter_map(|job|job.snapshot.as_ref()).filter(|shot|shot.post.is_none() && seen.insert(shot.platform))
-                    .map(|shot|format!("{} · {} · подписчики {} · просмотры {} · лайки {}",
-                        shot.platform.detail().0,jobs::display_time(shot.timestamp),
-                        shot.followers.map_or("—".into(),|n|n.to_string()),
-                        shot.views.map_or("—".into(),|n|n.to_string()),
-                        shot.likes.map_or("—".into(),|n|n.to_string()))).collect::<Vec<_>>();
-                if lines.is_empty(){"Замеров по этому телефону пока нет".into()}else{lines.join("
-")}
+                let records=self.jobs.iter().filter(|job|job.phone==phone)
+                    .filter_map(|job|job.snapshot.as_ref().map(|shot|(job.phone.as_str(),shot)))
+                    .collect::<Vec<_>>();
+                let text=analytics::report_text(&records,jobs::now());
+                if text.is_empty(){"Замеров по этому телефону пока нет".into()}else{text}
+            }
+            Command::StatsPeriod(argument)=>{
+                let Some(period)=analytics::StatsPeriod::parse(&argument) else{
+                    return "Период не понял: вчера, неделя, месяц, год или дата ДД.ММ.ГГГГ".into();
+                };
+                let records=self.jobs.iter().filter(|job|job.phone==phone)
+                    .filter_map(|job|job.snapshot.as_ref().map(|shot|(job.phone.as_str(),shot)))
+                    .collect::<Vec<_>>();
+                let text=analytics::period_report_text(&records,period,jobs::now());
+                if text.is_empty(){"Замеров по этому телефону пока нет".into()}else{text}
+            }
+            Command::StatsHint=>"Пока понимаю только /stats, /stats <период> (вчера, неделя, месяц, год, дата) и /stats каждый день ЧЧ:ММ (или выкл)".into(),
+            Command::StatsSchedule(_)=>"Расписание итога дня меняется командой /stats каждый день ЧЧ:ММ".into(),
+            Command::Here(_)|Command::Everywhere(_)=>"Темы меняются командами /here и /everywhere".into(),
+            Command::Retry(index)=>{
+                let Some(job)=self.jobs.get(index).filter(|job|job.phone==phone) else{
+                    return "У этого телефона нет задания с таким номером".into();
+                };
+                if job.status==Status::Uncertain{
+                    return "Это задание требует проверки на телефоне. Повторять его нельзя — сначала убедитесь, что прошлое действие не выполнилось".into();
+                }
+                if job.status!=Status::Failed{
+                    return "Повторить можно только задание, которое завершилось ошибкой".into();
+                }
+                let mut next=job.clone();
+                next.at=jobs::now();
+                next.status=Status::Waiting;
+                next.result=None;
+                next.feed_report=None;
+                next.snapshot=None;
+                let title=Self::bot_job_title(&next);
+                self.jobs.push(next);
+                if self.save_jobs(){
+                    format!("Задание #{} поставлено в очередь ещё раз · {title}",index+1)
+                }else{
+                    self.jobs.pop();
+                    "Не удалось сохранить очередь PhoneHub".into()
+                }
             }
             Command::Links | Command::LinkHistory(_) => "Подборка ссылок готовится".into(),
             Command::Stop|Command::Resume=>{
@@ -1925,6 +2267,7 @@ impl Hub {
             if session.send(bot::Outbound::Reply(bot::Reply {
                 text: message,
                 thread,
+                buttons: Vec::new(),
             })) {
                 session.sent.insert((id, at));
             }
@@ -2071,6 +2414,24 @@ impl eframe::App for Hub {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        if let Some(rx) = &self.api_models_receiver {
+            match rx.try_recv() {
+                Ok(Ok(models)) => {
+                    self.api_result = format!("Моделей с картинкой: {}", models.len());
+                    self.api_models = models;
+                    self.api_models_receiver = None;
+                }
+                Ok(Err(message)) => {
+                    self.api_result = message;
+                    self.api_models_receiver = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.api_result = "Список моделей не получен".into();
+                    self.api_models_receiver = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         self.tick_inboxes();
         let mut changed = false;
         let mut notices = Vec::new();
@@ -2169,14 +2530,14 @@ impl eframe::App for Hub {
         {
             self.last_plan_check = Some(Instant::now());
             let start = self.jobs.len();
-            if calendar::queue_due(
+            let now = jobs::now();
+            let added = calendar::queue_due(
                 &self.rules,
                 &mut self.jobs,
-                jobs::now(),
+                now,
                 &self.preferences.routes,
-            ) > 0
-                && !self.save_jobs()
-            {
+            ) + self.queue_session_plan(now);
+            if added > 0 && !self.save_jobs() {
                 self.jobs.truncate(start);
             }
         }
@@ -2323,6 +2684,10 @@ fn main() -> eframe::Result {
                     hub.calendar_available = true;
                 }
                 Err(e) => hub.notice = format!("Ошибка чтения расписания • {e}"),
+            }
+            match calendar::plan_load() {
+                Ok(rules) => hub.plan_rules = rules,
+                Err(e) => hub.notice = format!("Ошибка чтения плана сессий • {e}"),
             }
             if let Ok(entries) = journal::load() {
                 hub.log = entries;
