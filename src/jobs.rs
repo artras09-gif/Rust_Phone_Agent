@@ -45,6 +45,14 @@ pub enum Status {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Done,
+    Failed,
+    Uncertain,
+    Cancelled,
+}
+
 impl Status {
     pub fn label(self) -> &'static str {
         match self {
@@ -75,19 +83,20 @@ pub fn defer(jobs: &mut [Job], id: usize) -> bool {
     true
 }
 
-pub fn complete(jobs: &mut Vec<Job>, id: usize, success: bool, timestamp: u64) -> bool {
+pub fn complete(jobs: &mut Vec<Job>, id: usize, outcome: Outcome, timestamp: u64) -> bool {
     let Some(job) = jobs.get_mut(id) else {
         return false;
     };
     if job.status != Status::Running {
         return false;
     }
-    job.status = if success {
-        Status::Done
-    } else {
-        Status::Uncertain
+    job.status = match outcome {
+        Outcome::Done => Status::Done,
+        Outcome::Failed => Status::Failed,
+        Outcome::Uncertain => Status::Uncertain,
+        Outcome::Cancelled => Status::Cancelled,
     };
-    if success && job.repeat_minutes > 0 {
+    if outcome == Outcome::Done && job.repeat_minutes > 0 {
         let interval = u64::from(job.repeat_minutes) * 60;
         let missed = timestamp.saturating_sub(job.at) / interval;
         let mut next = job.clone();
@@ -135,8 +144,12 @@ pub fn display_time(timestamp: u64) -> String {
         .unwrap_or_default()
 }
 
-pub fn load() -> io::Result<Vec<Job>> {
-    store::load(&crate::prefs::data_path("jobs.sqlite")?)
+pub fn restore() -> io::Result<Vec<Job>> {
+    store::restore(&crate::prefs::data_path("jobs.sqlite")?)
+}
+
+pub fn snapshot() -> io::Result<Vec<Job>> {
+    store::snapshot(&crate::prefs::data_path("jobs.sqlite")?)
 }
 
 pub fn save(jobs: &[Job]) -> io::Result<()> {
@@ -173,13 +186,13 @@ mod tests {
             analytics: None,
             snapshot: None,
         }];
-        assert!(complete(&mut jobs, 0, true, 240));
+        assert!(complete(&mut jobs, 0, Outcome::Done, 240));
         assert_eq!(jobs.len(), 2);
         assert!(jobs[1].status == Status::Waiting);
         assert_eq!(jobs[1].at, 280);
-        assert!(!complete(&mut jobs, 0, true, 240));
+        assert!(!complete(&mut jobs, 0, Outcome::Done, 240));
         jobs[1].status = Status::Running;
-        assert!(complete(&mut jobs, 1, false, 281));
+        assert!(complete(&mut jobs, 1, Outcome::Uncertain, 281));
         assert!(jobs[1].status == Status::Uncertain);
         assert_eq!(jobs.len(), 2);
     }

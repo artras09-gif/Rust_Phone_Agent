@@ -1,6 +1,6 @@
 use super::super::{packet, run_worker, Event, Link, Peer, Phone, Transport, UsbProbe};
 use crate::{
-    jobs::{self, Run, Status},
+    jobs::{self, Outcome, Run, Status},
     network::{tests::Loopback, Network},
     receipts::Store,
 };
@@ -174,13 +174,13 @@ fn lost_answer(saved: bool) {
             serde_json::to_string(&request).unwrap()
         ))
         .unwrap();
-    let (id, success, detail) = next_event(&events, |event| match event {
-        Event::Job(id, success, detail) => Some((id, success, detail)),
+    let (id, outcome, detail) = next_event(&events, |event| match event {
+        Event::Job(id, outcome, detail) => Some((id, outcome, detail)),
         _ => None,
     });
     assert!(detail.contains("Проверьте телефон"), "{detail}");
-    assert!(!success);
-    assert!(jobs::complete(&mut jobs, id, success, jobs::now()));
+    assert_eq!(outcome, Outcome::Uncertain);
+    assert!(jobs::complete(&mut jobs, id, outcome, jobs::now()));
     assert!(jobs[0].status == Status::Uncertain);
     let command_id = detail
         .split_once("команда ")
@@ -263,4 +263,32 @@ fn defers_a_job_that_never_reached_either_transport() {
     assert!(jobs[0].status == Status::Waiting);
     drop(input);
     worker.join().unwrap().unwrap();
+}
+
+#[test]
+fn missing_local_file_after_read_only_checks_is_retryable() {
+    let temp = tempfile::tempdir().unwrap();
+    let (usb_out, from_host) = mpsc::channel();
+    let (to_host, usb_in) = mpsc::channel();
+    let link = Link::new(Transport::MockUsb(usb_out, usb_in));
+    let usb = thread::spawn(move || {
+        assert_eq!(command(&from_host.recv().unwrap()), "identity");
+        to_host.send(packet(b'O', PHONE.as_bytes())).unwrap();
+        assert!(from_host.recv().is_err());
+    });
+    let mut request = run_request();
+    request.job.scenario = None;
+    request.job.path = temp.path().join("missing.mp4").display().to_string();
+    let (tx, _) = mpsc::channel();
+    let vision = Default::default();
+    let (outcome, result) = link.attempt_job(&request, &tx, &vision, || false);
+    assert!(result.is_err());
+    assert_eq!(outcome, Outcome::Failed);
+    let mut jobs = vec![request.job.clone()];
+    assert!(jobs::complete(&mut jobs, request.id, outcome, jobs::now()));
+    assert!(jobs[0].status == Status::Failed);
+    let (outcome, _) = link.attempt_job(&request, &tx, &vision, || true);
+    assert_eq!(outcome, Outcome::Cancelled);
+    drop(link);
+    usb.join().unwrap();
 }

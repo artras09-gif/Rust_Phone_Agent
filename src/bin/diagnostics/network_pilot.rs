@@ -202,15 +202,15 @@ impl Pilot {
             }
         }))?;
         self.send(format!("job-json {}", serde_json::to_string(&request)?))?;
-        let (success, detail) = self.wait(
+        let (outcome, detail) = self.wait(
             "Не получен результат тестового сценария",
             READY_TIMEOUT,
             |event| match event {
-                Event::Job(reply, success, detail) if reply == id => Some((success, detail)),
+                Event::Job(reply, outcome, detail) if reply == id => Some((outcome, detail)),
                 _ => None,
             },
         )?;
-        if !success {
+        if outcome != jobs::Outcome::Done {
             return Err(detail.into());
         }
         self.send("shot")?;

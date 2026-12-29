@@ -185,7 +185,7 @@ impl Row {
                     Ok(Event::JobDeferred(id)) => {
                         changed |= jobs::defer(jobs, id);
                     }
-                    Ok(Event::Job(id, success, detail)) => {
+                    Ok(Event::Job(id, outcome, detail)) => {
                         let time = jobs::now();
                         if let Some(job) = jobs.get_mut(id) {
                             if job.status == Status::Running {
@@ -195,7 +195,7 @@ impl Row {
                                 });
                             }
                         }
-                        changed |= jobs::complete(jobs, id, success, time);
+                        changed |= jobs::complete(jobs, id, outcome, time);
                     }
                     Ok(Event::Screen(img, bytes, projected)) => {
                         self.projected_frame = projected;
@@ -1603,11 +1603,11 @@ impl Hub {
         next.result = None;
         next.feed_report = None;
         next.snapshot = None;
-        self.jobs.push(next);
+        let previous = std::mem::replace(&mut self.jobs[index], next);
         if self.save_jobs() {
             Ok(format!("Задание #{} поставлено в очередь ещё раз", index + 1))
         } else {
-            self.jobs.pop();
+            self.jobs[index] = previous;
             Err("Не удалось сохранить очередь PhoneHub".into())
         }
     }
@@ -2142,25 +2142,10 @@ impl Hub {
                 let Some(job)=self.jobs.get(index).filter(|job|job.phone==phone) else{
                     return "У этого телефона нет задания с таким номером".into();
                 };
-                if job.status==Status::Uncertain{
-                    return "Это задание требует проверки на телефоне. Повторять его нельзя — сначала убедитесь, что прошлое действие не выполнилось".into();
-                }
-                if job.status!=Status::Failed{
-                    return "Повторить можно только задание, которое завершилось ошибкой".into();
-                }
-                let mut next=job.clone();
-                next.at=jobs::now();
-                next.status=Status::Waiting;
-                next.result=None;
-                next.feed_report=None;
-                next.snapshot=None;
-                let title=Self::bot_job_title(&next);
-                self.jobs.push(next);
-                if self.save_jobs(){
-                    format!("Задание #{} поставлено в очередь ещё раз · {title}",index+1)
-                }else{
-                    self.jobs.pop();
-                    "Не удалось сохранить очередь PhoneHub".into()
+                let title=Self::bot_job_title(job);
+                match self.retry_job(index){
+                    Ok(message)=>format!("{message} · {title}"),
+                    Err(error)=>error,
                 }
             }
             Command::Links | Command::LinkHistory(_) => "Подборка ссылок готовится".into(),
@@ -2787,7 +2772,7 @@ fn main() -> eframe::Result {
                 }
                 Err(e) => hub.notice = format!("Подборка не открылась • {e}"),
             }
-            match jobs::load() {
+            match jobs::restore() {
                 Ok(list) => {
                     hub.jobs = list;
                     hub.jobs_available = true;
@@ -2825,7 +2810,7 @@ mod hardware_tests {
         let sandbox =
             std::env::var("PHONEHUB_TEST_SANDBOX").expect("Pass isolated storage explicitly");
         assert_eq!(std::env::var("LOCALAPPDATA").unwrap(), sandbox);
-        assert!(jobs::load().unwrap().is_empty());
+        assert!(jobs::snapshot().unwrap().is_empty());
         let target = usb::scan()
             .unwrap()
             .into_iter()
@@ -2853,7 +2838,7 @@ mod hardware_tests {
         };
         hub.enqueue();
         assert_eq!(hub.jobs.len(), 1);
-        let mut persisted = jobs::load().unwrap();
+        let mut persisted = jobs::snapshot().unwrap();
         assert_eq!(persisted[0].phone, identity);
         assert_eq!(persisted[0].path, file);
         assert!(persisted[0].at > jobs::now());
@@ -2865,7 +2850,7 @@ mod hardware_tests {
         other.phone = "different-test-phone".into();
         persisted.push(other);
         jobs::save(&persisted).unwrap();
-        hub.jobs = jobs::load().unwrap();
+        hub.jobs = jobs::snapshot().unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
             hub.dispatch_jobs();
@@ -2874,7 +2859,7 @@ mod hardware_tests {
             }
             assert!(hub.jobs[1].status == Status::Waiting);
             if hub.jobs[0].status == Status::Done {
-                assert!(jobs::load().unwrap()[0].status == Status::Done);
+                assert!(jobs::snapshot().unwrap()[0].status == Status::Done);
                 hub.rows[0].pipe = None;
                 return;
             }

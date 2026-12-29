@@ -400,7 +400,7 @@ pub fn summarize(
 
 /// Сбор сводки за произвольный интервал `[start, end)` из локальных файлов.
 pub fn collect_range(phone: Option<&str>, start: u64, end: u64) -> Result<Summary, String> {
-    let jobs = crate::jobs::load()
+    let jobs = crate::jobs::snapshot()
         .map_err(|error| format!("Не удалось прочитать очередь: {error}"))?;
     let store = crate::content::Store::profile()
         .map_err(|error| format!("Не удалось открыть разбор ленты: {error}"))?;

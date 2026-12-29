@@ -141,6 +141,7 @@ impl Phone {
 struct Link {
     medium: Transport,
     receipt_target: std::cell::OnceCell<(String, Store)>,
+    attempted_change: std::cell::Cell<bool>,
 }
 
 enum Transport {
@@ -168,11 +169,38 @@ fn packet(tag: u8, data: &[u8]) -> Vec<u8> {
     }
     v
 }
+
+fn may_change_phone(tag: u8, data: &[u8]) -> bool {
+    if tag != b'C' {
+        return false;
+    }
+    let command = data.split(|byte| *byte == b' ').next().unwrap_or_default();
+    !matches!(
+        command,
+        b"ping"
+            | b"identity"
+            | b"features"
+            | b"state"
+            | b"tree"
+            | b"exists"
+            | b"shot"
+            | b"preview"
+            | b"cover_tree"
+            | b"files"
+            | b"links"
+            | b"get"
+            | b"command_results"
+            | b"agent_version"
+            | b"capture_status"
+            | b"health"
+    )
+}
 impl Link {
     fn new(medium: Transport) -> Self {
         Self {
             medium,
             receipt_target: std::cell::OnceCell::new(),
+            attempted_change: std::cell::Cell::new(false),
         }
     }
 
@@ -207,6 +235,9 @@ impl Link {
             return Err("Packet size".into());
         }
         let v = packet(tag, data);
+        if may_change_phone(tag, data) {
+            self.attempted_change.set(true);
+        }
         match &self.medium {
             Transport::Usb { h, output, .. } => {
                 if h.write_bulk(*output, &v, timeout)? != v.len() {
@@ -385,6 +416,7 @@ impl Link {
             Ok(())
         };
 
+        self.attempted_change.set(true);
         control(REGISTER, WAKE_KEY.len() as u16, &[])?;
         let result = (|| {
             control(DESCRIPTOR, 0, WAKE_KEY)?;
@@ -728,6 +760,33 @@ impl Link {
         }
         crate::content::Store::profile()?.enqueue(phone, config.platform, caption, &jpeg)?;
         Ok(true)
+    }
+
+    fn attempt_job(
+        &self,
+        request: &crate::jobs::Run,
+        tx: &Sender<Event>,
+        vision: &crate::api::VisionSlot,
+        cancelled: impl Fn() -> bool,
+    ) -> (crate::jobs::Outcome, Result<String>) {
+        use crate::jobs::Outcome;
+        self.attempted_change.set(false);
+        let result = if cancelled() {
+            Err("Задание отменено до отправки".into())
+        } else {
+            self.run_job(request, tx, vision, &cancelled)
+        };
+        let attempted = self.attempted_change.replace(false);
+        let outcome = if result.is_ok() {
+            Outcome::Done
+        } else if attempted {
+            Outcome::Uncertain
+        } else if cancelled() {
+            Outcome::Cancelled
+        } else {
+            Outcome::Failed
+        };
+        (outcome, result)
     }
 
     fn run_job(
@@ -1312,7 +1371,7 @@ pub enum Event {
     Diagnostic(String, String),
     UsbStandby(String),
     Progress(String),
-    Job(usize, bool, String),
+    Job(usize, crate::jobs::Outcome, String),
     JobDeferred(usize),
     FeedReport(usize, crate::feed::Report),
     Analytics(usize, crate::analytics::Snapshot),
@@ -1654,14 +1713,13 @@ fn run_worker(
             continue;
         } else if let Some(raw) = cmd.strip_prefix("job-json ") {
             let request: crate::jobs::Run = serde_json::from_str(raw)?;
-            let result = peer.link.run_job(&request, &tx, &vision, || {
-                generation.load(Ordering::Acquire) != request.generation
-            });
+            let cancelled = || generation.load(Ordering::Acquire) != request.generation;
+            let (outcome, result) = peer.link.attempt_job(&request, &tx, &vision, cancelled);
             let detail = result
                 .as_ref()
                 .map(String::clone)
                 .unwrap_or_else(|error| error.to_string());
-            let _ = tx.send(Event::Job(request.id, result.is_ok(), detail));
+            let _ = tx.send(Event::Job(request.id, outcome, detail));
             result
         } else {
             peer.link.execute(&cmd, &tx)

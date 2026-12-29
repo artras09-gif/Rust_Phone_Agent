@@ -1,5 +1,5 @@
 use super::{Job, Status};
-use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, Transaction, TransactionBehavior};
 use std::{fs, io, path::Path};
 
 const SCHEMA_VERSION: i64 = 1;
@@ -68,26 +68,37 @@ fn in_queue<T>(
     Ok(value)
 }
 
-pub(super) fn load(path: &Path) -> io::Result<Vec<Job>> {
+fn read_jobs(db: &Connection) -> io::Result<Vec<Job>> {
+    let mut query = db
+        .prepare("SELECT body FROM jobs ORDER BY position")
+        .map_err(io::Error::other)?;
+    let rows = query
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(io::Error::other)?;
+    rows.map(|row| Ok(serde_json::from_str(&row.map_err(io::Error::other)?)?))
+        .collect()
+}
+
+pub(super) fn snapshot(path: &Path) -> io::Result<Vec<Job>> {
+    if !path.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(io::Error::other)?;
+    read_jobs(&db)
+}
+
+pub(super) fn restore(path: &Path) -> io::Result<Vec<Job>> {
     in_queue(path, |tx| {
-        let mut jobs = Vec::new();
-        let mut interrupted = false;
-        {
-            let mut query = tx
-                .prepare("SELECT body FROM jobs ORDER BY position")
-                .map_err(io::Error::other)?;
-            let mut rows = query.query([]).map_err(io::Error::other)?;
-            while let Some(row) = rows.next().map_err(io::Error::other)? {
-                let body: String = row.get(0).map_err(io::Error::other)?;
-                let mut job: Job = serde_json::from_str(&body)?;
-                if job.status == Status::Running {
-                    job.status = Status::Uncertain;
-                    interrupted = true;
-                }
-                jobs.push(job);
+        let mut jobs = read_jobs(tx)?;
+        let mut interrupted = jobs
+            .iter_mut()
+            .filter(|job| job.status == Status::Running)
+            .peekable();
+        if interrupted.peek().is_some() {
+            for job in interrupted {
+                job.status = Status::Uncertain;
             }
-        }
-        if interrupted {
             write_jobs(tx, &jobs)?;
         }
         Ok(jobs)
@@ -113,7 +124,7 @@ mod tests {
         ]"#;
         fs::write(&legacy, original).unwrap();
 
-        let mut jobs = load(&db_path).unwrap();
+        let mut jobs = restore(&db_path).unwrap();
         assert_eq!(jobs.len(), 2);
         assert!(jobs[0].status == Status::Uncertain);
         assert_eq!(jobs[0].phone, "redmi-1");
@@ -129,12 +140,12 @@ mod tests {
 
         jobs.remove(0);
         save(&db_path, &jobs).unwrap();
-        let restored = load(&db_path).unwrap();
+        let restored = snapshot(&db_path).unwrap();
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].phone, "redmi-2");
 
         save(&db_path, &[]).unwrap();
-        assert!(load(&db_path).unwrap().is_empty());
+        assert!(snapshot(&db_path).unwrap().is_empty());
     }
 
     #[test]
@@ -144,11 +155,29 @@ mod tests {
         let legacy = profile.path().join("jobs.json");
         fs::write(&legacy, b"[truncated").unwrap();
 
-        assert!(load(&db_path).is_err());
+        assert!(restore(&db_path).is_err());
         assert!(save(&db_path, &[]).is_err());
         assert_eq!(fs::read(&legacy).unwrap(), b"[truncated");
 
         fs::write(&legacy, b"[]").unwrap();
-        assert!(load(&db_path).unwrap().is_empty());
+        assert!(restore(&db_path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn snapshot_preserves_a_running_job_and_only_startup_recovers_it() {
+        let profile = tempfile::tempdir().unwrap();
+        let path = profile.path().join("jobs.sqlite");
+        assert!(snapshot(&path).unwrap().is_empty());
+        assert!(!path.exists());
+        let job: Job = serde_json::from_value(serde_json::json!({
+            "phone":"redmi","model":"Redmi","path":"clip.mp4","at":100,"status":"Running"
+        }))
+        .unwrap();
+        save(&path, &[job]).unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(snapshot(&path).unwrap()[0].status == Status::Running);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(restore(&path).unwrap()[0].status == Status::Uncertain);
+        assert!(snapshot(&path).unwrap()[0].status == Status::Uncertain);
     }
 }
