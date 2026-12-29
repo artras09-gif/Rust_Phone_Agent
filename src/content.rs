@@ -79,6 +79,16 @@ pub struct Summary {
     pub problem: Option<String>,
 }
 
+/// Итог ручного разбора накопленных кадров.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PendingReport {
+    pub processed: usize,
+    pub failed: usize,
+    pub remaining: usize,
+    pub problem: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Store(PathBuf);
 
@@ -248,6 +258,78 @@ impl Store {
         Ok(true)
     }
 
+    pub fn pending_count(&self) -> io::Result<usize> {
+        if !self.0.is_file() {
+            return Ok(0);
+        }
+        self.open()?
+            .query_row(
+                "SELECT count(jpeg) FROM content WHERE jpeg IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(io::Error::other)
+    }
+
+    /// Разобрать накопленные кадры по явному запросу: до трёх сбоев подряд,
+    /// с необязательным пределом числа попыток. Уже разобранные пропускаются,
+    /// как в PhoneAgent cmd_analyze.
+    pub fn drain_pending(
+        &self,
+        client: &Arc<api::VisionClient>,
+        limit: Option<usize>,
+        wait: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<PendingReport> {
+        let mut processed = 0usize;
+        let mut failed = 0usize;
+        let mut consecutive = 0usize;
+        let mut problem = None;
+        loop {
+            if cancelled() {
+                break;
+            }
+            if limit.is_some_and(|max| processed + failed >= max) {
+                break;
+            }
+            if !client.active() {
+                problem = Some("Анализ кадров выключен".to_owned());
+                break;
+            }
+            let Some(claim) = self.claim(jobs::now())? else {
+                break;
+            };
+            let Some(request) = client.wait_for_frame(wait, &cancelled) else {
+                let message = "Модель занята другим запросом или анализ выключен".to_owned();
+                self.defer(claim, jobs::now(), &message)?;
+                problem = Some(message);
+                break;
+            };
+            match request.analyze(&claim.jpeg, claim.platform, &claim.caption) {
+                Ok(result) => {
+                    self.complete(claim, &result)?;
+                    processed += 1;
+                    consecutive = 0;
+                }
+                Err(error) => {
+                    self.defer(claim, jobs::now(), &error)?;
+                    failed += 1;
+                    consecutive += 1;
+                    problem = Some(error);
+                    if consecutive >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(PendingReport {
+            processed,
+            failed,
+            remaining: self.pending_count()?,
+            problem,
+        })
+    }
+
     pub fn frames(
         &self,
         since: u64,
@@ -391,6 +473,20 @@ pub fn restore(profile: &Path, records: &[Analyzed]) -> io::Result<()> {
     tx.commit().map_err(io::Error::other)
 }
 
+/// Ручной разбор очереди кадров по текущим настройкам нейросети.
+/// Не требует включённого фонового анализа: вызывается по явному запросу.
+#[allow(dead_code)]
+pub fn analyze_pending(
+    settings: &api::Settings,
+    limit: Option<usize>,
+) -> Result<PendingReport, String> {
+    let client = Arc::new(settings.frames_client()?);
+    let store = Store::profile().map_err(|error| format!("Хранилище кадров недоступно • {error}"))?;
+    store
+        .drain_pending(&client, limit, settings.queue_wait(), || false)
+        .map_err(|error| format!("Очередь кадров не разобрана • {error}"))
+}
+
 pub struct Worker(Arc<AtomicBool>);
 
 impl Worker {
@@ -404,9 +500,10 @@ impl Worker {
                 while !quit.load(Ordering::Acquire) {
                     let client = vision.read().ok().and_then(|current| current.clone());
                     if let Some(client) = client {
-                        if let Some(request) =
-                            client.wait_for_frame(Duration::ZERO, || quit.load(Ordering::Acquire))
-                        {
+                        if let Some(request) = client.wait_for_frame(
+                            client.queue_wait(),
+                            || quit.load(Ordering::Acquire),
+                        ) {
                             if store.process_next(request).unwrap_or(false) {
                                 continue;
                             }
@@ -516,5 +613,170 @@ mod tests {
         )
         .is_err());
         assert!(Finding::from_answer(r#"{"topic":"Предмет","category":"Урок","onscreen":"","language":"","sponsored":false,"action":"tap"}"#).is_err());
+    }
+
+    fn content_fixture<F>(count: usize, handler: F) -> (String, std::thread::JoinHandle<()>)
+    where
+        F: Fn(usize, &str) -> (u16, String) + Send + 'static,
+    {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            time::Instant,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            for index in 0..count {
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(10))
+                        }
+                        Err(e) => panic!("Content fixture connection {index}: {e}"),
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0; 1024];
+                loop {
+                    let read = socket.read(&mut buf).unwrap();
+                    assert!(read > 0, "fixture request {index} closed early");
+                    request.extend_from_slice(&buf[..read]);
+                    if let Some(head) =
+                        request.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+                    {
+                        let headers =
+                            String::from_utf8_lossy(&request[..head]).to_ascii_lowercase();
+                        let length = headers
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .map(|value| value.trim().parse::<usize>().unwrap())
+                            .unwrap_or(0);
+                        if request.len() >= head + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let request = String::from_utf8_lossy(&request).into_owned();
+                let (status, body) = handler(index, &request);
+                let reason = if status == 200 { "OK" } else { "Error" };
+                write!(
+                    socket,
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        (format!("http://{addr}/v1"), worker)
+    }
+
+    fn finding_body(topic: &str) -> String {
+        let content = serde_json::json!({
+            "topic": topic,
+            "category": "Керамика",
+            "onscreen": "",
+            "language": "ru",
+            "sponsored": false
+        })
+        .to_string();
+        serde_json::json!({"choices":[{"message":{"content":content}}]}).to_string()
+    }
+
+    fn sample_jpeg() -> Vec<u8> {
+        let image = image::RgbImage::from_pixel(60, 80, image::Rgb([31, 77, 134]));
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode_image(&image)
+            .unwrap();
+        jpeg
+    }
+
+    #[test]
+    fn manual_drain_processes_queued_frames_without_background_worker() {
+        let profile = tempfile::tempdir().unwrap();
+        let store = Store::in_profile(profile.path());
+        let jpeg = sample_jpeg();
+        store
+            .enqueue("redmi", Platform::TikTok, "Лепка", &jpeg)
+            .unwrap();
+        store
+            .enqueue("redmi", Platform::Reels, "Кружка", &jpeg)
+            .unwrap();
+        let (base, worker) = content_fixture(2, |index, request| {
+            assert!(request.starts_with("POST /v1/chat/completions "));
+            assert!(request.contains("fixture-model"));
+            let topic = if index == 0 {
+                "Лепка вазы"
+            } else {
+                "Гончарная кружка"
+            };
+            (200, finding_body(topic))
+        });
+        let client = Arc::new(
+            api::VisionClient::new(&base, "fixture-model", "fixture-token").unwrap(),
+        );
+        let report = store
+            .drain_pending(&client, Some(10), Duration::ZERO, || false)
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!((report.processed, report.failed, report.remaining), (2, 0, 0));
+        assert!(report.problem.is_none());
+        let summary = store.summary(Some("redmi"), 0).unwrap();
+        assert_eq!((summary.complete, summary.pending), (2, 0));
+        let again = store
+            .drain_pending(&client, None, Duration::ZERO, || false)
+            .unwrap();
+        assert_eq!((again.processed, again.failed, again.remaining), (0, 0, 0));
+    }
+
+    #[test]
+    fn manual_drain_stops_after_three_failures_and_keeps_frames() {
+        let profile = tempfile::tempdir().unwrap();
+        let store = Store::in_profile(profile.path());
+        let jpeg = sample_jpeg();
+        for index in 0..4 {
+            store
+                .enqueue("redmi", Platform::TikTok, &format!("Кадр {index}"), &jpeg)
+                .unwrap();
+        }
+        let (base, worker) = content_fixture(3, |_, request| {
+            assert!(request.starts_with("POST /v1/chat/completions "));
+            (500, "{\"error\":\"busy\"}".to_owned())
+        });
+        let client = Arc::new(
+            api::VisionClient::new(&base, "fixture-model", "fixture-token").unwrap(),
+        );
+        let report = store
+            .drain_pending(&client, None, Duration::ZERO, || false)
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!((report.processed, report.failed), (0, 3));
+        assert_eq!(report.remaining, 4);
+        assert!(report
+            .problem
+            .as_deref()
+            .is_some_and(|text| text.contains("HTTP 500")));
+        let next = store.claim(jobs::now()).unwrap().unwrap();
+        assert_eq!(next.caption, "Кадр 3");
+        assert!(store.claim(jobs::now()).unwrap().is_none());
+    }
+
+    #[test]
+    fn manual_analyze_validates_settings_before_touching_the_queue() {
+        let mut settings = api::Settings::default();
+        settings.url = "http://example.test/v1".into();
+        let error = analyze_pending(&settings, Some(1)).unwrap_err();
+        assert!(error.contains("HTTPS"));
     }
 }
