@@ -19,6 +19,29 @@ pub struct PhoneLink {
     pub note: String,
 }
 
+/// Короткий идентификатор ссылки для кнопок Telegram (16 символов).
+pub fn link_id(address: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let full = format!("{:x}", Sha256::digest(address.as_bytes()));
+    full[..16].to_owned()
+}
+
+/// Оценить ссылку: 1 — нравится, -1 — не нравится. Повторное нажатие той же
+/// оценки снимает её. Возвращает, осталась ли оценка.
+pub fn rate(items: &mut [Link], id: &str, value: i8) -> Result<bool, String> {
+    if !matches!(value, 1 | -1) {
+        return Err("Оценка может быть только «нравится» или «не нравится»".into());
+    }
+    let Some(link) = items
+        .iter_mut()
+        .find(|link| link_id(&link.address) == id)
+    else {
+        return Err("Ссылка уже не в подборке".into());
+    };
+    link.rating = if link.rating == value { 0 } else { value };
+    Ok(link.rating != 0)
+}
+
 pub fn load() -> io::Result<Vec<Link>> {
     crate::prefs::read("links.json")
 }
@@ -152,5 +175,21 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert!(super::normalize("file:///C:/Users").is_err());
         assert_eq!(super::network("notyoutube.com"), "Другая площадка");
+    }
+
+    #[test]
+    fn toggles_link_rating_by_short_id() {
+        let mut items = Vec::new();
+        super::insert(&mut items, "https://tiktok.com/p/one", "", "Telegram", 1).unwrap();
+        let id = super::link_id(&items[0].address);
+        assert_eq!(id.len(), 16);
+        assert!(super::rate(&mut items, &id, 1).unwrap());
+        assert_eq!(items[0].rating, 1);
+        assert!(!super::rate(&mut items, &id, 1).unwrap());
+        assert_eq!(items[0].rating, 0);
+        assert!(super::rate(&mut items, &id, -1).unwrap());
+        assert_eq!(items[0].rating, -1);
+        assert!(super::rate(&mut items, "0000000000000000", 1).is_err());
+        assert!(super::rate(&mut items, &id, 0).is_err());
     }
 }

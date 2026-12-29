@@ -1,4 +1,4 @@
-use super::{calendar, jobs, legacy, prefs, scenario, usb, Hub, Ordering, Row, Status};
+use super::{autostart, calendar, jobs, legacy, prefs, scenario, usb, Hub, Ordering, Row, Status};
 use crate::posting;
 use eframe::egui::{self, Color32, RichText};
 use std::time::{Duration, Instant};
@@ -777,6 +777,10 @@ impl Hub {
     }
 }
 
+/// Инструкция лежит в программе: окно само записывает её в папку данных и
+/// открывает в браузере, чтобы рядом с EXE ничего искать не пришлось.
+const INSTRUCTION: &str = include_str!("../ИНСТРУКЦИЯ.html");
+
 const INK: Color32 = Color32::from_rgb(232, 236, 243);
 const MUTED: Color32 = Color32::from_rgb(151, 160, 176);
 const ACCENT: Color32 = Color32::from_rgb(254, 44, 85);
@@ -1126,6 +1130,14 @@ impl Hub {
                             self.page = page;
                         }
                     }
+                    ui.add_space(8.);
+                    let help = ui.add_sized(
+                        [92., 35.],
+                        egui::Button::new(RichText::new("Инструкция").color(MUTED)).frame(false),
+                    );
+                    if help.clicked() {
+                        self.open_instruction();
+                    }
                 });
             });
         if !self.notice.is_empty() {
@@ -1269,6 +1281,52 @@ impl Hub {
             });
             self.fleet_list(ui);
         });
+        if !self.fleet_log_key.is_empty() {
+            self.fleet_service_log(ui);
+        }
+    }
+
+    /// Журнал службы выбранного телефона — под списком, как в образце: видно,
+    /// что именно делал этот телефон, не уходя с вкладки «Флот».
+    fn fleet_service_log(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(12.);
+        let name = self
+            .rows
+            .iter()
+            .find(|row| row.phone.key == self.fleet_log_key)
+            .map(|row| self.device_title(row).to_owned())
+            .unwrap_or_else(|| self.fleet_log_key.clone());
+        let mut close = false;
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Журнал службы · {name}")).strong().size(16.));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Закрыть").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            egui::ScrollArea::vertical()
+                .id_salt("fleet-service-log")
+                .stick_to_bottom(true)
+                .max_height(240.)
+                .show(ui, |ui| {
+                    let mut shown = 0;
+                    for event in &self.log {
+                        if event.contains(&self.fleet_log_key) {
+                            ui.label(event);
+                            shown += 1;
+                        }
+                    }
+                    if shown == 0 {
+                        ui.label(RichText::new("Служба ещё ничего не сказала.").color(MUTED));
+                    }
+                });
+        });
+        if close {
+            self.fleet_log_key.clear();
+        }
     }
 
     fn fleet_list(&mut self, ui: &mut egui::Ui) {
@@ -1383,7 +1441,12 @@ impl Hub {
                                     manage_phone = row.identity.clone();
                                     ui.close_menu();
                                 }
-                                for page in [Page::Control, Page::Diagnostics, Page::Files] {
+                                for page in [
+                                    Page::Control,
+                                    Page::Diagnostics,
+                                    Page::Files,
+                                    Page::Journal,
+                                ] {
                                     if ui.button(page.title()).clicked() {
                                         self.focus = i;
                                         row.selected = true;
@@ -1426,9 +1489,7 @@ impl Hub {
                             }))
                             .on_hover_text(&row.status);
                             if ui.small_button("Журнал").clicked() {
-                                self.focus = i;
-                                self.log_filter = row.phone.key.clone();
-                                self.page = Page::Journal;
+                                self.fleet_log_key = row.phone.key.clone();
                             }
                             ui.end_row();
                         }
@@ -1446,6 +1507,58 @@ impl Hub {
         }
         if watch_selected {
             self.enqueue_feed();
+        }
+    }
+
+    /// Открыть инструкцию в браузере: файл лежит в программе, окно само
+    /// записывает его в папку данных.
+    fn open_instruction(&mut self) {
+        match prefs::data_path("ИНСТРУКЦИЯ.html") {
+            Ok(path) => {
+                let fresh =
+                    std::fs::read_to_string(&path).map_or(true, |text| text != INSTRUCTION);
+                if fresh && std::fs::write(&path, INSTRUCTION).is_err() {
+                    self.notice = "Не удалось сохранить инструкцию".into();
+                    return;
+                }
+                if let Err(error) = std::process::Command::new("explorer.exe")
+                    .arg(&path)
+                    .spawn()
+                {
+                    self.notice = format!("Не удалось открыть инструкцию • {error}");
+                }
+            }
+            Err(error) => self.notice = format!("Не удалось найти папку программы • {error}"),
+        }
+    }
+
+    /// Запуск вместе с Windows: состояние читаем из автозагрузки не каждый кадр.
+    fn autostart_section(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Запуск вместе с Windows");
+        if self
+            .autostart_check
+            .map_or(true, |at| at.elapsed() >= Duration::from_secs(2))
+        {
+            self.autostart_on = autostart::is_on();
+            self.autostart_check = Some(Instant::now());
+        }
+        let mut on = self.autostart_on;
+        if ui
+            .checkbox(&mut on, "Запускать программу вместе с Windows")
+            .changed()
+        {
+            self.autostart_notice = autostart::set(on).unwrap_or_else(|error| error);
+            self.autostart_on = autostart::is_on();
+            self.autostart_check = Some(Instant::now());
+        }
+        ui.label(
+            RichText::new(
+                "Компьютер включился — программа запустилась сама, а с ней расписание, очередь и бот, даже если вас нет рядом. Windows запускает программы после входа в учётную запись: если при входе спрашивается пароль, программа ждёт, пока его введут.",
+            )
+            .color(MUTED),
+        );
+        if !self.autostart_notice.is_empty() {
+            ui.label(&self.autostart_notice);
         }
     }
 
@@ -1578,6 +1691,107 @@ impl Hub {
                 "Правил пока нет. Отметьте устройства, выберите файл или сценарий и задайте время.",
             );
         }
+        ui.add_space(12.);
+        ui.heading("План сессий ленты");
+        ui.label(
+            RichText::new(
+                "Окно, в которое программа сама запустит просмотр ленты на отмеченных телефонах. Время начала и длительность внутри окна выбираются случайно, чтобы сессии не шли минута в минуту.",
+            )
+            .color(MUTED),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.session_name).hint_text("Название плана"));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.session_window)
+                    .hint_text("Окно, например 21:00-22:00")
+                    .desired_width(170.),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.session_minutes)
+                    .hint_text("Минуты: 20-40")
+                    .desired_width(110.),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.session_days)
+                    .hint_text("Дни: каждый день, будни, пн, ср")
+                    .desired_width(210.),
+            );
+            if ui.button("Добавить план").clicked() {
+                self.add_session_plan();
+            }
+        });
+        if !self.session_notice.is_empty() {
+            ui.label(&self.session_notice);
+        }
+        let mut plan_toggle = None;
+        let mut plan_remove = None;
+        for (i, rule) in self.plan_rules.iter().enumerate() {
+            let phone = rule.template.as_ref().map_or_else(
+                || "—".to_owned(),
+                |job| self.alias_for(&job.phone, &job.model).to_owned(),
+            );
+            ui.horizontal(|ui| {
+                let mut enabled = rule.enabled;
+                if ui.checkbox(&mut enabled, "").changed() {
+                    plan_toggle = Some(i);
+                }
+                row_cell(ui, &rule.name, 160.);
+                row_cell(ui, &phone, 130.);
+                row_cell(ui, &rule.window, 120.);
+                row_cell(
+                    ui,
+                    &format!("{}-{} мин", rule.minutes_min, rule.minutes_max),
+                    110.,
+                );
+                row_cell(ui, &calendar::days_text(&rule.days), 130.);
+                if ui.small_button("Удалить").clicked() {
+                    plan_remove = Some(i);
+                }
+            });
+        }
+        if let Some(i) = plan_toggle {
+            self.plan_rules[i].enabled = !self.plan_rules[i].enabled;
+            self.save_session_plan();
+        }
+        if let Some(i) = plan_remove {
+            self.plan_rules.remove(i);
+            self.save_session_plan();
+        }
+        if !self.plan_rules.is_empty() {
+            ui.add_space(8.);
+            ui.label(RichText::new("План на сегодня").strong());
+            let today = chrono::Local::now().date_naive();
+            let mut by_phone: std::collections::BTreeMap<String, Vec<calendar::PlanRule>> =
+                std::collections::BTreeMap::new();
+            for rule in &self.plan_rules {
+                if let Some(template) = &rule.template {
+                    by_phone
+                        .entry(template.phone.clone())
+                        .or_default()
+                        .push(rule.clone());
+                }
+            }
+            for (phone, rules) in by_phone {
+                let title = self
+                    .rows
+                    .iter()
+                    .find(|row| row.identity.as_deref() == Some(phone.as_str()))
+                    .map_or_else(|| phone.clone(), |row| self.device_title(row).to_owned());
+                let slots = calendar::day_plan(today, &rules);
+                if slots.is_empty() {
+                    ui.label(RichText::new(format!("{title} — сегодня сессий нет")).color(MUTED));
+                    continue;
+                }
+                for slot in slots {
+                    ui.label(format!(
+                        "{title} · {} · {} мин · {}",
+                        jobs::display_time(slot.at),
+                        (slot.seconds / 60).max(1),
+                        slot.name
+                    ));
+                }
+            }
+        }
     }
 
     fn analytics_page(&mut self, ui: &mut egui::Ui) {
@@ -1613,6 +1827,20 @@ impl Hub {
         ui.checkbox(
             &mut self.stats_open,
             "Открывать экран статистики автоматически",
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Период снятия");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.stats_period)
+                    .desired_width(260.)
+                    .hint_text("пусто — как на экране; вчера, неделя, месяц, год, ДД.ММ.ГГГГ"),
+            );
+        });
+        ui.label(
+            RichText::new(
+                "Пусто — снимаю то, что открыто на экране телефона. Период выбирается на самом телефоне; если приложение не даёт выбрать, снимок сохранится с пометкой.",
+            )
+            .color(MUTED),
         );
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -1756,9 +1984,26 @@ impl Hub {
                                     ui.label(text);
                                 }
                             } else {
+                                let requested = shot
+                                    .target
+                                    .as_deref()
+                                    .and_then(crate::analytics::StatsPeriod::parse)
+                                    .map(|value| {
+                                        crate::analytics::period_phrase(
+                                            value,
+                                            chrono::Local::now().date_naive(),
+                                        )
+                                    });
+                                let hint = match (&requested, shot.note.is_empty()) {
+                                    (Some(text), true) => text.clone(),
+                                    (Some(text), false) => format!("{text}\n{}", shot.note),
+                                    (None, true) => String::new(),
+                                    (None, false) => shot.note.clone(),
+                                };
                                 ui.label(
                                     shot.period.map_or("—".into(), |days| format!("{days} дн.")),
-                                );
+                                )
+                                .on_hover_text(hint);
                                 for (n, value) in shot.values().into_iter().enumerate() {
                                     let change = before.and_then(|previous| {
                                         crate::analytics::delta(shot, previous, n)
@@ -1937,6 +2182,34 @@ impl Hub {
                 ui.end_row();
             }
         });
+        ui.add_space(14.);
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Сводка по ленте").strong());
+            for (index, title) in [(0u8, "за сутки"), (1, "за неделю"), (2, "за месяц")] {
+                ui.selectable_value(&mut self.summary_period, index, title);
+            }
+            if ui.button("Обновить").clicked() {
+                self.summary_shown = None;
+            }
+        });
+        let period = match self.summary_period {
+            1 => crate::bot::daystats::Period::Week,
+            2 => crate::bot::daystats::Period::Month,
+            _ => crate::bot::daystats::Period::Day,
+        };
+        if self.summary_shown != Some(period) {
+            self.summary_text = crate::bot::daystats::summary_text(period, None, jobs::now());
+            self.summary_shown = Some(period);
+        }
+        egui::Frame::new()
+            .fill(CANVAS)
+            .corner_radius(8)
+            .inner_margin(10)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(self.summary_text.as_str());
+            });
     }
 
     fn watched_page(&mut self, ui: &mut egui::Ui) {
@@ -2241,6 +2514,8 @@ impl Hub {
             }
         });
         ui.add_space(12.);
+        self.autostart_section(ui);
+        ui.add_space(12.);
         self.vision_section(ui);
         ui.add_space(12.);
         self.mdm_settings(ui, selected.as_deref());
@@ -2446,6 +2721,24 @@ impl Hub {
                     });
                     ui.label("Без расписания — отправка по запросу. Если тема подборки пуста, используется тема ссылок.");
                 }
+            });
+
+            ui.collapsing("Итог дня", |ui| {
+                ui.checkbox(
+                    &mut self.inbox_config.daystats.enabled,
+                    "Присылать итог дня в Telegram",
+                );
+                if self.inbox_config.daystats.enabled {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Время");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.inbox_config.daystats.hour)
+                                .hint_text("ЧЧ:ММ")
+                                .desired_width(90.),
+                        );
+                    });
+                }
+                ui.label("Итог за вчерашние сутки. Время можно поменять командой /stats каждый день 10:00, выключить — /stats каждый день выкл.");
             });
 
             ui.collapsing("Сервер Bot API", |ui| {
@@ -2666,6 +2959,12 @@ impl Hub {
         });
         ui.separator();
         ui.heading("Что смотреть");
+        ui.label(
+            RichText::new(
+                "Тема — своими словами, модель сверяет её с роликом по смыслу. Тем можно несколько через запятую, тогда достаточно совпадения по любой. Пусто — значит не проверять.",
+            )
+            .color(MUTED),
+        );
         let device = self
             .rows
             .get(self.focus)
@@ -2679,23 +2978,25 @@ impl Hub {
             self.feed_editor_device = device.clone();
         }
         ui.add_enabled_ui(device.is_some(), |ui| {
+            ui.label("Тема (или несколько через запятую)");
             ui.add(
                 egui::TextEdit::singleline(&mut self.feed_edit.topics)
-                    .hint_text("Темы через запятую")
+                    .hint_text("коты, кулинария, мемы")
                     .desired_width(500.),
             );
+            ui.label("Не смотреть — листаю сразу, даже если тема совпала (через запятую)");
             ui.add(
                 egui::TextEdit::singleline(&mut self.feed_edit.excluded)
-                    .hint_text("Исключения через запятую")
+                    .hint_text("нейросети, мамы с детьми, пранки")
                     .desired_width(500.),
             );
+            ui.label("Языки — подходит любой из указанных. Пусто — язык не проверяю.");
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.feed_edit.languages)
-                        .hint_text("Кириллица, латиница")
+                        .hint_text("кириллица, латиница, ru, en")
                         .desired_width(250.),
                 );
-                ui.label(RichText::new("Фильтр письменности").color(MUTED));
                 if ui.button("Сохранить").clicked() {
                     if let Some(id) = device {
                         self.preferences
@@ -2705,7 +3006,28 @@ impl Hub {
                     }
                 }
             });
+            ui.checkbox(
+                &mut self.feed_edit.behavior.human,
+                "Человекоподобное поведение",
+            )
+            .on_hover_text(
+                "Паузы разной длины, лайки, редкие комментарии, «отвлечения» и досмотры. Без него — ровные паузы и только просмотр.",
+            );
         });
+        ui.separator();
+        ui.heading("Как это работает");
+        ui.label(
+            RichText::new(
+                "Совпали тема и язык — смотрю 16–30 секунд и могу лайкнуть.\n\
+                 Совпала тема, но язык чужой — 8–12 секунд, лайк вдвое реже.\n\
+                 Тема не совпала — 4–7 секунд.\n\
+                 Реклама или слово из списка «не смотреть» — листаю сразу, 1–3 секунды.\n\
+                 Не понял, о чём ролик, — 8–12 секунд.\n\n\
+                 Тема — своими словами: «кот» поймает и «котами», и «котёнок». Языки можно перечислить через запятую — подходит любой из них.\n\n\
+                 «Человекоподобное поведение» добавляет паузы разной длины, лайки, редкие комментарии, «отвлечения» и досмотры. Без него — ровные паузы и только просмотр: 16, 2, 6 и 8 секунд.",
+            )
+            .color(MUTED),
+        );
         ui.separator();
         ui.heading("Последние сессии");
         for job in self
@@ -2730,6 +3052,17 @@ impl Hub {
                     }
                     if report.recovery_attempts > 0 {
                         ui.label(format!("Возвраты {} из {}", report.recoveries, report.recovery_attempts));
+                    }
+                    if report.likes + report.comments + report.distractions + report.deep_watches
+                        > 0
+                    {
+                        ui.label(format!(
+                            "Лайков {} · Комментариев {} · Отвлечений {} · Досмотров {}",
+                            report.likes,
+                            report.comments,
+                            report.distractions,
+                            report.deep_watches
+                        ));
                     }
                     ui.label(format!("{} с · Проверок {} · Свайпов {} · По теме {} · Исключено {} · Не определено {}",
                         report.seconds,report.samples,report.swipes,report.relevant,report.excluded,report.unknown));
@@ -2871,6 +3204,80 @@ impl Hub {
                 }
             });
             ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        self.api_models_receiver.is_none(),
+                        egui::Button::new("Список моделей"),
+                    )
+                    .clicked()
+                {
+                    self.load_vision_models();
+                }
+                let models = self.api_models.clone();
+                if !models.is_empty() {
+                    let mut model = self.api_model.clone();
+                    egui::ComboBox::from_id_salt("vision-models")
+                        .selected_text("выбрать из списка…")
+                        .show_ui(ui, |ui| {
+                            for name in &models {
+                                if ui.selectable_label(model == *name, name).clicked() {
+                                    model = name.clone();
+                                }
+                            }
+                        });
+                    if model != self.api_model {
+                        self.api_model = model;
+                        self.api_manual_model = true;
+                    }
+                }
+            });
+            ui.collapsing("Очередь, повторы и резерв", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Параллельных обращений к модели");
+                    ui.add(egui::DragValue::new(&mut self.vision_settings.queue_slots).range(0..=64));
+                    ui.label(
+                        RichText::new("0 — авто: 1 в своей сети, 4 в облаке")
+                            .small()
+                            .color(MUTED),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Ждать свободной модели, с");
+                    ui.add(
+                        egui::DragValue::new(&mut self.vision_settings.queue_wait_secs)
+                            .range(0..=3600),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Повторов при сбое");
+                    ui.add(egui::DragValue::new(&mut self.vision_settings.retries).range(0..=5));
+                    ui.label("Пауза, мс");
+                    ui.add(
+                        egui::DragValue::new(&mut self.vision_settings.retry_pause_ms)
+                            .range(0..=60000),
+                    );
+                });
+                ui.checkbox(
+                    &mut self.vision_settings.fallback,
+                    "Резервный локальный сервер, если облако недоступно",
+                );
+                if self.vision_settings.fallback {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Адрес резерва");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.vision_settings.fallback_url)
+                                .hint_text(crate::api::LOCAL_URL)
+                                .desired_width(430.),
+                        );
+                    });
+                }
+                ui.label(
+                    RichText::new("Настройки применяются после кнопки «Сохранить».")
+                        .small()
+                        .color(MUTED),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Сохранить").clicked() {
                     self.save_vision_draft(None);
                 }
@@ -2887,6 +3294,22 @@ impl Hub {
                 {
                     self.disable_vision_analysis();
                 }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        self.api_receiver.is_none(),
+                        egui::Button::new("Разобрать накопленные кадры"),
+                    )
+                    .clicked()
+                {
+                    self.analyze_pending_frames();
+                }
+                ui.label(
+                    RichText::new("Разбирает очередь фонового разбора по текущим настройкам модели.")
+                        .small()
+                        .color(MUTED),
+                );
             });
             let active = self.vision.read().ok().and_then(|current| current.clone());
             if let Some(client) = active.filter(|client| client.active()) {
@@ -2914,7 +3337,7 @@ impl Hub {
                         self.api_result = "Анализирую выбранный кадр…".into();
                         std::thread::spawn(move || {
                             let result = client
-                                .wait_for_frame(Duration::from_secs(2), || false)
+                                .wait_for_frame(client.queue_wait(), || false)
                                 .ok_or_else(|| "Модель занята или анализ выключен".to_owned())
                                 .and_then(|request| {
                                     request.review(&frame, platform, &interests, "")
@@ -2941,7 +3364,7 @@ impl Hub {
         });
         ui.label(
             RichText::new(
-                "Проверка DeepSeek использует тестовое изображение. При включённом анализе PhoneHub отправляет кадры из настроенных сессий и накопленные кадры фонового разбора.",
+                "Проверка API отправляет модели тестовый кадр с цветами и при отказе подбирает другую модель. При включённом анализе PhoneHub отправляет кадры из настроенных сессий и накопленные кадры фонового разбора.",
             )
             .color(MUTED),
         );
@@ -3140,7 +3563,79 @@ impl Hub {
             let result = crate::api::check(&url, &model, &key, "Ответь одним словом OK.");
             let _ = tx.send(result);
         });
-    }}
+    }
+
+    /// Адрес и ключ из черновика окна — для запроса списка моделей.
+    fn vision_draft_address(&self) -> Result<(String, String), String> {
+        let mut url = self.api_url.trim().to_owned();
+        if url.is_empty() {
+            url = if self.api_place == "local" {
+                crate::api::LOCAL_URL.to_owned()
+            } else {
+                crate::api::preset(&self.api_service)
+                    .map(|entry| entry.1.to_owned())
+                    .unwrap_or_default()
+            };
+        }
+        if url.is_empty() {
+            return Err("Укажите адрес API".into());
+        }
+        crate::api::validate_address(&url)?;
+        let key = if self.api_key.trim().is_empty() {
+            let mut settings = self.vision_settings.clone();
+            settings.url = url.clone();
+            settings.effective_key()?
+        } else {
+            self.api_key.trim().to_owned()
+        };
+        Ok((url, key))
+    }
+
+    fn load_vision_models(&mut self) {
+        let (url, key) = match self.vision_draft_address() {
+            Ok(pair) => pair,
+            Err(error) => {
+                self.api_result = error;
+                return;
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.api_models_receiver = Some(rx);
+        self.api_result = "Запрашиваю список моделей…".into();
+        std::thread::spawn(move || {
+            let result = crate::api::list_models(&url, &key)
+                .map(|items| crate::api::visual_models(&items))
+                .and_then(|models| {
+                    if models.is_empty() {
+                        Err("Модели с картинкой не найдены".to_owned())
+                    } else {
+                        Ok(models)
+                    }
+                });
+            let _ = tx.send(result);
+        });
+    }
+
+    fn analyze_pending_frames(&mut self) {
+        let settings = self.vision_settings.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.api_receiver = Some(rx);
+        self.api_result = "Разбираю накопленные кадры…".into();
+        std::thread::spawn(move || {
+            let result = crate::content::analyze_pending(&settings, Some(50)).map(|report| {
+                let mut text = format!(
+                    "Разобрано кадров: {} · сбоев: {} · осталось: {}",
+                    report.processed, report.failed, report.remaining
+                );
+                if let Some(problem) = report.problem {
+                    text.push_str(&format!("\n{problem}"));
+                }
+                text
+            });
+            let _ = tx.send(result);
+        });
+    }
+}
 
 impl Hub {
     fn home_page(&mut self, ui: &mut egui::Ui) {
@@ -3260,6 +3755,53 @@ impl Hub {
                 crate::feed::Platform::Reels,
             ] {
                 ui.selectable_value(&mut self.feed_platform, platform, platform.title());
+            }
+        });
+        ui.add_space(11.);
+        let (day_start, day_end) = crate::bot::daystats::Period::Day.bounds(jobs::now());
+        let in_today = |at: u64| at >= day_start && at < day_end;
+        let sessions_today = self
+            .jobs
+            .iter()
+            .filter(|job| {
+                job.feed.is_some()
+                    && in_today(job.result.as_ref().map_or(job.at, |result| result.at))
+            })
+            .count();
+        let publications_today = self
+            .jobs
+            .iter()
+            .filter(|job| {
+                job.publication.is_some()
+                    && !crate::posting::is_check(job)
+                    && job.status == Status::Done
+                    && in_today(job.result.as_ref().map_or(job.at, |result| result.at))
+            })
+            .count();
+        let next_plan = self
+            .rules
+            .iter()
+            .filter(|rule| rule.enabled)
+            .filter_map(|rule| calendar::next(rule, chrono::Local::now()))
+            .min();
+        ui.horizontal_wrapped(|ui| {
+            for (value, label) in [
+                (sessions_today.to_string(), "сессий сегодня"),
+                (publications_today.to_string(), "публикаций сегодня"),
+                (
+                    next_plan.map_or("—".to_owned(), jobs::display_time),
+                    "ближайшее по плану",
+                ),
+            ] {
+                egui::Frame::new()
+                    .fill(SURFACE)
+                    .corner_radius(7)
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        ui.set_min_width(120.);
+                        ui.label(RichText::new(value).size(22.).color(INK));
+                        ui.label(RichText::new(label).color(MUTED));
+                    });
             }
         });
         ui.add_space(13.);

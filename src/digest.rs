@@ -1,7 +1,6 @@
 use crate::{bot, library::Link};
 use chrono::{DateTime, Days, NaiveTime, TimeZone};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 const TEXT_LIMIT: usize = 4000;
@@ -97,11 +96,12 @@ pub enum Mode {
 struct Batch {
     text: String,
     ids: Vec<String>,
+    keys: Vec<Vec<(String, String)>>,
 }
 
-fn entry(link: &Link) -> Option<(String, String)> {
+fn entry(link: &Link) -> Option<(String, String, i8)> {
     let (url, network) = crate::library::normalize(&link.address).ok()?;
-    let id = format!("{:x}", Sha256::digest(url.as_bytes()));
+    let id = crate::library::link_id(&url);
     let note = link.note.split_whitespace().collect::<Vec<_>>().join(" ");
     let label = if note.is_empty() {
         network
@@ -109,7 +109,25 @@ fn entry(link: &Link) -> Option<(String, String)> {
         format!("{network} · {}", note.chars().take(180).collect::<String>())
     };
     let text = format!("{label}\n{url}");
-    (text.encode_utf16().count() + 40 <= TEXT_LIMIT).then_some((id, text))
+    (text.encode_utf16().count() + 40 <= TEXT_LIMIT).then_some((id, text, link.rating))
+}
+
+/// Ряд кнопок оценки для пары ссылок: «👍» и «👎», выбранная оценка отмечена.
+fn rate_keys(pair: &[(String, i8)]) -> Vec<(String, String)> {
+    pair.iter()
+        .flat_map(|(id, rating)| {
+            [
+                (
+                    if *rating > 0 { "✓ 👍" } else { "👍" }.to_owned(),
+                    format!("link:{id}:1"),
+                ),
+                (
+                    if *rating < 0 { "✓ 👎" } else { "👎" }.to_owned(),
+                    format!("link:{id}:-1"),
+                ),
+            ]
+        })
+        .collect()
 }
 
 fn batches(request: &Request, route: &Route) -> Vec<Batch> {
@@ -130,26 +148,41 @@ fn batches(request: &Request, route: &Route) -> Vec<Batch> {
     let mut current = Batch {
         text: heading.into(),
         ids: Vec::new(),
+        keys: Vec::new(),
     };
-    for (id, text) in links
+    let mut pair: Vec<(String, i8)> = Vec::new();
+    for (id, text, rating) in links
         .into_iter()
         .filter_map(entry)
-        .filter(|(id, _)| {
+        .filter(|(id, _, _)| {
             (history || (!route.delivered.contains(id) && !route.pending.contains(id)))
                 && unique.insert(id.clone())
         })
         .take(limit)
     {
         if current.text.encode_utf16().count() + 2 + text.encode_utf16().count() > TEXT_LIMIT {
+            if !pair.is_empty() {
+                current.keys.push(rate_keys(&pair));
+                pair.clear();
+            }
             batches.push(current);
             current = Batch {
                 text: heading.into(),
                 ids: Vec::new(),
+                keys: Vec::new(),
             };
         }
         current.text.push_str("\n\n");
         current.text.push_str(&text);
-        current.ids.push(id);
+        current.ids.push(id.clone());
+        pair.push((id, rating));
+        if pair.len() == 2 {
+            current.keys.push(rate_keys(&pair));
+            pair.clear();
+        }
+    }
+    if !pair.is_empty() {
+        current.keys.push(rate_keys(&pair));
     }
     if !current.ids.is_empty() {
         batches.push(current);
@@ -211,6 +244,7 @@ pub fn deliver(
             match send(bot::Reply {
                 text: text.into(),
                 thread: request.thread,
+                buttons: Vec::new(),
             }) {
                 Ok(()) => ResultInfo::WaitingForMinimum,
                 Err(bot::SendError::Rejected) => ResultInfo::Rejected { links: 0 },
@@ -232,6 +266,7 @@ pub fn deliver(
         match send(bot::Reply {
             text: batch.text,
             thread: request.thread,
+            buttons: batch.keys,
         }) {
             Ok(()) => {
                 sent += batch.ids.len();
