@@ -14,6 +14,9 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+#[path = "inbox/albums.rs"]
+mod albums;
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Item {
     pub id: i64,
@@ -26,6 +29,8 @@ pub struct Item {
     pub thread: Option<i64>,
     #[serde(default)]
     pub source: Option<crate::posting::TelegramSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<crate::cover::Asset>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -38,8 +43,22 @@ pub(crate) struct State {
     digest: crate::digest::Ledger,
     #[serde(default)]
     pub(crate) posts: BTreeMap<i64, Draft>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    albums: BTreeMap<String, albums::Album>,
 }
 
+impl State {
+    pub(crate) fn discard_album_sessions(&mut self) {
+        for (_, album) in std::mem::take(&mut self.albums) {
+            for mut pending in album.pending.values().cloned() {
+                album.apply(&mut pending.item);
+                self.items.push(pending.item);
+            }
+        }
+        self.items.sort_by_key(|item| std::cmp::Reverse(item.id));
+        self.items.truncate(500);
+    }
+}
 #[derive(Deserialize)]
 struct Envelope<T> {
     ok: bool,
@@ -79,6 +98,9 @@ struct Message {
     document: Option<Video>,
     animation: Option<Video>,
     reply_to_message: Option<Box<Message>>,
+    media_group_id: Option<String>,
+    #[serde(default)]
+    photo: Vec<Photo>,
 }
 
 impl Message {
@@ -116,6 +138,14 @@ struct BotInfo {
 #[derive(Deserialize)]
 struct Chat {
     id: i64,
+}
+
+#[derive(Deserialize)]
+struct Photo {
+    file_id: String,
+    file_size: Option<u64>,
+    width: u32,
+    height: u32,
 }
 
 #[derive(Deserialize)]
@@ -385,7 +415,14 @@ fn poll_at(
         let mut query = client
             .get(&format!("{api}/getUpdates"))
             .query("limit", "20")
-            .query("timeout", "5")
+            .query(
+                "timeout",
+                if state.albums.values().any(|album| !album.pending.is_empty()) {
+                    "1"
+                } else {
+                    "5"
+                },
+            )
             .query(
                 "allowed_updates",
                 r#"["message","channel_post","callback_query"]"#,
@@ -453,6 +490,23 @@ fn poll_at(
                 let owner = message
                     .sender_id()
                     .filter(|id| settings.permits_post_owner(Some(*id)));
+                if fresh
+                    && !from_archive
+                    && (from_stock || bot::belongs(settings.video_topic, thread))
+                    && !message.is_video()
+                    && albums::is_photo(&message)
+                {
+                    if let Some(key) = albums::key(&message) {
+                        state
+                            .albums
+                            .entry(key)
+                            .or_default()
+                            .note_image(&message, id, now);
+                        state.offset = Some(next);
+                        save_posts(&state_file, &state)?;
+                        continue;
+                    }
+                }
                 let normal_post = owner.is_some() && fresh && video_topic && message.is_video();
                 if custom_time {
                     if owner.is_some() && fresh && video_topic {
@@ -486,6 +540,7 @@ fn poll_at(
                         };
                         state.offset = Some(next);
                         if let Some(origin) = origin {
+                            let album = albums::key(&origin);
                             let key = TelegramRequest {
                                 bot: bot.to_owned(),
                                 chat,
@@ -509,26 +564,37 @@ fn poll_at(
                                 .and_then(|mut items| {
                                     items.pop().ok_or("Не удалось получить видео".to_owned())
                                 })
-                                .and_then(|item| Draft::from_item(key, item, settings, owner, now))
                             };
-                            match result {
-                                Ok(draft) => {
-                                    state.items.insert(0, draft.item.clone());
-                                    state.items.truncate(500);
-                                    changed = true;
-                                    state.posts.insert(id, draft);
-                                    save_posts(&state_file, &state)?;
-                                    match bot_post::send_card(&client, &api, &state.posts[&id]) {
-                                        Ok(message) => {
-                                            if let Some(draft) = state.posts.get_mut(&id) {
-                                                draft.message = Some(message);
-                                            }
-                                        }
-                                        Err(error) => {
-                                            state.posts.remove(&id);
-                                            let _ = tx.send(Event::Delivery(error));
-                                        }
+                            let draft = match result {
+                                Ok(mut item) => {
+                                    copy_stock_cover(&state.items, &mut item);
+                                    if let (Some(album), Some(phone), Some(_)) = (
+                                        album.filter(|_| item.cover.is_none()),
+                                        settings.phone.as_ref(),
+                                        item.path.as_ref(),
+                                    ) {
+                                        state.albums.entry(album).or_default().hold(
+                                            albums::Pending {
+                                                item,
+                                                request: Some(albums::Request {
+                                                    owner,
+                                                    phone: phone.clone(),
+                                                    thread: settings.video_topic,
+                                                }),
+                                            },
+                                            jobs::now(),
+                                        );
+                                        save_posts(&state_file, &state)?;
+                                        continue;
                                     }
+                                    Draft::from_item(key, item, settings, owner, now)
+                                }
+                                Err(error) => Err(error),
+                            };
+                            match draft {
+                                Ok(draft) => {
+                                    add_draft(&client, &api, &state_file, &mut state, draft, tx)?;
+                                    changed = true;
                                 }
                                 Err(error) => bot_post::send_text(&client, &api, settings, error),
                             }
@@ -577,6 +643,11 @@ fn poll_at(
                     let from_archive =
                         settings.archive_topic.is_some() && settings.archive_topic == thread;
                     if !from_archive && (from_stock || bot::belongs(topic, thread)) {
+                        let album = if is_video && fresh {
+                            albums::key(&message)
+                        } else {
+                            None
+                        };
                         for item in receive(
                             &client,
                             &api,
@@ -588,9 +659,18 @@ fn poll_at(
                             local,
                             bot_id(token),
                         )? {
-                            state.items.insert(0, item);
-                            state.items.truncate(500);
-                            changed = true;
+                            if let Some(key) = album.as_ref().filter(|_| item.path.is_some()) {
+                                state.albums.entry(key.clone()).or_default().hold(
+                                    albums::Pending {
+                                        item,
+                                        request: None,
+                                    },
+                                    jobs::now(),
+                                );
+                            } else {
+                                add_item(&mut state, item);
+                                changed = true;
+                            }
                         }
                     }
                 }
@@ -599,11 +679,146 @@ fn poll_at(
             crate::prefs::write_at(&state_file, &state)
                 .map_err(|_| "Не удалось сохранить входящее сообщение Telegram")?;
         }
+        changed |= finish_albums(
+            &client,
+            &api,
+            &file_api,
+            &dir,
+            &state_file,
+            settings,
+            local,
+            bot_number,
+            &mut state,
+            tx,
+        )?;
         if changed {
             let _ = tx.send(Event::Added(state.items.clone()));
         }
     }
     Ok(())
+}
+
+fn add_item(state: &mut State, item: Item) {
+    state.items.insert(0, item);
+    state.items.truncate(500);
+}
+
+fn copy_stock_cover(items: &[Item], item: &mut Item) {
+    let Some(source) = &item.source else { return };
+    if let Some(old) = items
+        .iter()
+        .find(|old| old.source.as_ref() == Some(source) && old.cover.is_some())
+    {
+        item.cover = old.cover.clone();
+        if item.caption.trim().is_empty() {
+            item.caption = old.caption.clone();
+        }
+    }
+}
+
+fn add_draft(
+    client: &ureq::Agent,
+    api: &str,
+    state_file: &Path,
+    state: &mut State,
+    draft: Draft,
+    tx: &mpsc::Sender<Event>,
+) -> Result<(), String> {
+    let id = draft.key.update;
+    add_item(state, draft.item.clone());
+    state.posts.insert(id, draft);
+    save_posts(state_file, state)?;
+    match bot_post::send_card(client, api, &state.posts[&id]) {
+        Ok(message) => state.posts.get_mut(&id).unwrap().message = Some(message),
+        Err(error) => {
+            state.posts.remove(&id);
+            let _ = tx.send(Event::Delivery(error));
+        }
+    }
+    save_posts(state_file, state)
+}
+
+fn finish_albums(
+    client: &ureq::Agent,
+    api: &str,
+    file_api: &str,
+    media: &Path,
+    state_file: &Path,
+    settings: &Settings,
+    local: bool,
+    bot: Option<&str>,
+    state: &mut State,
+    tx: &mpsc::Sender<Event>,
+) -> Result<bool, String> {
+    let now = jobs::now();
+    let ready: Vec<_> = state
+        .albums
+        .iter()
+        .filter(|(_, album)| album.ready(now))
+        .map(|(key, _)| key.clone())
+        .collect();
+    let mut changed = false;
+    for key in ready {
+        if let Err(error) = state
+            .albums
+            .get_mut(&key)
+            .unwrap()
+            .receive_cover(client, api, file_api, media, settings, local)
+        {
+            let _ = tx.send(Event::Delivery(format!(
+                "Обложка из Telegram пропущена · {error}"
+            )));
+        }
+        while let Some((id, mut pending)) = state.albums.get_mut(&key).unwrap().pending.pop_first()
+        {
+            state.albums[&key].apply(&mut pending.item);
+            let request = pending.request.filter(|request| {
+                settings.phone.as_deref() == Some(&request.phone)
+                    && settings.video_topic == request.thread
+                    && settings.permits_post_owner(Some(request.owner))
+            });
+            if let Some((request, bot)) = request.zip(bot) {
+                if state.posts.len() >= 100 {
+                    bot_post::send_text(
+                        client,
+                        api,
+                        settings,
+                        "Слишком много черновиков. Отмените ненужные черновики".into(),
+                    );
+                    add_item(state, pending.item);
+                } else {
+                    let request_key = TelegramRequest {
+                        bot: bot.to_owned(),
+                        chat: settings.chat,
+                        update: id,
+                    };
+                    match Draft::from_item(
+                        request_key,
+                        pending.item.clone(),
+                        settings,
+                        request.owner,
+                        now,
+                    ) {
+                        Ok(draft) => add_draft(client, api, state_file, state, draft, tx)?,
+                        Err(error) => {
+                            bot_post::send_text(client, api, settings, error);
+                            add_item(state, pending.item);
+                        }
+                    }
+                }
+            } else {
+                add_item(state, pending.item);
+            }
+            changed = true;
+            save_posts(state_file, state)?;
+        }
+    }
+    let previous = state.albums.len();
+    state.albums.retain(|_, album| !album.expired(now));
+    if changed || state.albums.len() != previous {
+        save_posts(state_file, state)?;
+    }
+    Ok(changed)
 }
 
 fn save_posts(path: &Path, state: &State) -> Result<(), String> {
@@ -799,17 +1014,13 @@ fn receive(
                 link: None,
                 thread,
                 source: None,
+                cover: None,
             }]
         };
         if video.file_size.is_some_and(|size| size > limit) {
             return Ok(rejected());
         }
-        let response = client
-            .get(&format!("{api}/getFile"))
-            .query("file_id", &video.file_id)
-            .call()
-            .map_err(|_| "Bot API не выдал файл. Приём остановлен на этом сообщении.")?;
-        let remote: FileInfo = decode(response)?;
+        let remote = file_info(client, api, &video.file_id)?;
         if remote.file_size.is_some_and(|size| size > limit) {
             return Ok(rejected());
         }
@@ -819,30 +1030,16 @@ fn receive(
             .ok_or("Bot API не вернул путь к файлу")?;
         let ext = extension(video.file_name.as_deref().unwrap_or(remote_path));
         let path = dir.join(format!("telegram-{id}.{ext}"));
-        let size = remote.file_size.or(video.file_size);
-        if local && Path::new(remote_path).is_absolute() {
-            if settings.media_root.trim().is_empty() {
-                return Err("Укажите разрешённую папку файлов локального Bot API".into());
-            }
-            let actual = bot::local_media(
-                Path::new(settings.media_root.trim()),
-                Path::new(remote_path),
-            )?;
-            let file = std::fs::File::open(actual)
-                .map_err(|_| "Не удалось открыть файл локального Bot API")?;
-            store(&path, file, size, limit)
-                .map_err(|_| "Не удалось сохранить полное видео Telegram")?;
-        } else {
-            if !safe_remote(remote_path) {
-                return Err("Неподдерживаемый путь файла Bot API".into());
-            }
-            let mut response = client
-                .get(&format!("{file_api}/{remote_path}"))
-                .call()
-                .map_err(|_| "Не удалось скачать видео Telegram")?;
-            store(&path, response.body_mut().as_reader(), size, limit)
-                .map_err(|_| "Не удалось сохранить полное видео Telegram")?;
-        }
+        save_media(
+            client,
+            file_api,
+            &path,
+            remote_path,
+            remote.file_size.or(video.file_size),
+            limit,
+            settings,
+            local,
+        )?;
         let source = if settings.stock_topic.is_some()
             && settings.stock_topic == thread
             && message.message_id > 0
@@ -873,6 +1070,7 @@ fn receive(
             link: None,
             thread,
             source,
+            cover: None,
         }])
     } else {
         let text = message.text.as_deref().unwrap_or_default();
@@ -902,9 +1100,50 @@ fn receive(
                 link: Some(link),
                 thread,
                 source: None,
+                cover: None,
             })
             .collect())
     }
+}
+
+fn file_info(client: &ureq::Agent, api: &str, file_id: &str) -> Result<FileInfo, String> {
+    let response = client
+        .get(&format!("{api}/getFile"))
+        .query("file_id", file_id)
+        .call()
+        .map_err(|_| "Bot API не выдал путь к файлу")?;
+    decode(response)
+}
+
+fn save_media(
+    client: &ureq::Agent,
+    file_api: &str,
+    path: &Path,
+    remote: &str,
+    size: Option<u64>,
+    limit: u64,
+    settings: &Settings,
+    local: bool,
+) -> Result<(), String> {
+    if local && Path::new(remote).is_absolute() {
+        if settings.media_root.trim().is_empty() {
+            return Err("Укажите разрешённую папку файлов локального Bot API".into());
+        }
+        let actual = bot::local_media(Path::new(settings.media_root.trim()), Path::new(remote))?;
+        let file = std::fs::File::open(actual)
+            .map_err(|_| "Не удалось открыть файл локального Bot API")?;
+        return store(path, file, size, limit)
+            .map_err(|_| "Не удалось сохранить полное вложение Telegram".into());
+    }
+    if !safe_remote(remote) {
+        return Err("Неподдерживаемый путь файла Bot API".into());
+    }
+    let mut response = client
+        .get(&format!("{file_api}/{remote}"))
+        .call()
+        .map_err(|_| "Не удалось скачать вложение Telegram")?;
+    store(path, response.body_mut().as_reader(), size, limit)
+        .map_err(|_| "Не удалось сохранить полное вложение Telegram".into())
 }
 
 fn plain_links(text: &str) -> impl Iterator<Item = &str> {
@@ -951,7 +1190,7 @@ fn store(path: &Path, source: impl Read, expected: Option<u64>, limit: u64) -> i
     let result = (|| -> io::Result<()> {
         let count = io::copy(&mut source.take(limit + 1), &mut target)?;
         if count == 0 || count > limit || expected.is_some_and(|length| length != count) {
-            return Err(io::Error::other("Incomplete or oversized video"));
+            return Err(io::Error::other("Incomplete or oversized Telegram file"));
         }
         target.flush()?;
         target.sync_all()

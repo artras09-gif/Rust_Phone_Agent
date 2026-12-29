@@ -407,6 +407,7 @@ pub fn create(parent: &Path, profile: &Path, mut data: Data) -> io::Result<Resul
     }
     data.preferences.routes = routes;
     for state in data.inboxes.values_mut() {
+        state.discard_album_sessions();
         for item in state
             .items
             .iter_mut()
@@ -414,6 +415,18 @@ pub fn create(parent: &Path, profile: &Path, mut data: Data) -> io::Result<Resul
         {
             if let Some(path) = &item.path {
                 item.path = writer.add(path)?.map(PathBuf::from);
+            }
+            if let Some(cover) = &mut item.cover {
+                if let Some(key) = writer.add(Path::new(&cover.path))? {
+                    let (hash, _) = asset_parts(&key)?;
+                    if hash == cover.fingerprint && writer.assets[&key] == cover.size {
+                        cover.path = key;
+                    } else {
+                        item.cover = None;
+                    }
+                } else {
+                    item.cover = None;
+                }
             }
         }
     }
@@ -551,6 +564,7 @@ pub fn restore(parent: &Path, base: &Path) -> io::Result<(Profile, ResultInfo)> 
     }
     data.preferences.reconnect = false;
     for (name, state) in &mut data.inboxes {
+        state.discard_album_sessions();
         if !valid_inbox(name) {
             return Err(invalid("Некорректное имя состояния Telegram"));
         }
@@ -564,6 +578,11 @@ pub fn restore(parent: &Path, base: &Path) -> io::Result<(Profile, ResultInfo)> 
                     .to_str()
                     .ok_or_else(|| invalid("Некорректное имя файла Telegram"))?;
                 item.path = Some(mapped(&future, contents, key)?);
+            }
+            if let Some(cover) = &mut item.cover {
+                cover.path = mapped(&future, contents, &cover.path)?
+                    .to_string_lossy()
+                    .into_owned();
             }
         }
         for draft in state.posts.values_mut() {

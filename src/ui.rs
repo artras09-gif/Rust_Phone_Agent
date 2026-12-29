@@ -270,10 +270,12 @@ impl Hub {
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .button("Обложка")
-                            .on_hover_text("JPG или PNG · TikTok и Instagram Reels")
+                            .on_hover_text("JPG, PNG или WebP · TikTok и Instagram Reels")
                             .clicked()
                         {
-                            match choose_file("Обложка JPG, PNG\0*.jpg;*.jpeg;*.png\0\0") {
+                            match choose_file(
+                                "Обложка JPG, PNG, WebP\0*.jpg;*.jpeg;*.png;*.webp\0\0",
+                            ) {
                                 Ok(Some(path)) => self.cover_path = Some(path),
                                 Ok(None) => {}
                                 Err(error) => self.notice = error,
@@ -2500,9 +2502,16 @@ impl Hub {
                             ui.label(status);
                         }
                         if let Some(path) = &item.path {
+                            if item.cover.is_some() {
+                                ui.label(RichText::new("С обложкой").color(MUTED));
+                            }
                             if ui.button("Подготовить задачу").clicked() {
-                                queued =
-                                    Some((path.clone(), item.caption.clone(), item.source.clone()));
+                                queued = Some((
+                                    path.clone(),
+                                    item.caption.clone(),
+                                    item.source.clone(),
+                                    item.cover.clone(),
+                                ));
                             }
                         }
                         if let Some(url) = &item.link {
@@ -2517,8 +2526,9 @@ impl Hub {
                     ui.separator();
                 }
             });
-        if let Some((path, caption, source)) = queued {
+        if let Some((path, caption, source, cover)) = queued {
             self.path = path.display().to_string();
+            self.cover_path = cover.as_ref().map(|asset| asset.path.clone());
             let phone = session.settings.phone.clone();
             if let Some(phone) = phone.as_deref() {
                 for row in &mut self.rows {
@@ -2530,6 +2540,7 @@ impl Hub {
                 path,
                 phone,
                 source,
+                cover,
             });
             self.caption = caption;
             self.page = Page::Posts;

@@ -258,6 +258,9 @@ fn card(draft: &Draft) -> Value {
             text.push_str(&format!("\n{} • {caption}", platform.detail().0));
         }
     }
+    if draft.item.cover.is_some() {
+        text.push_str("\nОбложка из альбома · TikTok и Instagram Reels");
+    }
     text.push_str("\n\nВыберите площадки и время публикации");
     json!({"text":text,"reply_markup":{"inline_keyboard":keys}})
 }
@@ -353,6 +356,14 @@ pub fn jobs_for(
         }
         posting::validate_route(&route, platform, Mode::Publish)
             .map_err(|error| format!("{name} • {error}"))?;
+        let cover = draft
+            .item
+            .cover
+            .clone()
+            .filter(|_| crate::cover::supported(platform.detail().1));
+        if cover.is_some() && !route.has_cover() {
+            return Err(format!("{name} • В назначенном маршруте нет шага обложки"));
+        }
         let caption = draft.caption(platform);
         if caption.len() > 8000 {
             return Err(format!("{name} • Описание слишком длинное"));
@@ -377,7 +388,7 @@ pub fn jobs_for(
                 manual_start: false,
                 telegram: archive.clone(),
                 telegram_request: Some(draft.key.clone()),
-                cover: None,
+                cover,
             }),
             result: None,
             analytics: None,

@@ -712,6 +712,17 @@ impl Hub {
         match result {
             Ok(mut tasks) => {
                 let cover_path = self.cover_path.clone();
+                let expected_cover = self.inbox_origin.as_ref().and_then(|origin| {
+                    if std::path::Path::new(&tasks[0].path) == origin.path {
+                        origin
+                            .cover
+                            .as_ref()
+                            .filter(|asset| cover_path.as_deref() == Some(&asset.path))
+                            .cloned()
+                    } else {
+                        None
+                    }
+                });
                 let (tx, rx) = mpsc::channel();
                 self.posting_pending = Some(rx);
                 self.notice = "Проверяю видео и очередь…".into();
@@ -726,6 +737,14 @@ impl Hub {
                                 .map(cover::Asset::from_path)
                                 .transpose()
                                 .map_err(|error| error.to_string())?;
+                            if let Some(expected) = &expected_cover {
+                                if asset.as_ref().is_none_or(|asset| {
+                                    asset.fingerprint != expected.fingerprint
+                                        || asset.size != expected.size
+                                }) {
+                                    return Err("Содержимое обложки из Telegram изменилось".into());
+                                }
+                            }
                             for task in &mut tasks {
                                 if let Some(plan) = &mut task.publication {
                                     if plan

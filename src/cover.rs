@@ -70,8 +70,11 @@ fn read_source(path: &Path) -> Result<Vec<u8>> {
 
 fn decode(bytes: &[u8]) -> Result<DynamicImage> {
     let format = image::guess_format(bytes)?;
-    if !matches!(format, ImageFormat::Jpeg | ImageFormat::Png) {
-        return Err("Для обложки нужен JPG или PNG".into());
+    if !matches!(
+        format,
+        ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP
+    ) {
+        return Err("Для обложки нужен JPG, PNG или WebP".into());
     }
     let mut limits = Limits::default();
     limits.max_image_width = Some(8192);

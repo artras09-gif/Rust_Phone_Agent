@@ -62,6 +62,212 @@ fn callback(update: i64, owner: i64, chat: i64, thread: i64, message: i64, actio
 }
 
 #[test]
+fn album_parts_survive_restart_and_attach_only_to_their_own_videos() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let image = image::RgbImage::from_pixel(48, 64, image::Rgb([140, 62, 18]));
+    let jpeg = root.join("first.jpg");
+    let webp = root.join("second.webp");
+    image.save(&jpeg).unwrap();
+    image.save(&webp).unwrap();
+    let video = root.join("sample.mp4");
+    std::fs::write(&video, b"album clip").unwrap();
+
+    let storage = || Storage {
+        state: root.join("state.json"),
+        media: root.join("download"),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let unlocked = Arc::new(AtomicBool::new(false));
+    let server_unlocked = unlocked.clone();
+    let server_quit = Arc::new(AtomicBool::new(false));
+    let stop_server = server_quit.clone();
+    let (position_tx, position_rx) = mpsc::sync_channel(1);
+    let server = std::thread::spawn(move || {
+        let mut position_tx = Some(position_tx);
+        let mut downloads = Vec::new();
+        let mut cards = Vec::<String>::new();
+        let update = |id, sender, thread, group, attachment: Value| {
+            let mut message = json!({
+                "message_id": id, "date": jobs::now(), "chat": {"id": -50},
+                "from": {"id": sender}, "message_thread_id": thread, "media_group_id": group
+            });
+            message
+                .as_object_mut()
+                .unwrap()
+                .extend(attachment.as_object().unwrap().clone());
+            json!({"update_id": id, "message": message})
+        };
+        let videos =
+            |name| json!({"video":{"file_id":name,"file_name":"sample.mp4","file_size":10}});
+        let photo = |id| {
+            json!({"photo":[
+                {"file_id":"thumbnail","width":24,"height":24},
+                {"file_id":id,"width":48,"height":64}
+            ]})
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !stop_server.load(Ordering::Acquire) && Instant::now() < deadline {
+            let (mut socket, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(error) => panic!("{error}"),
+            };
+            let (target, data) = request(&mut socket);
+            let result = if target.ends_with("/getMe") {
+                json!({"username":"FixtureBot"})
+            } else if target.contains("/getUpdates") {
+                if !target.contains("offset=") {
+                    json!([update(
+                        200,
+                        42,
+                        5,
+                        "photo-first",
+                        json!({
+                            "caption":"Текст с изображения",
+                            "document":{"file_id":"second-image","file_name":"second.webp","mime_type":"image/webp"}
+                        })
+                    )])
+                } else if target.contains("offset=201") && !server_unlocked.load(Ordering::Acquire)
+                {
+                    if let Some(position_tx) = position_tx.take() {
+                        position_tx.send(()).unwrap();
+                    }
+                    json!([])
+                } else if target.contains("offset=201") {
+                    json!([
+                        update(201, 42, 5, "video-first", videos("first-video")),
+                        update(202, 7, 5, "video-first", photo("wrong-sender")),
+                        update(203, 42, 5, "photo-first", videos("second-video")),
+                    ])
+                } else if target.contains("offset=204") {
+                    json!([
+                        update(204, 42, 8, "video-first", photo("wrong-topic")),
+                        update(205, 42, 5, "video-first", photo("first-image")),
+                    ])
+                } else {
+                    json!([])
+                }
+            } else if let Some(id) = target.split("file_id=").nth(1) {
+                downloads.push(id.to_owned());
+                let path = match id {
+                    "first-video" | "second-video" => &video,
+                    "first-image" => &jpeg,
+                    "second-image" => &webp,
+                    _ => panic!("Unrelated Telegram file was requested: {id}"),
+                };
+                json!({"file_path":path, "file_size":std::fs::metadata(path).unwrap().len()})
+            } else if target.ends_with("/sendMessage") {
+                assert_eq!(data["message_thread_id"], 5);
+                assert!(data["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Обложка из альбома"));
+                cards.push(data["text"].as_str().unwrap().to_owned());
+                json!({"message_id": 900+cards.len()})
+            } else {
+                panic!("Unexpected Bot API fixture request: {target}");
+            };
+            respond(&mut socket, result);
+        }
+        (downloads, cards)
+    });
+    let settings = Settings {
+        chat: -50,
+        owner: Some(42),
+        commands: true,
+        posting: true,
+        video_topic: Some(5),
+        phone: Some("registered-phone".into()),
+        endpoint: base,
+        media_root: root.display().to_string(),
+        ..Settings::default()
+    };
+    let start = || {
+        let settings = settings.clone();
+        let storage = storage();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let (tx, rx) = mpsc::channel();
+        let (writer, outgoing) = mpsc::sync_channel(4);
+        let worker = std::thread::spawn(move || {
+            let _writer = writer;
+            poll_at(
+                "123456:fixture_only_test_token",
+                &settings,
+                &worker_stop,
+                &tx,
+                outgoing,
+                storage,
+            )
+        });
+        (stop, rx, worker)
+    };
+    let (quit, _, worker) = start();
+    position_rx.recv_timeout(Duration::from_secs(4)).unwrap();
+    quit.store(true, Ordering::Release);
+    worker.join().unwrap().unwrap();
+    unlocked.store(true, Ordering::Release);
+    let (quit, rx, worker) = start();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let event = rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        match event {
+            Event::Added(items) if items.len() == 2 => break,
+            Event::Delivery(error) | Event::Error(error) => panic!("{error}"),
+            _ => {}
+        }
+    }
+    quit.store(true, Ordering::Release);
+    worker.join().unwrap().unwrap();
+    server_quit.store(true, Ordering::Release);
+    let (mut downloads, cards) = server.join().unwrap();
+    downloads.sort();
+    assert_eq!(
+        downloads,
+        ["first-image", "first-video", "second-image", "second-video"]
+    );
+    assert_eq!(cards.len(), 2);
+    assert!(cards
+        .iter()
+        .any(|text| text.contains("Текст с изображения")));
+    let state: State = serde_json::from_slice(&std::fs::read(storage().state).unwrap()).unwrap();
+    assert_eq!(state.posts.len(), 2);
+    for (id, expected) in [
+        (201, "telegram-cover-205.jpg"),
+        (203, "telegram-cover-200.webp"),
+    ] {
+        let mut draft = state.posts.get(&id).unwrap().clone();
+        let cover = draft.item.cover.as_ref().unwrap();
+        assert!(cover.path.ends_with(expected));
+        assert!(cover.prepare().is_ok());
+        draft.targets = [Platform::TikTok, Platform::Reels, Platform::Facebook].into();
+        draft.confirm(jobs::now() + 60).unwrap();
+        let queued = bot_post::jobs_for(
+            &draft,
+            &settings,
+            &Default::default(),
+            jobs::now(),
+            "Redmi",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(queued.len(), 3);
+        for job in &queued {
+            let plan = job.publication.as_ref().unwrap();
+            assert_eq!(plan.cover.is_some(), plan.platform != Platform::Facebook);
+        }
+    }
+}
+
+#[test]
 fn stock_reply_and_owner_confirmation_survive_restart_as_one_queue_request() {
     let root = std::env::temp_dir().join(format!(
         "phonehub-post-{}-{}",

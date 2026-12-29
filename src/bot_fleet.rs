@@ -131,6 +131,7 @@ pub struct Origin {
     pub path: PathBuf,
     pub phone: Option<String>,
     pub source: Option<posting::TelegramSource>,
+    pub cover: Option<crate::cover::Asset>,
 }
 
 pub struct Connection {
