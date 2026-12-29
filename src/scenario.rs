@@ -465,6 +465,131 @@ fn has_side_effect(step: &Step) -> bool {
     )
 }
 
+/// Имя шага для улик сбоя и сообщений.
+pub fn step_operation(step: &Step) -> &'static str {
+    match step {
+        Step::Open { .. } => "open",
+        Step::WaitForApp { .. } => "wait_for_app",
+        Step::Share { .. } => "share",
+        Step::WaitFor { .. } => "wait_for",
+        Step::Click { .. } => "click",
+        Step::FindAny { .. } => "find_any",
+        Step::AdvanceEditor { .. } => "advance_editor",
+        Step::FillField { .. } => "fill_field",
+        Step::SelectMedia { .. } => "select_media",
+        Step::SetAudience { .. } => "set_audience",
+        Step::Cover { .. } => "cover",
+        Step::PublishAny { .. } => "publish_any",
+        Step::Publish { .. } => "publish",
+        Step::Review { .. } => "review",
+        Step::HideKeyboard => "hide_keyboard",
+        Step::TextIn { .. } => "text_in",
+        Step::CaptionIn { .. } => "caption_in",
+        Step::Text { .. } => "text",
+        Step::Caption => "caption",
+        Step::Tap { .. } => "tap",
+        Step::Swipe { .. } => "swipe",
+        Step::Wait { .. } => "wait",
+        Step::Wake => "wake",
+        Step::Lock => "lock",
+        Step::Home => "home",
+        Step::Back => "back",
+    }
+}
+
+/// Сведения об упавшем навигационном шаге, которые получают улики сбоя,
+/// восстановление экрана и исправление маршрута.
+pub struct Failure<'a> {
+    pub step: usize,
+    pub operation: &'static str,
+    pub error: &'a str,
+    pub route: &'a Scenario,
+    pub goal: Option<&'a crate::escape::Goal>,
+    pub blocked: &'a [Selector],
+}
+
+/// Итог восстановления на упавшем навигационном шаге.
+pub enum Recovery {
+    /// Экран восстановлен, упавший шаг можно повторить.
+    Escaped,
+    /// Модель предложила исправленный маршрут: его пробуют с упавшего шага.
+    Repaired(Scenario),
+    /// Восстановить не удалось, вернуть исходную ошибку.
+    Unrecovered,
+}
+
+/// Сохранить улики сбоя навигационного шага: дерево экрана, кадр, номер и имя
+/// шага, текст ошибки. Папка с отметкой времени и площадкой создаётся в
+/// каталоге данных приложения.
+pub fn save_failure(
+    platform: &str,
+    step: usize,
+    operation: &str,
+    error: &str,
+    tree: &str,
+    shot: &[u8],
+) -> std::result::Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    let root = crate::prefs::data_path("failures")?;
+    save_failure_at(&root, platform, step, operation, error, tree, shot)
+}
+
+/// То же с явным каталогом улик (для проверок без рабочего профиля).
+pub fn save_failure_at(
+    root: &Path,
+    platform: &str,
+    step: usize,
+    operation: &str,
+    error: &str,
+    tree: &str,
+    shot: &[u8],
+) -> std::result::Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(root)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis();
+    let clean: String = platform
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let label = if clean.is_empty() {
+        "route".to_owned()
+    } else {
+        clean
+    };
+    let mut folder = None;
+    for attempt in 0..16u32 {
+        let name = if attempt == 0 {
+            format!("{label}-{stamp}")
+        } else {
+            format!("{label}-{stamp}-{attempt}")
+        };
+        let candidate = root.join(name);
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => {
+                folder = Some(candidate);
+                break;
+            }
+            Err(candidate_error)
+                if candidate_error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(candidate_error) => return Err(candidate_error.into()),
+        }
+    }
+    let folder = folder.ok_or("Не удалось создать папку улик")?;
+    std::fs::write(folder.join("tree.json"), tree)?;
+    if !shot.is_empty() {
+        std::fs::write(folder.join("shot.jpg"), shot)?;
+    }
+    let info = serde_json::json!({
+        "platform": platform,
+        "step": step,
+        "operation": operation,
+        "error": error,
+        "at": stamp,
+    });
+    std::fs::write(folder.join("step.json"), serde_json::to_vec_pretty(&info)?)?;
+    Ok(folder)
+}
+
 impl Scenario {
     pub fn load(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let bytes = std::fs::read(path)?;
@@ -735,7 +860,9 @@ impl Scenario {
             progress,
             send,
             cover,
-            &mut |_, _| Ok(false),
+            &mut |_: &Failure<'_>| Ok(Recovery::Unrecovered),
+            &mut |_: &Failure<'_>| {},
+            &mut |_: &Scenario| Err("Ревизия маршрута не сохраняется".into()),
         )
     }
 
@@ -770,9 +897,11 @@ impl Scenario {
         blocked
     }
 
-    /// Маршрут с выходом из незнакомого экрана. `recover` вызывается только
-    /// на навигационных шагах и только до первого действия с побочным эффектом:
-    /// прерванный маршрут и нажатие публикации не повторяются.
+    /// Маршрут с выходом из незнакомого экрана и исправлением навигационных
+    /// шагов. `recover` вызывается только на навигационных шагах и только до
+    /// первого действия с побочным эффектом: прерванный маршрут и нажатие
+    /// публикации не повторяются. `on_failure` получает улики сбоя, а
+    /// `commit` сохраняет исправленный маршрут как новую ревизию.
     #[allow(clippy::too_many_arguments)]
     pub fn run_with_recovery(
         &self,
@@ -783,7 +912,9 @@ impl Scenario {
         mut progress: impl FnMut(usize, usize, &str),
         mut send: impl FnMut(&str) -> Result<String, ScenarioError>,
         mut cover: impl FnMut(&crate::cover::Flow) -> Result<(), ScenarioError>,
-        recover: &mut dyn FnMut(&crate::escape::Goal, &[Selector]) -> Result<bool, ScenarioError>,
+        recover: &mut dyn FnMut(&Failure<'_>) -> Result<Recovery, Box<dyn std::error::Error>>,
+        on_failure: &mut dyn FnMut(&Failure<'_>),
+        commit: &mut dyn FnMut(&Scenario) -> Result<String, Box<dyn std::error::Error>>,
     ) -> Result<(usize, bool), Box<dyn std::error::Error>> {
         self.validate()?;
         if caption.len() > 8_000 {
@@ -832,6 +963,7 @@ impl Scenario {
             }
             stop()?;
             let mut retried = false;
+            let mut noted = false;
             let result = loop {
                 let attempt = (|| -> Result<(), Box<dyn std::error::Error>> {
                 let cmd = match step {
@@ -1229,19 +1361,117 @@ impl Scenario {
                 match attempt {
                     Ok(()) => break Ok(()),
                     Err(error) => {
-                        let goal = recovery_goal(step).filter(|_| !side_effect && !retried);
-                        let Some(goal) = goal else {
-                            break Err(error);
+                        let goal = recovery_goal(step);
+                        let error_text = error.to_string();
+                        let failure = Failure {
+                            step: i + 1,
+                            operation: step_operation(step),
+                            error: &error_text,
+                            route: self,
+                            goal: goal.as_ref(),
+                            blocked: &blocked,
                         };
+                        if !side_effect && !noted && crate::escape::editable(step) {
+                            noted = true;
+                            on_failure(&failure);
+                        }
+                        let recoverable = !side_effect && !retried && goal.is_some();
+                        if !recoverable {
+                            break Err(error);
+                        }
                         retried = true;
                         progress(
                             i + 1,
                             self.steps.len(),
                             "Неожиданный экран • выход по подсказке модели",
                         );
-                        match recover(&goal, &blocked) {
-                            Ok(true) => continue,
-                            Ok(false) => break Err(error),
+                        match recover(&failure) {
+                            Ok(Recovery::Escaped) => continue,
+                            Ok(Recovery::Unrecovered) => break Err(error),
+                            Ok(Recovery::Repaired(fixed)) => {
+                                if i >= fixed.steps.len() {
+                                    break Err(error);
+                                }
+                                let total = fixed.steps.len();
+                                let sub = Scenario {
+                                    name: fixed.name.clone(),
+                                    steps: fixed.steps[i..].to_vec(),
+                                };
+                                let outcome = {
+                                    // Типы обратных вызовов стираются до `dyn`: иначе
+                                    // рекурсивный вызов наращивает ссылки (`&&&…`) и
+                                    // компиляция упирается в предел инстанциации.
+                                    let progress_ref: &mut dyn FnMut(usize, usize, &str) =
+                                        &mut progress;
+                                    let mut sub_progress =
+                                        |index: usize, _total: usize, operation: &str| {
+                                            progress_ref(i + index, total, operation)
+                                        };
+                                    let mut no_recovery = |_: &Failure<'_>| {
+                                        Ok::<Recovery, Box<dyn std::error::Error>>(
+                                            Recovery::Unrecovered,
+                                        )
+                                    };
+                                    let mut no_evidence = |_: &Failure<'_>| {};
+                                    let mut no_commit = |_: &Scenario| {
+                                        Err::<String, Box<dyn std::error::Error>>(
+                                            "Ревизия маршрута не сохраняется".into(),
+                                        )
+                                    };
+                                    let inner_cancelled: &dyn Fn() -> bool = &cancelled;
+                                    let inner_progress: &mut dyn FnMut(usize, usize, &str) =
+                                        &mut sub_progress;
+                                    let inner_send: &mut dyn FnMut(
+                                        &str,
+                                    ) -> Result<String, ScenarioError> = &mut send;
+                                    let inner_cover: &mut dyn FnMut(
+                                        &crate::cover::Flow,
+                                    ) -> Result<(), ScenarioError> = &mut cover;
+                                    sub.run_with_recovery(
+                                        caption,
+                                        media,
+                                        allow_publish,
+                                        inner_cancelled,
+                                        inner_progress,
+                                        inner_send,
+                                        inner_cover,
+                                        &mut no_recovery,
+                                        &mut no_evidence,
+                                        &mut no_commit,
+                                    )
+                                };
+                                match outcome {
+                                    Ok((count, stopped)) => {
+                                        match commit(&fixed) {
+                                            Ok(name) => progress(
+                                                i + 1,
+                                                total,
+                                                &format!(
+                                                    "Маршрут исправлен моделью • ревизия {name}"
+                                                ),
+                                            ),
+                                            Err(save) => progress(
+                                                i + 1,
+                                                total,
+                                                &format!(
+                                                    "Ревизия маршрута не сохранена · {save}"
+                                                ),
+                                            ),
+                                        }
+                                        return Ok((i + count, stopped));
+                                    }
+                                    Err(trial) => {
+                                        progress(
+                                            i + 1,
+                                            total,
+                                            &format!(
+                                                "Пробный прогон исправленного маршрута не удался · {trial}"
+                                            ),
+                                        );
+                                        break Err(error);
+                                    }
+                                }
+                            }
                             Err(detail) => {
                                 break Err(format!("{error} · выход не выполнен: {detail}").into())
                             }
@@ -1287,7 +1517,11 @@ mod tests {
                     Ok("yes".into())
                 },
                 |_| Ok(()),
-                &mut |_, _| panic!("a draft check must not trigger recovery"),
+                &mut |_: &Failure<'_>| panic!("a draft check must not trigger recovery"),
+                &mut |failure: &Failure<'_>| {
+                    assert!(failure.goal.is_none());
+                },
+                &mut |_: &Scenario| panic!("a draft check must not save a route"),
             )
             .unwrap_err();
         assert!(error.to_string().contains("Открыт предыдущий черновик"));
@@ -1344,14 +1578,19 @@ mod tests {
                     Ok(if recovered.get() { "yes".into() } else { "no".into() })
                 },
                 |_| Ok(()),
-                &mut |goal, guards| {
+                &mut |failure: &Failure<'_>| {
                     attempts.set(attempts.get() + 1);
+                    let goal = failure.goal.expect("цель шага");
                     assert_eq!(goal.package, "io.phonehub.usb");
                     assert_eq!(goal.selectors.len(), 1);
-                    assert!(guards.is_empty());
+                    assert!(failure.blocked.is_empty());
+                    assert_eq!(failure.step, 1);
+                    assert_eq!(failure.operation, "wait_for");
                     recovered.set(true);
-                    Ok(true)
+                    Ok(Recovery::Escaped)
                 },
+                &mut |_: &Failure<'_>| {},
+                &mut |_: &Scenario| panic!("без исправления ревизия не сохраняется"),
             )
             .unwrap();
         assert_eq!(attempts.get(), 1);
@@ -1365,6 +1604,7 @@ mod tests {
         )
         .unwrap();
         let attempts = std::cell::Cell::new(0);
+        let evidence = std::cell::Cell::new(0);
         let error = recipe
             .run_with_recovery(
                 "",
@@ -1379,14 +1619,19 @@ mod tests {
                     Ok("OK".into())
                 },
                 |_| Ok(()),
-                &mut |_, _| {
+                &mut |_: &Failure<'_>| {
                     attempts.set(attempts.get() + 1);
-                    Ok(true)
+                    Ok(Recovery::Escaped)
                 },
+                &mut |_: &Failure<'_>| {
+                    evidence.set(evidence.get() + 1);
+                },
+                &mut |_: &Scenario| panic!("после побочного эффекта ревизия не сохраняется"),
             )
             .unwrap_err()
             .to_string();
         assert_eq!(attempts.get(), 0);
+        assert_eq!(evidence.get(), 0);
         assert!(error.contains("Шаг 2"));
     }
 
@@ -1396,6 +1641,7 @@ mod tests {
             r#"{"name":"Тест","steps":[{"op":"wait_for","selector":{"package":"io.phonehub.usb","text":"Готово"},"timeout_ms":100}]}"#,
         )
         .unwrap();
+        let evidence = std::cell::Cell::new(0);
         let error = recipe
             .run_with_recovery(
                 "",
@@ -1408,10 +1654,15 @@ mod tests {
                     Ok("no".into())
                 },
                 |_| Ok(()),
-                &mut |_, _| Ok(false),
+                &mut |_: &Failure<'_>| Ok(Recovery::Unrecovered),
+                &mut |_: &Failure<'_>| {
+                    evidence.set(evidence.get() + 1);
+                },
+                &mut |_: &Scenario| panic!("ревизия не сохраняется"),
             )
             .unwrap_err()
             .to_string();
+        assert_eq!(evidence.get(), 1, "улики сбоя сохраняются и без исправления");
         assert!(error.contains("Элемент не найден"));
     }
 
@@ -1431,10 +1682,12 @@ mod tests {
             |_, _, _| {},
             |cmd| Ok(if cmd.starts_with("exists ") { "no".into() } else { "OK".into() }),
             |_| Ok(()),
-            &mut |_, blocked| {
-                guards.replace(blocked.to_vec());
-                Ok(false)
+            &mut |failure: &Failure<'_>| {
+                guards.replace(failure.blocked.to_vec());
+                Ok(Recovery::Unrecovered)
             },
+            &mut |_: &Failure<'_>| {},
+            &mut |_: &Scenario| panic!("ревизия не сохраняется"),
         );
         assert_eq!(guards.borrow().len(), 2);
     }
@@ -1545,5 +1798,175 @@ mod tests {
                 |_| panic!("must not send")
             )
             .is_err());
+    }
+
+    #[test]
+    fn step_operations_are_named_for_evidence() {
+        assert_eq!(step_operation(&Step::WaitFor {
+            selector: Selector {
+                package: "p".into(),
+                id: None,
+                text: Some("a".into()),
+                contains: None,
+                description: None,
+                description_contains: None,
+                class_contains: None,
+                clickable: None,
+            },
+            timeout_ms: 8_000,
+        }), "wait_for");
+        assert_eq!(step_operation(&Step::Publish {
+            target: Selector {
+                package: "p".into(),
+                id: None,
+                text: Some("a".into()),
+                contains: None,
+                description: None,
+                description_contains: None,
+                class_contains: None,
+                clickable: None,
+            },
+            confirmation: Selector {
+                package: "p".into(),
+                id: None,
+                text: Some("b".into()),
+                contains: None,
+                description: None,
+                description_contains: None,
+                class_contains: None,
+                clickable: None,
+            },
+            timeout_ms: 8_000,
+        }), "publish");
+        assert_eq!(step_operation(&Step::Home), "home");
+        assert_eq!(step_operation(&Step::Lock), "lock");
+        assert_eq!(step_operation(&Step::Back), "back");
+    }
+
+    #[test]
+    fn failure_evidence_is_saved_in_a_timestamped_platform_folder() {
+        let root = std::env::temp_dir().join(format!("phonehub-failures-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let folder = save_failure_at(
+            &root,
+            "TikTok",
+            3,
+            "wait_for",
+            "Элемент не найден",
+            "[{\"package\":\"com.zhiliaoapp.musically\"}]",
+            &[1, 2, 3],
+        )
+        .unwrap();
+        let name = folder.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.starts_with("TikTok-"), "{name}");
+        assert!(name.len() > "TikTok-".len());
+        assert_eq!(
+            std::fs::read_to_string(folder.join("tree.json")).unwrap(),
+            "[{\"package\":\"com.zhiliaoapp.musically\"}]"
+        );
+        assert_eq!(std::fs::read(folder.join("shot.jpg")).unwrap(), vec![1, 2, 3]);
+        let info: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(folder.join("step.json")).unwrap()).unwrap();
+        assert_eq!(info["step"], 3);
+        assert_eq!(info["operation"], "wait_for");
+        assert_eq!(info["error"], "Элемент не найден");
+        assert_eq!(info["platform"], "TikTok");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn repaired_route_runs_from_the_failed_step_and_commits_a_revision() {
+        let recipe: Scenario = serde_json::from_str(
+            r#"{"name":"Тест","steps":[{"op":"click","selector":{"package":"io.phonehub.usb","text":"Шаг 1"}},{"op":"wait_for","selector":{"package":"io.phonehub.usb","text":"Старый"},"timeout_ms":100}]}"#,
+        )
+        .unwrap();
+        let fixed: Scenario = serde_json::from_str(
+            r#"{"name":"Тест","steps":[{"op":"click","selector":{"package":"io.phonehub.usb","text":"Шаг 1"}},{"op":"wait_for","selector":{"package":"io.phonehub.usb","text":"Новый"},"timeout_ms":100}]}"#,
+        )
+        .unwrap();
+        let clicks = std::cell::Cell::new(0);
+        let evidence = std::cell::Cell::new(0);
+        let committed = std::cell::RefCell::new(Vec::new());
+        let result = recipe
+            .run_with_recovery(
+                "",
+                None,
+                true,
+                || false,
+                |_, _, _| {},
+                |cmd| {
+                    if cmd.starts_with("click ") {
+                        clicks.set(clicks.get() + 1);
+                        return Ok("OK".into());
+                    }
+                    assert!(cmd.starts_with("exists "));
+                    Ok(if cmd.contains("Новый") {
+                        "yes".into()
+                    } else {
+                        "no".into()
+                    })
+                },
+                |_| Ok(()),
+                &mut |failure: &Failure<'_>| {
+                    assert_eq!(failure.step, 2);
+                    assert_eq!(failure.operation, "wait_for");
+                    assert!(failure.error.contains("Элемент не найден"));
+                    Ok(Recovery::Repaired(fixed.clone()))
+                },
+                &mut |failure: &Failure<'_>| {
+                    assert_eq!(failure.step, 2);
+                    evidence.set(evidence.get() + 1);
+                },
+                &mut |route: &Scenario| {
+                    committed.borrow_mut().push(route.clone());
+                    Ok("route-test-revision.json".to_owned())
+                },
+            )
+            .unwrap();
+        assert_eq!(result, (2, false));
+        assert_eq!(clicks.get(), 1, "шаг 1 не повторяется");
+        assert_eq!(evidence.get(), 1);
+        assert_eq!(committed.borrow().len(), 1);
+        assert!(matches!(
+            &committed.borrow()[0].steps[1],
+            Step::WaitFor { selector, .. } if selector.text.as_deref() == Some("Новый")
+        ));
+    }
+
+    #[test]
+    fn failed_repair_trial_keeps_the_original_error_and_route() {
+        let recipe: Scenario = serde_json::from_str(
+            r#"{"name":"Тест","steps":[{"op":"wait_for","selector":{"package":"io.phonehub.usb","text":"Старый"},"timeout_ms":100}]}"#,
+        )
+        .unwrap();
+        let fixed: Scenario = serde_json::from_str(
+            r#"{"name":"Тест","steps":[{"op":"wait_for","selector":{"package":"io.phonehub.usb","text":"Новый"},"timeout_ms":100}]}"#,
+        )
+        .unwrap();
+        let commits = std::cell::Cell::new(0);
+        let error = recipe
+            .run_with_recovery(
+                "",
+                None,
+                true,
+                || false,
+                |_, _, _| {},
+                |cmd| {
+                    assert!(cmd.starts_with("exists "));
+                    Ok("no".into())
+                },
+                |_| Ok(()),
+                &mut |_: &Failure<'_>| Ok(Recovery::Repaired(fixed.clone())),
+                &mut |_: &Failure<'_>| {},
+                &mut |_: &Scenario| {
+                    commits.set(commits.get() + 1);
+                    Ok("route-test-revision.json".to_owned())
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Шаг 1"));
+        assert!(error.contains("Элемент не найден"));
+        assert_eq!(commits.get(), 0, "при неудаче маршрут не сохраняется");
     }
 }

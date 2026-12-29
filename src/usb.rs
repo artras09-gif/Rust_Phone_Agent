@@ -454,6 +454,7 @@ impl Link {
                 "route_check_v1" => result.route_check = true,
                 "cover_v1" => result.cover = true,
                 "studio_cover_v1" => result.studio_cover = true,
+                "close" => result.close = true,
                 _ => {}
             }
         }
@@ -1025,23 +1026,56 @@ impl Link {
                 self.read_tree_command(command)
             };
             let send = |command: &str| guarded(command);
-            let mut recover = |goal: &crate::escape::Goal,
-                               guards: &[crate::scenario::Selector]|
-             -> std::result::Result<bool, Box<dyn std::error::Error>> {
+            let mut evidence = |failure: &crate::scenario::Failure<'_>| {
+                let platform = task
+                    .publication
+                    .as_ref()
+                    .map_or("route", |plan| plan.platform.detail().0);
+                let tree = guarded("tree").unwrap_or_default();
+                let mut shot = Vec::new();
+                if self.request("shot", &mut shot).is_err() {
+                    shot.clear();
+                }
+                match crate::scenario::save_failure(
+                    platform,
+                    failure.step,
+                    failure.operation,
+                    failure.error,
+                    &tree,
+                    &shot,
+                ) {
+                    Ok(folder) => {
+                        let _ = tx.send(Event::Progress(format!(
+                            "Улики сбоя сохранены · {}",
+                            folder.display()
+                        )));
+                    }
+                    Err(error) => {
+                        let _ = tx.send(Event::Progress(format!(
+                            "Улики сбоя не сохранены · {error}"
+                        )));
+                    }
+                }
+            };
+            let mut recover = |failure: &crate::scenario::Failure<'_>|
+             -> std::result::Result<crate::scenario::Recovery, Box<dyn std::error::Error>> {
+                let Some(goal) = failure.goal else {
+                    return Ok(crate::scenario::Recovery::Unrecovered);
+                };
                 let client = vision
                     .read()
                     .ok()
                     .and_then(|value| value.clone())
                     .filter(|client| client.active());
                 let Some(client) = client else {
-                    return Ok(false);
+                    return Ok(crate::scenario::Recovery::Unrecovered);
                 };
                 let mut send = |command: &str| guarded(command);
                 let mut ask =
                     |question: &str| client.suggest(crate::escape::INSTRUCTIONS, question);
                 let outcome = crate::escape::run(
                     goal,
-                    guards,
+                    failure.blocked,
                     &mut send,
                     &mut ask,
                     &cancelled,
@@ -1049,13 +1083,55 @@ impl Link {
                         let _ = tx.send(Event::Progress(line.to_owned()));
                     },
                 )?;
-                if !outcome.escaped {
-                    let _ = tx.send(Event::Progress(format!(
-                        "Выход не выполнен · {}",
-                        outcome.reason
-                    )));
+                if outcome.escaped {
+                    return Ok(crate::scenario::Recovery::Escaped);
                 }
-                Ok(outcome.escaped)
+                let _ = tx.send(Event::Progress(format!(
+                    "Выход не выполнен · {}",
+                    outcome.reason
+                )));
+                if check_plan.is_some() || task.publication.is_none() {
+                    return Ok(crate::scenario::Recovery::Unrecovered);
+                }
+                let tree = guarded("tree")?;
+                let nodes: Vec<crate::escape::Node> =
+                    serde_json::from_str(&tree).unwrap_or_default();
+                let entries = crate::escape::menu(&nodes, goal, failure.blocked);
+                let route_json = serde_json::to_string(failure.route)?;
+                let mut ask_repair =
+                    |instructions: &str, question: &str| client.suggest(instructions, question);
+                match crate::escape::repair(
+                    &route_json,
+                    failure.step,
+                    failure.error,
+                    goal,
+                    &entries,
+                    &mut ask_repair,
+                ) {
+                    Ok(fixed) => {
+                        let _ = tx.send(Event::Progress(
+                            "Маршрут исправлен моделью • пробный прогон с упавшего шага".into(),
+                        ));
+                        Ok(crate::scenario::Recovery::Repaired(fixed))
+                    }
+                    Err(reason) => {
+                        let _ = tx.send(Event::Progress(format!(
+                            "Исправление маршрута отклонено · {reason}"
+                        )));
+                        Ok(crate::scenario::Recovery::Unrecovered)
+                    }
+                }
+            };
+            let mut commit = |fixed: &crate::scenario::Scenario|
+             -> std::result::Result<String, Box<dyn std::error::Error>> {
+                let platform = task
+                    .publication
+                    .as_ref()
+                    .ok_or("Нет площадки публикации для ревизии маршрута")?
+                    .platform;
+                let mut prefs: crate::prefs::Preferences =
+                    crate::prefs::read("preferences.json").unwrap_or_default();
+                crate::posting::save_route_revision(fixed, platform, &mut prefs)
             };
             let live = task
                 .publication
@@ -1088,6 +1164,22 @@ impl Link {
                 }
             } else {
                 None
+            };
+            let used = task
+                .publication
+                .as_ref()
+                .map(|plan| plan.platform.detail().1);
+            // Закрывать приложение и гасить экран после публикации можно только при
+            // подтверждённой реальной публикации: в остальных случаях в редакторе
+            // может остаться черновик владельца, а после сбоя телефон нужен для проверки.
+            let cleanup = check_plan.is_none() && used.is_some() && live;
+            let finish_session = |package: &str| {
+                let _ = if self.capabilities().close {
+                    self.command(&format!("close {package}"))
+                } else {
+                    self.command("home")
+                };
+                let _ = self.command("lock");
             };
             let result = scenario.run_with_recovery(
                 &task.caption,
@@ -1134,6 +1226,8 @@ impl Link {
                     Ok(())
                 },
                 &mut recover,
+                &mut evidence,
+                &mut commit,
             );
             let (count, stopped_before_publish) = result?;
             if let Some((target, image)) = studio.filter(|_| !stopped_before_publish) {
@@ -1180,11 +1274,21 @@ impl Link {
             }
             if let Some(plan) = &task.publication {
                 let title = plan.platform.detail().0;
+                if cleanup {
+                    if let Some(package) = used {
+                        finish_session(package);
+                    }
+                }
                 return Ok(add_cover_result(if live {
                     format!("{title} • подтверждение публикации получено")
                 } else {
                     format!("{title} • видео передано в редактор")
                 }));
+            }
+            if cleanup {
+                if let Some(package) = used {
+                    finish_session(package);
+                }
             }
             return Ok(format!("Сценарий выполнен • {count} шагов"));
         }
@@ -1318,6 +1422,7 @@ pub struct Capabilities {
     pub route_check: bool,
     pub cover: bool,
     pub studio_cover: bool,
+    pub close: bool,
 }
 
 impl Capabilities {
