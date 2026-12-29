@@ -3,6 +3,18 @@ use crate::posting;
 use eframe::egui::{self, Color32, RichText};
 use std::time::{Duration, Instant};
 
+/// Насколько лента соцсети уже настроена: считается по последним
+/// разобранным кадрам и отчётам сессий телефона.
+#[derive(Clone, Copy, Default)]
+pub(super) struct TuningRow {
+    pub platform: crate::feed::Platform,
+    pub frames: usize,
+    pub language_share: Option<f32>,
+    pub topic_share: Option<f32>,
+    pub likes: u32,
+    pub sessions: usize,
+}
+
 pub(super) struct ContentView {
     phone: Option<String>,
     days: u64,
@@ -452,6 +464,79 @@ impl Hub {
             }
             if !shown {
                 ui.label(RichText::new("Очередь пуста").color(MUTED));
+            }
+        });
+        ui.add_space(10.);
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Недавно завершённые");
+            let focused = self
+                .rows
+                .get(self.focus)
+                .and_then(|row| row.identity.as_deref());
+            let mut retry = None;
+            let mut listed = false;
+            for (i, job) in self
+                .jobs
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, job)| {
+                    matches!(
+                        job.status,
+                        Status::Done | Status::Failed | Status::Cancelled
+                    ) && focused.is_none_or(|phone| phone == job.phone)
+                })
+                .take(15)
+            {
+                listed = true;
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        let name = std::path::Path::new(&job.path)
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy();
+                        let title = if name.is_empty() {
+                            job.feed
+                                .as_ref()
+                                .map(|feed| feed.platform.title())
+                                .or_else(|| job.scenario.as_ref().map(|route| route.name.as_str()))
+                                .unwrap_or("Задание")
+                        } else {
+                            name.as_ref()
+                        };
+                        ui.label(RichText::new(title).strong());
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {}",
+                                self.alias_for(&job.phone, &job.model),
+                                jobs::display_time(
+                                    job.result.as_ref().map_or(job.at, |result| result.at)
+                                )
+                            ))
+                            .color(MUTED),
+                        );
+                        if let Some(result) = &job.result {
+                            ui.label(RichText::new(&result.text).color(MUTED));
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        status_badge(ui, job.status.label(), job_color(job.status));
+                        if job.status == Status::Failed && ui.small_button("Повторить").clicked()
+                        {
+                            retry = Some(i);
+                        }
+                    });
+                });
+            }
+            if !listed {
+                ui.label(RichText::new("Завершённых заданий пока нет").color(MUTED));
+            }
+            if let Some(index) = retry {
+                if let Err(text) = self.retry_job(index) {
+                    self.notice = text;
+                }
             }
         });
         ui.add_space(10.);
@@ -2928,6 +3013,91 @@ impl Hub {
 }
 
 impl Hub {
+    /// Насколько лента каждой соцсети уже настроена: последние 40 разобранных
+    /// кадров телефона и отчёты его сессий.
+    fn refresh_tuning(&mut self) {
+        let Some(phone) = self.rows.get(self.focus).and_then(|row| row.identity.clone()) else {
+            self.tuning.clear();
+            self.tuning_phone = None;
+            return;
+        };
+        if self.tuning_phone.as_deref() == Some(phone.as_str())
+            && self
+                .tuning_updated
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+        {
+            return;
+        }
+        self.tuning_phone = Some(phone.clone());
+        self.tuning_updated = Some(Instant::now());
+        let interests = self
+            .preferences
+            .interests
+            .get(&phone)
+            .cloned()
+            .unwrap_or_default();
+        let recent = crate::content::Store::profile()
+            .and_then(|store| store.recent(Some(&phone), 240))
+            .unwrap_or_default();
+        let mut rows = Vec::new();
+        for platform in [
+            crate::feed::Platform::TikTok,
+            crate::feed::Platform::Shorts,
+            crate::feed::Platform::Reels,
+        ] {
+            let mut frames = 0_usize;
+            let (mut language_hits, mut language_seen) = (0_usize, 0_usize);
+            let (mut topic_hits, mut topic_seen) = (0_usize, 0_usize);
+            for item in recent
+                .iter()
+                .filter(|item| item.platform == platform)
+                .take(40)
+            {
+                let text = format!(
+                    "{} {} {}",
+                    item.caption, item.result.topic, item.result.onscreen
+                );
+                let class = crate::feed::classify_detailed(&text, &interests);
+                frames += 1;
+                if let Some(matched) = class.language_matched {
+                    language_seen += 1;
+                    if matched {
+                        language_hits += 1;
+                    }
+                }
+                if let Some(matched) = class.topic_matched {
+                    topic_seen += 1;
+                    if matched {
+                        topic_hits += 1;
+                    }
+                }
+            }
+            let (likes, sessions) = self
+                .jobs
+                .iter()
+                .filter(|job| job.phone == phone)
+                .filter(|job| {
+                    job.feed
+                        .as_ref()
+                        .is_some_and(|feed| feed.platform == platform)
+                })
+                .filter_map(|job| job.feed_report.as_ref())
+                .fold((0_u32, 0_usize), |(likes, sessions), report| {
+                    (likes + report.likes, sessions + 1)
+                });
+            rows.push(TuningRow {
+                platform,
+                frames,
+                language_share: (language_seen > 0)
+                    .then(|| language_hits as f32 / language_seen as f32),
+                topic_share: (topic_seen > 0).then(|| topic_hits as f32 / topic_seen as f32),
+                likes,
+                sessions,
+            });
+        }
+        self.tuning = rows;
+    }
+
     fn feed_page(&mut self, ui: &mut egui::Ui) {
         use crate::feed::Platform;
         ui.horizontal_wrapped(|ui| {
@@ -3014,6 +3184,38 @@ impl Hub {
                 "Паузы разной длины, лайки, редкие комментарии, «отвлечения» и досмотры. Без него — ровные паузы и только просмотр.",
             );
         });
+        ui.separator();
+        ui.heading("Насколько ленты уже настроены");
+        ui.label(
+            RichText::new(
+                "Считаю по последним 40 разобранным кадрам и отчётам сессий выбранного телефона. Язык лента понимает быстрее, тему — медленнее.",
+            )
+            .color(MUTED),
+        );
+        self.refresh_tuning();
+        for row in &self.tuning {
+            ui.horizontal_wrapped(|ui| {
+                row_cell(ui, row.platform.title(), 130.);
+                ui.label(format!("кадров {}", row.frames));
+                ui.label(match row.language_share {
+                    Some(share) => format!("на нужном языке {}%", (share * 100.).round()),
+                    None => "язык не проверяю".to_owned(),
+                });
+                ui.label(match row.topic_share {
+                    Some(share) => format!("по теме {}%", (share * 100.).round()),
+                    None => "тема не задана".to_owned(),
+                });
+                ui.label(format!("сессий {} · лайков {}", row.sessions, row.likes));
+            });
+        }
+        if self.tuning.iter().all(|row| row.frames == 0) {
+            ui.label(
+                RichText::new(
+                    "Разобранных кадров пока нет — включите разбор в параметрах запуска.",
+                )
+                .color(MUTED),
+            );
+        }
         ui.separator();
         ui.heading("Как это работает");
         ui.label(
