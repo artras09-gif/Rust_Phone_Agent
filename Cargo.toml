@@ -1,6 +1,6 @@
 [package]
 name="PhoneHubUsb"
-version="0.41.0"
+version="0.42.0"
 edition="2021"
 [dependencies]
 eframe={version="0.31",default-features=false,features=["glow","default_fonts"]}

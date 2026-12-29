@@ -16,6 +16,9 @@ import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.ArrayDeque
+import kotlin.math.abs
+
+private const val STUDIO = "com.google.android.apps.youtube.creator"
 
 class ScreenUi(private val service: Control) {
     private fun power() = service.getSystemService(PowerManager::class.java)
@@ -133,6 +136,8 @@ class ScreenUi(private val service: Control) {
             val kind = node.className?.toString().orEmpty()
             cells.put(JSONObject()
                 .put("bounds", JSONArray(listOf(bounds.left, bounds.top, bounds.right, bounds.bottom)))
+                .put("text", node.text?.toString().orEmpty().take(250))
+                .put("description", node.contentDescription?.toString().orEmpty().take(250))
                 .put("image", kind.contains("Image", true) || kind.contains("Texture", true) ||
                     listOf("thumbnail", "preview", "cover_photo").any { id.contains(it, true) } ||
                     (node.isClickable && node.text.isNullOrBlank()))
@@ -144,7 +149,7 @@ class ScreenUi(private val service: Control) {
 
     fun coverChoose(request: JSONObject) {
         val pkg = request.getString("package")
-        require(pkg in setOf("com.zhiliaoapp.musically", "com.instagram.android",
+        require(pkg in setOf("com.zhiliaoapp.musically", "com.instagram.android", STUDIO,
             "com.google.android.providers.media.module", "com.android.providers.media.module",
             "com.google.android.documentsui", "com.android.documentsui", "com.miui.gallery"))
         val coordinates = request.getJSONArray("bounds")
@@ -162,6 +167,36 @@ class ScreenUi(private val service: Control) {
             .distinct().toList()
         check(controls.size == 1) { "Клетка галереи изменилась или неоднозначна" }
         performClick(controls.single(), pkg, snapshot, blockedSelectors(request))
+    }
+
+    fun studioContent(request: JSONObject) {
+        val snapshot = nodes(STUDIO)
+        val root = boundsOf(snapshot.firstOrNull() ?: error("Studio не открыта"))
+        val width = root.width()
+        val height = root.height()
+        check(width > 0 && height > width) { "Нижняя панель Studio не подтверждена" }
+        val tabs = snapshot.filter { node ->
+            val bounds = boundsOf(node)
+            node.packageName?.toString() == STUDIO && !node.isPassword && node.isVisibleToUser &&
+                bounds.top - root.top >= height * 85 / 100 && bounds.bottom <= root.bottom &&
+                bounds.height() in (height / 40)..(height / 10) &&
+                bounds.width() in (width * 16 / 100)..(width * 23 / 100)
+        }.groupBy { node -> ((boundsOf(node).centerX() - root.left) * 5 / width).coerceIn(0, 4) }
+        check(tabs.size == 5 && tabs.all { (index, group) ->
+            group.any { abs(boundsOf(it).centerX() - root.left - (2 * index + 1) * width / 10) <= width / 25 }
+        }) { "Пять вкладок Studio не подтверждены" }
+        val content = tabs.getValue(1).mapNotNull { clickTarget(it, STUDIO) }.distinct().singleOrNull()
+            ?: error("Вторая вкладка Studio не найдена однозначно")
+        check(content in tabs.getValue(1)) { "Кнопка «Контент» вышла за границы вкладки" }
+        performClick(content, STUDIO, snapshot, blockedSelectors(request))
+    }
+
+    fun studioRefresh() {
+        check(nodes(STUDIO).any { node ->
+            node.packageName?.toString() == STUDIO && node.isVisibleToUser && node.isSelected &&
+                listOf(node.text, node.contentDescription).any { it?.toString() in setOf("Shorts", "YouTube Shorts") }
+        }) { "Список Shorts больше не открыт" }
+        service.gesture(listOf("swipe", "5000", "3000", "5000", "6600"))
     }
 
     fun fillEditor(request:JSONObject){

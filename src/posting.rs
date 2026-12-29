@@ -26,6 +26,10 @@ pub const PLATFORMS: [Platform; 5] = [
 ];
 
 impl Platform {
+    pub fn supports_cover(self) -> bool {
+        crate::cover::supported(self.detail().1) || self == Self::Shorts
+    }
+
     pub fn default_route(self) -> &'static str {
         if self == Self::TikTok {
             self.phoneagent()
@@ -140,6 +144,38 @@ pub struct TelegramArchive {
 pub struct ResultInfo {
     pub at: u64,
     pub text: String,
+}
+
+pub fn validate_cover_route(
+    route: &Scenario,
+    platform: Platform,
+    mode: Mode,
+    caption: &str,
+) -> Result<(), String> {
+    if platform != Platform::Shorts {
+        return route
+            .has_cover()
+            .then_some(())
+            .ok_or_else(|| "В назначенном маршруте нет шага обложки".into());
+    }
+    if mode != Mode::Publish {
+        return Err("Значок Shorts настраивается после подтверждённой загрузки".into());
+    }
+    if crate::scenario::field_text(caption, crate::scenario::MediaField::Title).is_empty() {
+        return Err("Для обложки Shorts укажите название ролика в первой строке описания".into());
+    }
+    if !route.steps.iter().any(|step| {
+        matches!(
+            step,
+            Step::FillField {
+                field: crate::scenario::MediaField::Title,
+                ..
+            }
+        )
+    }) {
+        return Err("Для значка Shorts маршрут должен заполнять поле названия".into());
+    }
+    Ok(())
 }
 
 pub fn validate_route(route: &Scenario, platform: Platform, mode: Mode) -> Result<(), String> {

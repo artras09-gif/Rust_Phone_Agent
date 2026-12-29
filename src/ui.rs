@@ -272,12 +272,17 @@ impl Hub {
                     ui.checkbox(&mut self.posting_targets[i], platform.detail().0);
                 }
             });
-            if self.posting_targets[0] || self.posting_targets[1] || self.cover_path.is_some() {
+            if posting::PLATFORMS
+                .iter()
+                .enumerate()
+                .any(|(index, platform)| self.posting_targets[index] && platform.supports_cover())
+                || self.cover_path.is_some()
+            {
                 ui.add_enabled_ui(!busy, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .button("Обложка")
-                            .on_hover_text("JPG, PNG или WebP · TikTok и Instagram Reels")
+                            .on_hover_text("JPG, PNG или WebP · TikTok, Reels и YouTube Shorts")
                             .clicked()
                         {
                             match choose_file(

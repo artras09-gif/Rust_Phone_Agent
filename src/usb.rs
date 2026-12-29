@@ -421,6 +421,7 @@ impl Link {
                 "receipts_v1" => result.receipts = true,
                 "route_check_v1" => result.route_check = true,
                 "cover_v1" => result.cover = true,
+                "studio_cover_v1" => result.studio_cover = true,
                 _ => {}
             }
         }
@@ -828,9 +829,6 @@ impl Link {
             if crate::posting::is_check(task) && !capabilities.route_check {
                 return Err("Для проверки маршрута нужен APK 0.18".into());
             }
-            if cover_asset.is_some() && (!capabilities.cover || !scenario.has_cover()) {
-                return Err("Для обложки нужен APK 0.19 и шаг обложки в маршруте".into());
-            }
         }
         if let Some(plan) = &task.publication {
             let route = task
@@ -838,6 +836,17 @@ impl Link {
                 .as_ref()
                 .ok_or("Маршрут публикации не задан")?;
             crate::posting::validate_route(route, plan.platform, plan.mode)?;
+            if cover_asset.is_some() {
+                crate::posting::validate_cover_route(
+                    route,
+                    plan.platform,
+                    plan.mode,
+                    &task.caption,
+                )?;
+                if !self.capabilities().can_cover(plan.platform) {
+                    return Err("Обновите APK на телефоне для работы с обложкой".into());
+                }
+            }
         }
         let check_plan = task
             .publication
@@ -888,8 +897,34 @@ impl Link {
                 .publication
                 .as_ref()
                 .is_some_and(|plan| plan.mode == crate::posting::Mode::Publish);
+            let studio_cover = task.publication.as_ref().is_some_and(|plan| {
+                live && plan.platform == crate::posting::Platform::Shorts && plan.cover.is_some()
+            });
             let mut uploaded_cover = None;
             let mut cover_result = None;
+            let studio = if let Some(asset) = cover_asset.filter(|_| studio_cover) {
+                let _ = tx.send(Event::Progress(
+                    "Значок Shorts • проверяю список в Studio".into(),
+                ));
+                let prepare = || -> Result<_> {
+                    let image = asset.prepare()?;
+                    self.unlock_by_swipe()?;
+                    let target =
+                        crate::cover::studio::before_upload(self, &task.caption, &cancelled)?;
+                    Ok((target, image))
+                };
+                match prepare() {
+                    Ok(prepared) => Some(prepared),
+                    Err(error) => {
+                        let detail = format!("Значок Shorts пропущен · {error}");
+                        let _ = tx.send(Event::Progress(detail.clone()));
+                        cover_result = Some(detail);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let result = scenario.run_with_cover(
                 &task.caption,
                 file.as_deref(),
@@ -936,6 +971,25 @@ impl Link {
                 },
             );
             let (count, stopped_before_publish) = result?;
+            if let Some((target, image)) = studio.filter(|_| !stopped_before_publish) {
+                let _ = tx.send(Event::Progress(
+                    "Загрузка подтверждена • ищу ролик в Studio".into(),
+                ));
+                let mut apply = || -> Result<()> {
+                    if cancelled() {
+                        return Err("Задание остановлено после загрузки".into());
+                    }
+                    self.unlock_by_swipe()?;
+                    uploaded_cover = Some(self.upload_cover(&image, &cancelled)?);
+                    crate::cover::studio::after_upload(self, &target, &image, &cancelled)
+                };
+                let detail = match apply() {
+                    Ok(()) => "Значок Shorts сохранён и подтверждён в Studio".into(),
+                    Err(error) => format!("Значок Shorts · {error}"),
+                };
+                let _ = tx.send(Event::Progress(detail.clone()));
+                cover_result = Some(detail);
+            }
             if let Some(name) = uploaded_cover.filter(|_| !cancelled()) {
                 if self.command(&format!("drop_cover {name}")).is_err() {
                     let _ = tx.send(Event::Progress(
@@ -1033,7 +1087,7 @@ impl Link {
 
 impl crate::cover::Screen for Link {
     fn command(&self, cmd: &str) -> Result<String> {
-        Link::command(self, cmd)
+        self.read_tree_command(cmd)
     }
 
     fn cover_snapshot(&self) -> Result<String> {
@@ -1098,6 +1152,17 @@ pub struct Capabilities {
     pub receipts: bool,
     pub route_check: bool,
     pub cover: bool,
+    pub studio_cover: bool,
+}
+
+impl Capabilities {
+    pub fn can_cover(self, platform: crate::posting::Platform) -> bool {
+        if platform == crate::posting::Platform::Shorts {
+            self.cover && self.studio_cover
+        } else {
+            self.cover
+        }
+    }
 }
 
 fn tiktok_first_video(tree: &str, duration: f64) -> Result<Option<serde_json::Value>> {

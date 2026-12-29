@@ -360,11 +360,12 @@ pub fn jobs_for(
             .item
             .cover
             .clone()
-            .filter(|_| crate::cover::supported(platform.detail().1));
-        if cover.is_some() && !route.has_cover() {
-            return Err(format!("{name} • В назначенном маршруте нет шага обложки"));
-        }
+            .filter(|_| platform.supports_cover());
         let caption = draft.caption(platform);
+        if cover.is_some() {
+            posting::validate_cover_route(&route, platform, Mode::Publish, caption)
+                .map_err(|error| format!("{name} • {error}"))?;
+        }
         if caption.len() > 8000 {
             return Err(format!("{name} • Описание слишком длинное"));
         }

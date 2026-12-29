@@ -6,6 +6,9 @@ use std::io::{Cursor, Read};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+#[path = "cover/studio.rs"]
+pub mod studio;
+
 type Error = Box<dyn std::error::Error>;
 type Result<T> = std::result::Result<T, Error>;
 const MAX_SOURCE: u64 = 20 * 1024 * 1024;
@@ -234,6 +237,10 @@ struct Node {
     bounds: Area,
     image: bool,
     id: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    description: String,
 }
 
 #[derive(Deserialize)]
@@ -261,23 +268,39 @@ impl Snapshot {
     }
 
     fn matches_preview(&self, frame: &RgbImage, source: &RgbImage, selectors: &[Selector]) -> bool {
-        self.nodes.iter().any(|node| {
-            let Some((w, h)) = node.bounds.dimensions() else {
-                return false;
-            };
-            let named = selectors.iter().any(|selector| {
+        let named = |node: &Node| {
+            selectors.iter().any(|selector| {
                 selector.id.as_ref().is_some_and(|id| {
                     &node.id == id || node.id.rsplit('/').next() == Some(id.as_str())
+                }) || selector.contains.as_ref().is_some_and(|label| {
+                    let label = label.to_lowercase();
+                    node.text.to_lowercase().contains(&label)
+                        || node.description.to_lowercase().contains(&label)
                 })
+            })
+        };
+        if self.nodes.iter().any(named) {
+            return self.nodes.iter().filter(|node| named(node)).any(|node| {
+                likeness(frame, node.bounds, source).is_some_and(|score| score <= MATCH_LIMIT)
             });
-            let tall = node.image
+        }
+        if !selectors.is_empty() && self.package != studio::PACKAGE {
+            return false;
+        }
+        let mut tall = self.nodes.iter().filter_map(|node| {
+            let (w, h) = node.bounds.dimensions()?;
+            (node.image
                 && w >= frame.width() / 3
                 && h > w
                 && u64::from(w) * u64::from(h)
-                    < u64::from(frame.width()) * u64::from(frame.height()) * 4 / 5;
-            (named || selectors.is_empty() && tall)
-                && likeness(frame, node.bounds, source).is_some_and(|score| score <= MATCH_LIMIT)
-        })
+                    < u64::from(frame.width()) * u64::from(frame.height()) * 4 / 5)
+                .then_some(node.bounds)
+        });
+        if self.package == studio::PACKAGE {
+            best_cell(frame, tall, source).is_some()
+        } else {
+            tall.any(|area| likeness(frame, area, source).is_some_and(|score| score <= MATCH_LIMIT))
+        }
     }
 }
 

@@ -102,7 +102,7 @@ internal class Session(
         const val ROUTE_CHECK_SHA256 = "599e3fba3224b083a0302947bf1bf669052a8320ff92b115a1d35c2a5e9934ec"
         const val COVER_DIRECTORY = "Pictures/PhoneHub/Covers/"
         val coverName = Regex("phonehub-cover-[0-9a-f]{64}\\.jpg")
-        val tracked = setOf("tap", "swipe", "click", "check_click", "cover_choose", "feed_swipe", "feed_guarded", "lock",
+        val tracked = setOf("tap", "swipe", "click", "check_click", "cover_choose", "studio_content", "studio_refresh", "feed_swipe", "feed_guarded", "lock",
             "share_to", "fill_field", "text_in", "hide_keyboard", "text", "open", "home",
             "back", "recent", "share", "end")
     }
@@ -237,7 +237,7 @@ internal class Session(
         when(parts.first()) {
             "identity" -> ok(service.identity())
             "agent_version" -> ok(service.packageManager.getPackageInfo(service.packageName, 0).versionName.orEmpty())
-            "features" -> ok("scenario,screen_state,share_to,media_name,projection,selectors_v2,feed_v1,link_inbox,health_v1,editor_v1,feed_guard_v2,usb_watch_v1,usb_background_v1,wss_v1,receipts_v1,route_check_v1,cover_v1")
+            "features" -> ok("scenario,screen_state,share_to,media_name,projection,selectors_v2,feed_v1,link_inbox,health_v1,editor_v1,feed_guard_v2,usb_watch_v1,usb_background_v1,wss_v1,receipts_v1,route_check_v1,cover_v1,studio_cover_v1")
             "run_once" -> runOnce(command.substringAfter(' ', ""))
             "command_results" -> {
                 val ids = command.substringAfter(' ', "").split(',')
@@ -290,6 +290,8 @@ internal class Session(
             "tree" -> stream(ui.tree().byteInputStream())
             "cover_tree" -> stream(ui.coverTree().byteInputStream())
             "cover_choose" -> { ui.coverChoose(org.json.JSONObject(command.substringAfter(" "))); ok() }
+            "studio_content" -> { ui.studioContent(org.json.JSONObject(command.substringAfter(" "))); ok() }
+            "studio_refresh" -> { ui.studioRefresh(); ok() }
             "put_cover" -> { beginCover(command.substringAfter(" ")); ok() }
             "drop_cover" -> { dropCover(command.substringAfter(" ")); ok() }
             "exists" -> ok(if(ui.inspect(command.substringAfter(" "),false)) "yes" else "no")

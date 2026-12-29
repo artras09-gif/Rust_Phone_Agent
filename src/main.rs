@@ -618,8 +618,8 @@ impl Hub {
                 if !self.posting_targets[index] {
                     continue;
                 }
-                let (name, package, _) = platform.detail();
-                let needs_cover = self.cover_path.is_some() && cover::supported(package);
+                let name = platform.detail().0;
+                let needs_cover = self.cover_path.is_some() && platform.supports_cover();
                 let route_name = self
                     .preferences
                     .routes
@@ -636,10 +636,11 @@ impl Hub {
                 }
                 posting::validate_route(&route, platform, mode)
                     .map_err(|e| format!("{name} • {e}"))?;
-                if needs_cover && !route.has_cover() {
-                    return Err(format!("{name} • В назначенном маршруте нет шага обложки"));
-                }
                 let caption = &self.caption;
+                if needs_cover {
+                    posting::validate_cover_route(&route, platform, mode, caption)
+                        .map_err(|error| format!("{name} • {error}"))?;
+                }
                 if caption.len() > 8000 {
                     return Err(format!("{name} • Описание слишком длинное"));
                 }
@@ -651,7 +652,7 @@ impl Hub {
                 {
                     if (route.needs_extended_agent() && !row.capabilities.selectors_v2)
                         || (route.needs_editor_agent() && !row.capabilities.editor)
-                        || (needs_cover && !row.capabilities.cover)
+                        || (needs_cover && !row.capabilities.can_cover(platform))
                     {
                         continue;
                     }
@@ -694,7 +695,14 @@ impl Hub {
                 }
                 if selected == 0 {
                     return Err(if needs_cover {
-                        format!("{name} • Для обложки выберите телефон с APK 0.19")
+                        format!(
+                            "{name} • Для обложки выберите телефон с APK {}",
+                            if platform == posting::Platform::Shorts {
+                                "0.20"
+                            } else {
+                                "0.19"
+                            }
+                        )
                     } else {
                         format!("{name} • Выберите телефон с подходящей версией APK")
                     });
@@ -707,10 +715,12 @@ impl Hub {
                 && !result.iter().any(|job| {
                     job.publication
                         .as_ref()
-                        .is_some_and(|plan| cover::supported(plan.platform.detail().1))
+                        .is_some_and(|plan| plan.platform.supports_cover())
                 })
             {
-                return Err("Для обложки выберите TikTok или Instagram Reels".into());
+                return Err(
+                    "Для обложки выберите TikTok, Instagram Reels или YouTube Shorts".into(),
+                );
             }
             Ok(result)
         })();
@@ -763,7 +773,7 @@ impl Hub {
                                     }
                                     plan.fingerprint = hash.clone();
                                     plan.size = size;
-                                    if cover::supported(plan.platform.detail().1) {
+                                    if plan.platform.supports_cover() {
                                         plan.cover = asset.clone();
                                     }
                                 }
@@ -1976,11 +1986,9 @@ impl Hub {
                         && (job.feed.is_none() || row.capabilities.feed)
                         && (job.analytics.is_none() || row.capabilities.selectors_v2)
                         && (!posting::is_check(job) || row.capabilities.route_check)
-                        && (job
-                            .publication
-                            .as_ref()
-                            .is_none_or(|plan| plan.cover.is_none())
-                            || row.capabilities.cover)
+                        && (job.publication.as_ref().is_none_or(|plan| {
+                            plan.cover.is_none() || row.capabilities.can_cover(plan.platform)
+                        }))
                         && (!job
                             .scenario
                             .as_ref()

@@ -118,7 +118,7 @@ pub enum MediaField {
     Body,
 }
 
-fn field_text(value: &str, field: MediaField) -> String {
+pub(crate) fn field_text(value: &str, field: MediaField) -> String {
     match field {
         MediaField::Caption => value.into(),
         MediaField::Title => value

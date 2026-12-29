@@ -9,6 +9,8 @@ pub fn tracked(kind: &str) -> bool {
             | "click"
             | "check_click"
             | "cover_choose"
+            | "studio_content"
+            | "studio_refresh"
             | "feed_swipe"
             | "feed_guarded"
             | "lock"
