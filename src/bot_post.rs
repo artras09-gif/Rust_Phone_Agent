@@ -315,6 +315,7 @@ pub fn send_text(client: &ureq::Agent, api: &str, settings: &Settings, text: Str
         bot::Reply {
             text,
             thread: settings.video_topic,
+            buttons: Vec::new(),
         },
     );
 }

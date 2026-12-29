@@ -154,6 +154,8 @@ pub struct Session {
     pub digest_check: Option<Instant>,
     pub sent: HashSet<(usize, u64)>,
     pub last_notice: Option<Instant>,
+    pub daystats_slot: Option<u64>,
+    pub daystats_check: Option<Instant>,
 }
 
 impl Session {
@@ -176,6 +178,8 @@ impl Session {
         self.digest_status.clear();
         self.digest_check = None;
         self.last_notice = None;
+        self.daystats_slot = None;
+        self.daystats_check = None;
         self.sent = jobs
             .iter()
             .enumerate()

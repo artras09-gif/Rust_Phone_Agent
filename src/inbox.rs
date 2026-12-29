@@ -826,6 +826,55 @@ fn save_posts(path: &Path, state: &State) -> Result<(), String> {
         .map_err(|_| "Не удалось сохранить черновики Telegram".to_owned())
 }
 
+fn parse_link_callback(value: &str) -> Option<(String, i8)> {
+    let (id, mark) = value.strip_prefix("link:")?.rsplit_once(':')?;
+    let mark = match mark {
+        "1" => 1,
+        "-1" => -1,
+        _ => return None,
+    };
+    (id.len() == 16 && id.chars().all(|character| character.is_ascii_hexdigit()))
+        .then(|| (id.to_owned(), mark))
+}
+
+/// Кнопки оценки ссылок в подборке: «👍» и «👎» снимаются повторным нажатием.
+fn handle_link_callback(
+    client: &ureq::Agent,
+    api: &str,
+    settings: &Settings,
+    callback: Callback,
+) -> Result<(), String> {
+    let Some((id, value)) = callback.data.as_deref().and_then(parse_link_callback) else {
+        bot_post::answer(client, api, &callback.id, "Кнопка устарела");
+        return Ok(());
+    };
+    if !settings.is_owner(Some(callback.sender.id)) {
+        bot_post::answer(client, api, &callback.id, "Оценивать ссылки может владелец");
+        return Ok(());
+    }
+    let mut items = match crate::library::load() {
+        Ok(items) => items,
+        Err(_) => {
+            bot_post::answer(client, api, &callback.id, "Подборка ссылок недоступна");
+            return Ok(());
+        }
+    };
+    let answer = match crate::library::rate(&mut items, &id, value) {
+        Ok(true) => "Оценка сохранена",
+        Ok(false) => "Оценка снята",
+        Err(error) => {
+            bot_post::answer(client, api, &callback.id, &error);
+            return Ok(());
+        }
+    };
+    if crate::library::save(&items).is_err() {
+        bot_post::answer(client, api, &callback.id, "Оценка не сохранена");
+        return Ok(());
+    }
+    bot_post::answer(client, api, &callback.id, answer);
+    Ok(())
+}
+
 fn handle_post_callback(
     client: &ureq::Agent,
     api: &str,
@@ -835,6 +884,13 @@ fn handle_post_callback(
     state: &mut State,
     callback: Callback,
 ) -> Result<(), String> {
+    if callback
+        .data
+        .as_deref()
+        .is_some_and(|data| data.starts_with("link:"))
+    {
+        return handle_link_callback(client, api, settings, callback);
+    }
     let Some((id, action)) = callback.data.as_deref().and_then(bot_post::callback) else {
         return save_posts(path, state);
     };
@@ -1365,6 +1421,7 @@ mod tests {
                         .send(Outbound::Reply(bot::Reply {
                             text: "Ответ локального стенда".into(),
                             thread,
+                            buttons: Vec::new(),
                         }))
                         .unwrap();
                 }
