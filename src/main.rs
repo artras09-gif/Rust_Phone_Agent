@@ -41,6 +41,13 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use ui::Page;
 use usb::{Capabilities, Event, Phone};
+
+/// Общий вход для `usb.rs`/`main.rs`: умеет ли агент закрывать приложение
+/// командой `close <package>` (см. `feed::agent_has_close`).
+#[allow(dead_code)]
+pub(crate) fn agent_has_close(features: &str) -> bool {
+    feed::agent_has_close(features)
+}
 #[derive(serde::Deserialize)]
 struct RemoteFile {
     name: String,
@@ -260,7 +267,6 @@ struct Hub {
     last_watch_check: Option<Instant>,
     feed_platform: feed::Platform,
     feed_minutes: u32,
-    feed_lock_after: bool,
     feed_open_app: bool,
     feed_recover: bool,
     feed_vision: bool,
@@ -270,6 +276,7 @@ struct Hub {
     content_view: Option<ui::ContentView>,
     content_all_phones: bool,
     calendar_kind: CalendarKind,
+    more_calendar_open: bool,
     feed_edit: feed::Interests,
     feed_editor_device: Option<String>,
     tuning: Vec<ui::TuningRow>,
@@ -285,6 +292,7 @@ struct Hub {
     api_result: String,
     api_receiver: Option<Receiver<Result<String, String>>>,
     api_models: Vec<String>,
+    api_models_missing: bool,
     api_models_receiver: Option<Receiver<Result<Vec<String>, String>>>,
     inboxes: std::collections::BTreeMap<String, bot_fleet::Session>,
     bot_book: Option<bot_fleet::Book>,
@@ -303,6 +311,7 @@ struct Hub {
     inbox_origin: Option<bot_fleet::Origin>,
     inbox_config: bot::Settings,
     inbox_status: String,
+    bot_setup_dirty: bool,
     summary_period: u8,
     summary_shown: Option<bot::daystats::Period>,
     summary_text: String,
@@ -315,8 +324,14 @@ struct Hub {
     backup_profiles: Vec<backup::Profile>,
     backup_pending: Option<Receiver<Result<backup::Output, String>>>,
     preferences: prefs::Preferences,
-    fleet_filter: String,
-    fleet_group: String,
+    plan_from: String,
+    plan_to: String,
+    plan_length: String,
+    plan_chip_days: [bool; 7],
+    plan_platform: feed::Platform,
+    plan_notice: String,
+    rename_target: Option<String>,
+    rename_text: String,
     alias_edit: String,
     group_edit: String,
     editing_identity: Option<String>,
@@ -351,6 +366,7 @@ struct Hub {
     import_report: String,
     export_path: String,
     caption: String,
+    path_caption: String,
     date_time: String,
     delay_minutes: u32,
     repeat_minutes: u32,
@@ -937,10 +953,24 @@ impl Hub {
         }
     }
 
+/// Взять маршруты с диска: их мог сохранить рабочий поток, когда модель
+    /// исправила маршрут. Иначе запись настроек из окна вернёт прежний маршрут.
+    pub(crate) fn refresh_routes(&mut self) {
+        if let Ok(fresh) = prefs::read::<prefs::Preferences>("preferences.json") {
+            self.preferences.routes = fresh.routes;
+        }
+    }
+
+    /// Записать настройки, не затирая маршруты, сохранённые рабочим потоком.
+    pub(crate) fn save_preferences(&mut self) -> std::io::Result<()> {
+        self.refresh_routes();
+        prefs::write("preferences.json", &self.preferences)
+    }
+
     fn set_queue_pause(&mut self, paused: bool) {
         let previous = self.preferences.queue_paused;
         self.preferences.queue_paused = paused;
-        if let Err(error) = prefs::write("preferences.json", &self.preferences) {
+        if let Err(error) = self.save_preferences() {
             self.preferences.queue_paused = previous || paused;
             self.notice = format!("Не удалось сохранить состояние очереди • {error}");
         }
@@ -1062,7 +1092,7 @@ impl Hub {
             }
         }
         let previous = self.preferences.watch.insert(phone.to_owned(), rule);
-        if let Err(error) = prefs::write("preferences.json", &self.preferences) {
+        if let Err(error) = self.save_preferences() {
             if let Some(previous) = previous {
                 self.preferences.watch.insert(phone.to_owned(), previous);
             } else {
@@ -1204,6 +1234,7 @@ impl Hub {
                         })
                     {
                         self.path.clear();
+                        self.path_caption.clear();
                         self.cover_path = None;
                         self.date_time.clear();
                         self.delay_minutes = 0;
@@ -1255,7 +1286,7 @@ impl Hub {
                             .get(phone)
                             .cloned()
                             .unwrap_or_default(),
-                        lock_after: self.feed_lock_after,
+                        lock_after: true,
                         open_app: self.feed_open_app,
                         recover: self.feed_recover,
                         vision: self.feed_vision,
@@ -1495,79 +1526,12 @@ impl Hub {
     }
 
     fn add_session_plan(&mut self) {
-        let result = (|| -> Result<(), String> {
-            let name = self.session_name.trim().to_owned();
-            if name.is_empty() {
-                return Err("Укажите название плана".into());
-            }
-            let window = self.session_window.trim().to_owned();
-            calendar::parse_window(&window)?;
-            let (low, high) = calendar::parse_minutes(&serde_json::Value::String(
-                self.session_minutes.trim().to_owned(),
-            ))?;
-            let days = calendar::parse_days(&self.session_days)?;
-            let targets = self
-                .rows
-                .iter()
-                .filter(|row| row.selected && row.ready && row.capabilities.feed)
-                .filter_map(|row| row.identity.clone().map(|phone| (phone, row.model.clone())))
-                .collect::<Vec<_>>();
-            if targets.is_empty() {
-                return Err("Отметьте подключённый телефон с поддержкой ленты".into());
-            }
-            let base = self
-                .plan_rules
-                .iter()
-                .map(|rule| rule.id)
-                .max()
-                .unwrap_or(jobs::now())
-                + 1;
-            let created = jobs::now();
-            for (offset, (phone, model)) in targets.into_iter().enumerate() {
-                self.plan_rules.push(calendar::PlanRule {
-                    id: base + offset as u64,
-                    name: name.clone(),
-                    days,
-                    window: window.clone(),
-                    minutes_min: low,
-                    minutes_max: high,
-                    enabled: true,
-                    created,
-                    template: Some(Job {
-                        phone: phone.clone(),
-                        model,
-                        path: String::new(),
-                        at: 0,
-                        status: Status::Waiting,
-                        scenario: None,
-                        caption: String::new(),
-                        repeat_minutes: 0,
-                        rule_id: None,
-                        feed: Some(feed::Config {
-                            platform: self.feed_platform,
-                            minutes: 1,
-                            preferences: self
-                                .preferences
-                                .interests
-                                .get(&phone)
-                                .cloned()
-                                .unwrap_or_default(),
-                            lock_after: self.feed_lock_after,
-                            open_app: self.feed_open_app,
-                            recover: self.feed_recover,
-                            vision: self.feed_vision,
-                            background: self.feed_background,
-                        }),
-                        feed_report: None,
-                        publication: None,
-                        result: None,
-                        analytics: None,
-                        snapshot: None,
-                    }),
-                });
-            }
-            Ok(())
-        })();
+        let name = self.session_name.clone();
+        let window = self.session_window.clone();
+        let minutes = self.session_minutes.clone();
+        let days = self.session_days.clone();
+        let platform = self.feed_platform;
+        let result = self.create_session_plan(&name, &window, &minutes, &days, platform, &[]);
         match result {
             Ok(()) => {
                 self.session_notice = "План добавлен".into();
@@ -1577,9 +1541,96 @@ impl Hub {
         }
     }
 
+    /// Правило плана сессий ленты из готовых полей: форма «Расписания»
+    /// собирает окно, минуты, дни и ленту, а механизм остаётся прежним.
+    fn create_session_plan(
+        &mut self,
+        name: &str,
+        window: &str,
+        minutes: &str,
+        days: &str,
+        platform: feed::Platform,
+        skip: &[String],
+    ) -> Result<(), String> {
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            return Err("Укажите название плана".into());
+        }
+        let window = window.trim().to_owned();
+        calendar::parse_window(&window)?;
+        let (low, high) = calendar::parse_minutes(&serde_json::Value::String(
+            minutes.trim().to_owned(),
+        ))?;
+        let days = calendar::parse_days(days)?;
+        let targets = self
+            .rows
+            .iter()
+            .filter(|row| row.selected && row.ready && row.capabilities.feed)
+            .filter_map(|row| row.identity.clone().map(|phone| (phone, row.model.clone())))
+            .filter(|(phone, _)| !skip.iter().any(|item| item == phone))
+            .collect::<Vec<_>>();
+        if targets.is_empty() {
+            return Err("Отметьте подключённый телефон с поддержкой ленты".into());
+        }
+        let base = self
+            .plan_rules
+            .iter()
+            .map(|rule| rule.id)
+            .max()
+            .unwrap_or(jobs::now())
+            + 1;
+        let created = jobs::now();
+        for (offset, (phone, model)) in targets.into_iter().enumerate() {
+            self.plan_rules.push(calendar::PlanRule {
+                id: base + offset as u64,
+                name: name.clone(),
+                days,
+                window: window.clone(),
+                minutes_min: low,
+                minutes_max: high,
+                enabled: true,
+                created,
+                template: Some(Job {
+                    phone: phone.clone(),
+                    model,
+                    path: String::new(),
+                    at: 0,
+                    status: Status::Waiting,
+                    scenario: None,
+                    caption: String::new(),
+                    repeat_minutes: 0,
+                    rule_id: None,
+                    feed: Some(feed::Config {
+                        platform,
+                        minutes: 1,
+                        preferences: self
+                            .preferences
+                            .interests
+                            .get(&phone)
+                            .cloned()
+                            .unwrap_or_default(),
+                        lock_after: true,
+                        open_app: self.feed_open_app,
+                        recover: self.feed_recover,
+                        vision: self.feed_vision,
+                        background: self.feed_background,
+                    }),
+                    feed_report: None,
+                    publication: None,
+                    result: None,
+                    analytics: None,
+                    snapshot: None,
+                }),
+            });
+        }
+        Ok(())
+    }
+
     fn save_session_plan(&mut self) {
         if let Err(error) = calendar::plan_save(&self.plan_rules) {
-            self.session_notice = format!("План не сохранён • {error}");
+            let notice = format!("План не сохранён • {error}");
+            self.plan_notice = notice.clone();
+            self.session_notice = notice;
         }
     }
 
@@ -1705,6 +1756,7 @@ impl Hub {
         self.inbox_selected = id;
         self.inbox_token.clear();
         self.inbox_status.clear();
+        self.bot_setup_dirty = false;
         self.set_bot_data(settings);
     }
 
@@ -2077,7 +2129,7 @@ impl Hub {
         } else {
             self.preferences.paused_phones.remove(phone);
         }
-        if let Err(e) = prefs::write("preferences.json", &self.preferences) {
+        if let Err(e) = self.save_preferences() {
             if was {
                 self.preferences.paused_phones.insert(phone.to_owned());
             } else {
@@ -2447,14 +2499,17 @@ impl eframe::App for Hub {
                 Ok(Ok(models)) => {
                     self.api_result = format!("Моделей с картинкой: {}", models.len());
                     self.api_models = models;
+                    self.api_models_missing = self.api_models.is_empty();
                     self.api_models_receiver = None;
                 }
                 Ok(Err(message)) => {
                     self.api_result = message;
+                    self.api_models_missing = true;
                     self.api_models_receiver = None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.api_result = "Список моделей не получен".into();
+                    self.api_models_missing = true;
                     self.api_models_receiver = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -2689,7 +2744,13 @@ fn main() -> eframe::Result {
             let mut hub = Hub {
                 plan_days: [true, true, true, true, true, false, false],
                 plan_time: "09:00".into(),
+                plan_from: "21:00".into(),
+                plan_to: "22:00".into(),
+                plan_length: "20-40".into(),
+                plan_chip_days: [true; 7],
+                plan_platform: feed::Platform::TikTok,
                 feed_minutes: 10,
+                summary_period: 1,
                 feed_open_app: true,
                 feed_recover: true,
                 api_place: "api".into(),
@@ -2717,8 +2778,10 @@ fn main() -> eframe::Result {
                     hub.api_service = settings.service.clone();
                     hub.api_url = settings.address();
                     hub.api_model = settings.model.clone();
-                    let preset_model = api::preset(&settings.service).map_or("", |entry| entry.2);
-                    hub.api_manual_model = preset_model.is_empty() || settings.model != preset_model;
+                    let preset_model = api::preset(&settings.service)
+                        .map_or("", |entry| entry.2);
+                    hub.api_manual_model = !settings.model.trim().is_empty()
+                        && settings.model.trim() != preset_model;
                     if settings.analysis {
                         match settings.frames_client() {
                             Ok(client) => {

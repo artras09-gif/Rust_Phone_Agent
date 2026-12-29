@@ -218,6 +218,9 @@ pub struct Config {
     pub platform: Platform,
     pub minutes: u32,
     pub preferences: Interests,
+    /// Устаревшее поле для совместимости с сохранёнными заданиями и старыми
+    /// вызывающими: уборка в конце сессии (закрыть приложение и заблокировать
+    /// экран) теперь выполняется всегда и от этого поля не зависит.
     pub lock_after: bool,
     #[serde(default)]
     pub open_app: bool,
@@ -239,6 +242,10 @@ pub struct Report {
     pub unknown: u32,
     pub seconds: u64,
     pub outcome: String,
+    /// Что не удалось сделать при уборке в конце сессии (закрытие или блокировка).
+    /// Уборка не меняет итог сессии.
+    #[serde(default)]
+    pub cleanup: String,
     #[serde(default)]
     pub recoveries: u32,
     #[serde(default)]
@@ -1312,6 +1319,46 @@ fn check_screen(
     Ok(())
 }
 
+/// Умеет ли агент на телефоне закрывать приложение командой `close <package>`.
+/// `features` — ответ агента на команду `features` (список через запятую).
+/// Понимает признак `close` и его версионные варианты `close_*`.
+pub(crate) fn agent_has_close(features: &str) -> bool {
+    features.split(',').any(|feature| {
+        let feature = feature.trim();
+        feature == "close" || feature.starts_with("close_")
+    })
+}
+
+/// Команда уборки: `close <package>`, если агент заявил её в `features`,
+/// иначе запасной `home`.
+fn close_command(features: &str, package: &str) -> String {
+    if agent_has_close(features) {
+        format!("close {package}")
+    } else {
+        "home".into()
+    }
+}
+
+/// Уборка в конце сессии: закрыть приложение площадки и погасить экран.
+/// Ошибки закрытия и блокировки только записываются в отчёт и не роняют сессию.
+fn finish_session(
+    platform: Platform,
+    send: &mut impl FnMut(&str) -> Result<String, Error>,
+    report: &mut Report,
+) {
+    let features = send("features").unwrap_or_default();
+    let command = close_command(&features, platform.package());
+    if let Err(error) = send(&command) {
+        report.cleanup = format!("Приложение не закрыто: {error}");
+    }
+    if let Err(error) = send("lock") {
+        if !report.cleanup.is_empty() {
+            report.cleanup.push_str("; ");
+        }
+        report.cleanup.push_str(&format!("Экран не заблокирован: {error}"));
+    }
+}
+
 fn method_order(known: Option<Method>, allow_open: bool) -> Vec<Method> {
     let mut actions = vec![Method::Back, Method::BackTwice];
     if allow_open {
@@ -1850,13 +1897,9 @@ fn run_seeded(
                 session.pause(Duration::from_millis(900))?;
             }
         }
-        if config.lock_after {
-            session.guard()?;
-            check_screen(platform, &mut send)?;
-            send("lock")?;
-        }
         Ok(())
     })();
+    finish_session(config.platform, &mut send, &mut report);
     report.seconds = start.elapsed().as_secs();
     report.outcome = match result {
         Ok(()) => "Завершено".into(),
@@ -1884,9 +1927,13 @@ mod tests {
             &cfg,
             || false,
             |_| {},
-            |cmd| {
-                assert_eq!(cmd, "state");
-                Ok(r#"{"screen":true,"locked":false,"package":"io.phonehub.usb"}"#.into())
+            |cmd| match cmd {
+                "state" => Ok(
+                    r#"{"screen":true,"locked":false,"package":"io.phonehub.usb"}"#.into(),
+                ),
+                "features" => Ok(String::new()),
+                "home" | "lock" => Ok("ok".into()),
+                other => panic!("Unexpected command: {other}"),
             },
             &History::new(),
             false,
@@ -1935,6 +1982,8 @@ mod tests {
                     r#"[{"package":"com.google.android.youtube","description":"Pause video"}]"#
                         .into(),
                 ),
+                "features" => Ok(String::new()),
+                "home" | "lock" => Ok("ok".into()),
                 _ => panic!("Unexpected command"),
             },
             &History::new(),
@@ -2005,6 +2054,8 @@ mod tests {
                         Ok("OK".into())
                     }
                     "tree" => Ok(SCREEN_FEED.into()),
+                    "features" => Ok(String::new()),
+                    "home" | "lock" => Ok("ok".into()),
                     _ => panic!("Unexpected startup command"),
                 }
             },
@@ -2044,6 +2095,8 @@ mod tests {
                         r#"{"screen":true,"locked":true,"package":"com.android.systemui"}"#.into(),
                     ),
                     "unlock-swipe" => Err("Android оставил экран заблокированным".into()),
+                    "features" => Ok(String::new()),
+                    "home" | "lock" => Ok("ok".into()),
                     _ => panic!("Unexpected command on the lock screen"),
                 }
             },
@@ -2052,7 +2105,10 @@ mod tests {
             |_, _| Ok(None),
             |_, _| Ok(false),
         );
-        assert_eq!(spoken, ["state", "unlock-swipe"]);
+        assert_eq!(
+            spoken,
+            ["state", "unlock-swipe", "features", "home", "lock"]
+        );
         assert_eq!(report.outcome, "Android оставил экран заблокированным");
         assert_eq!(report.swipes, 0);
     }
@@ -2199,6 +2255,8 @@ mod tests {
                     assert!(!back.replace(true));
                     Ok("ok".into())
                 }
+                "features" => Ok(String::new()),
+                "home" | "lock" => Ok("ok".into()),
                 _ => panic!("No swipe should follow cancellation"),
             },
             &History::new(),
@@ -2225,6 +2283,8 @@ mod tests {
             |command| match command {
                 "state" => Ok(STATE.into()),
                 "tree" => Ok(SCREEN_FEED.into()),
+                "features" => Ok(String::new()),
+                "home" | "lock" => Ok("ok".into()),
                 _ => panic!("The model must never cause a gesture"),
             },
             &History::new(),
@@ -2265,6 +2325,8 @@ mod tests {
             |command| match command {
                 "state" => Ok(STATE.into()),
                 "tree" => Ok(tree.into()),
+                "features" => Ok(String::new()),
+                "home" | "lock" => Ok("ok".into()),
                 _ => panic!("No gesture should follow cancellation"),
             },
             &History::new(),
@@ -2565,6 +2627,8 @@ mod tests {
                     taps.set(taps.get() + 1);
                     Ok("ok".into())
                 }
+                "features" => Ok(String::new()),
+                "home" | "lock" => Ok("ok".into()),
                 other => panic!("Unexpected human feed command: {other}"),
             },
             &History::new(),
@@ -2642,6 +2706,8 @@ mod tests {
                     swipes.set(swipes.get() + 1);
                     Ok("ok".into())
                 }
+                "features" => Ok(String::new()),
+                "home" | "lock" => Ok("ok".into()),
                 other => panic!("Unexpected deep watch command: {other}"),
             },
             &History::new(),
@@ -2679,5 +2745,85 @@ mod tests {
             ),
             (0, 0, 0, 0)
         );
+    }
+
+    #[test]
+    fn cleanup_closes_used_app_when_agent_reports_close() {
+        assert!(agent_has_close("feed_v1, close"));
+        assert!(agent_has_close("feed_v1, close_v1"));
+        assert!(!agent_has_close("feed_v1, feed_guard_v2"));
+        let mut report = Report::default();
+        let mut spoken = Vec::new();
+        finish_session(
+            Platform::Reels,
+            &mut |cmd| {
+                spoken.push(cmd.to_owned());
+                match cmd {
+                    "features" => Ok("feed_v1, close".into()),
+                    "close com.instagram.android" | "lock" => Ok("ok".into()),
+                    other => panic!("Unexpected cleanup command: {other}"),
+                }
+            },
+            &mut report,
+        );
+        assert_eq!(
+            spoken,
+            ["features", "close com.instagram.android", "lock"]
+        );
+        assert!(report.cleanup.is_empty());
+    }
+
+    #[test]
+    fn cleanup_falls_back_to_home_without_close_feature() {
+        let mut report = Report::default();
+        let mut spoken = Vec::new();
+        finish_session(
+            Platform::Shorts,
+            &mut |cmd| {
+                spoken.push(cmd.to_owned());
+                match cmd {
+                    "features" => Ok("feed_v1, feed_guard_v2".into()),
+                    "home" | "lock" => Ok("ok".into()),
+                    other => panic!("Unexpected cleanup command: {other}"),
+                }
+            },
+            &mut report,
+        );
+        assert_eq!(spoken, ["features", "home", "lock"]);
+        assert!(report.cleanup.is_empty());
+    }
+
+    #[test]
+    fn cleanup_failures_are_recorded_and_do_not_fail_the_session() {
+        use std::cell::Cell;
+        let stop = Cell::new(false);
+        let config = recovering_config();
+        let report = run(
+            &config,
+            || stop.get(),
+            |_| stop.set(true),
+            |cmd| match cmd {
+                "state" => Ok(STATE.into()),
+                "tree" => Ok(SCREEN_FEED.into()),
+                other
+                    if other.starts_with("feed_guarded ")
+                        || other.starts_with("feed_swipe ")
+                        || other == "back" =>
+                {
+                    Ok("ok".into())
+                }
+                "features" => Ok("close".into()),
+                "close com.google.android.youtube" => Err("закрытие недоступно".into()),
+                "lock" => Err("экран не погас".into()),
+                other => panic!("Unexpected command: {other}"),
+            },
+            &History::new(),
+            false,
+            |_, _| Ok(None),
+            |_, _| Ok(false),
+        );
+        assert!(report.outcome.contains("Остановлено"));
+        assert!(report.cleanup.contains("закрытие недоступно"));
+        assert!(report.cleanup.contains("экран не погас"));
     }
 }
