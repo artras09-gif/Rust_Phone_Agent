@@ -411,6 +411,15 @@ impl Store {
             problem,
         })
     }
+
+    /// Последние разобранные кадры телефона — для оценки настройки ленты.
+    pub fn recent(&self, phone: Option<&str>, limit: i64) -> io::Result<Vec<Analyzed>> {
+        if !self.0.is_file() {
+            return Ok(Vec::new());
+        }
+        let db = self.open()?;
+        load_results(&db, 0, phone, Some(limit))
+    }
 }
 
 fn load_results(

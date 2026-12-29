@@ -271,6 +271,9 @@ struct Hub {
     calendar_kind: CalendarKind,
     feed_edit: feed::Interests,
     feed_editor_device: Option<String>,
+    tuning: Vec<ui::TuningRow>,
+    tuning_phone: Option<String>,
+    tuning_updated: Option<Instant>,
     vision_settings: api::Settings,
     api_place: String,
     api_service: String,
@@ -1566,6 +1569,35 @@ impl Hub {
     fn save_session_plan(&mut self) {
         if let Err(error) = calendar::plan_save(&self.plan_rules) {
             self.session_notice = format!("План не сохранён • {error}");
+        }
+    }
+
+    /// Повторить задание, завершившееся ошибкой. «Проверьте телефон» не
+    /// повторяется: действие могло выполниться, а ответа не было.
+    fn retry_job(&mut self, index: usize) -> Result<String, String> {
+        let Some(job) = self.jobs.get(index) else {
+            return Err("Задания с таким номером нет".into());
+        };
+        if job.status == Status::Uncertain {
+            return Err(
+                "Это задание требует проверки на телефоне — повторять его нельзя".into(),
+            );
+        }
+        if job.status != Status::Failed {
+            return Err("Повторить можно только задание, которое завершилось ошибкой".into());
+        }
+        let mut next = job.clone();
+        next.at = jobs::now();
+        next.status = Status::Waiting;
+        next.result = None;
+        next.feed_report = None;
+        next.snapshot = None;
+        self.jobs.push(next);
+        if self.save_jobs() {
+            Ok(format!("Задание #{} поставлено в очередь ещё раз", index + 1))
+        } else {
+            self.jobs.pop();
+            Err("Не удалось сохранить очередь PhoneHub".into())
         }
     }
 
