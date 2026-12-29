@@ -2636,6 +2636,49 @@ unsafe extern "system" {
     ) -> *mut std::ffi::c_void;
     fn GetLastError() -> u32;
 }
+#[cfg(windows)]
+mod window_chrome {
+    use std::ffi::c_void;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(class: *const u16, title: *const u16) -> *mut c_void;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            window: *mut c_void,
+            attribute: u32,
+            value: *const c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    /// Тёмная полоса заголовка: в светлой теме Windows она белая и слепит на тёмном окне.
+    pub fn dark_title_bar(title: &str) {
+        let wide: Vec<u16> = title.encode_utf16().chain([0]).collect();
+        let window = unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) };
+        if window.is_null() {
+            return;
+        }
+        let enabled: i32 = 1;
+        for attribute in [20_u32, 19_u32] {
+            let result = unsafe {
+                DwmSetWindowAttribute(
+                    window,
+                    attribute,
+                    &enabled as *const i32 as *const c_void,
+                    std::mem::size_of::<i32>() as u32,
+                )
+            };
+            if result == 0 {
+                break;
+            }
+        }
+    }
+}
+
 fn main() -> eframe::Result {
     let name: Vec<u16> = "Local\\PhoneHubUsbApp".encode_utf16().chain([0]).collect();
     // Windows releases the named mutex handle when this process exits.
@@ -2656,6 +2699,8 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             ui::apply_theme(&cc.egui_ctx);
+            #[cfg(windows)]
+            window_chrome::dark_title_bar("PhoneHub USB");
             let mut hub = Hub {
                 plan_days: [true, true, true, true, true, false, false],
                 plan_time: "09:00".into(),
