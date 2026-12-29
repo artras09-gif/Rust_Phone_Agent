@@ -112,7 +112,7 @@ impl Settings {
         self.commands && belongs(self.commands_topic, thread) && self.is_owner(sender)
     }
 
-    fn is_owner(&self, sender: Option<i64>) -> bool {
+    pub fn is_owner(&self, sender: Option<i64>) -> bool {
         sender.is_some() && self.owner.or_else(|| (self.chat > 0).then_some(self.chat)) == sender
     }
 
@@ -125,22 +125,79 @@ pub fn belongs(config: Option<i64>, actual: Option<i64>) -> bool {
     config.is_none_or(|id| actual == Some(id))
 }
 
+/// Дела бота, которые привязываются к темам Telegram.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Video,
+    Links,
+    Commands,
+    Stats,
+    Stock,
+    Archive,
+}
+
+impl Role {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_lowercase().as_str() {
+            "видео" | "пост" | "посты" | "video" | "posts" => Some(Self::Video),
+            "ссылки" | "ссылка" | "links" => Some(Self::Links),
+            "команды" | "команда" | "commands" => Some(Self::Commands),
+            "статистика" | "статистику" | "стата" | "stats" => Some(Self::Stats),
+            "запасы" | "запас" | "stock" => Some(Self::Stock),
+            "архив" | "archive" => Some(Self::Archive),
+            _ => None,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Video => "видео",
+            Self::Links => "ссылки",
+            Self::Commands => "команды",
+            Self::Stats => "статистика",
+            Self::Stock => "запасы",
+            Self::Archive => "архив",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Help,
     Status,
     Queue,
     Stats,
+    /// Аргумент после «каждый день»: время, «выкл» или ничего (показать текущее).
+    StatsSchedule(Option<String>),
+    /// Период статистики: «вчера», «неделя», «месяц», «год» или дата.
+    StatsPeriod(String),
+    /// Период статистики, который пока не поддержан.
+    StatsHint,
+    /// «/here» — привязать дела к этой теме; аргумент — конкретное дело.
+    Here(Option<Role>),
+    /// «/everywhere» — снять привязку дел к темам.
+    Everywhere(Option<Role>),
     Links,
     LinkHistory(usize),
     Stop,
     Resume,
     Cancel(usize),
+    /// «/retry N» — повторить задание, завершившееся ошибкой.
+    Retry(usize),
 }
 
 impl Command {
-    pub fn mutates(self) -> bool {
-        matches!(self, Self::Stop | Self::Resume | Self::Cancel(_))
+    pub fn mutates(&self) -> bool {
+        matches!(
+            self,
+            Self::Stop
+                | Self::Resume
+                | Self::Cancel(_)
+                | Self::Retry(_)
+                | Self::StatsSchedule(_)
+                | Self::Here(_)
+                | Self::Everywhere(_)
+        )
     }
 }
 
@@ -155,11 +212,55 @@ pub fn parse_command(text: &str, bot_name: &str) -> Option<Command> {
     } else {
         command
     };
-    let cmd = match raw.to_ascii_lowercase().as_str() {
+    let verb = raw.to_ascii_lowercase();
+    if verb == "stats" {
+        let rest = text
+            .split_whitespace()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .join(" ");
+        if rest.is_empty() {
+            return Some(Command::Stats);
+        }
+        return match daystats::parse_stats_command(text, bot_name) {
+            Some(daystats::StatsCommand::Schedule(argument)) => {
+                Some(Command::StatsSchedule(argument))
+            }
+            _ => {
+                if crate::analytics::StatsPeriod::parse(&rest).is_some() {
+                    Some(Command::StatsPeriod(rest))
+                } else {
+                    Some(Command::StatsHint)
+                }
+            }
+        };
+    }
+    if verb == "here" || verb == "everywhere" {
+        let rest = args.collect::<Vec<_>>();
+        if rest.len() > 1 {
+            return None;
+        }
+        let role = match rest.first() {
+            None => None,
+            Some(word) => Some(Role::parse(word)?),
+        };
+        return Some(if verb == "here" {
+            Command::Here(role)
+        } else {
+            Command::Everywhere(role)
+        });
+    }
+    let cmd = match verb.as_str() {
         "start" | "help" => Command::Help,
         "status" => Command::Status,
         "queue" => Command::Queue,
-        "stats" => Command::Stats,
+        "retry" | "повтор" => Command::Retry(
+            args.next()?
+                .trim_start_matches('#')
+                .parse::<usize>()
+                .ok()?
+                .checked_sub(1)?,
+        ),
         "links" => match args.next() {
             None => Command::Links,
             Some(value) => {
@@ -225,10 +326,12 @@ pub fn local_media(root: &Path, file: &Path) -> Result<PathBuf, String> {
     Ok(file)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Reply {
     pub text: String,
     pub thread: Option<i64>,
+    /// Ряды кнопок под сообщением: (подпись, данные обратного вызова).
+    pub buttons: Vec<Vec<(String, String)>>,
 }
 
 pub enum Outbound {
@@ -264,6 +367,20 @@ pub fn send_reply_checked(
     }
     let mut data =
         serde_json::json!({"chat_id":chat,"text":text,"link_preview_options":{"is_disabled":true}});
+    if !message.buttons.is_empty() {
+        let keys = message
+            .buttons
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|(label, callback)| {
+                        serde_json::json!({"text": label, "callback_data": callback})
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        data["reply_markup"] = serde_json::json!({"inline_keyboard": keys});
+    }
     if let Some(thread) = message.thread {
         data["message_thread_id"] = thread.into();
     }
@@ -318,6 +435,58 @@ mod tests {
         );
         assert_eq!(parse_command("/stop@someoneelse", "phonehubbot"), None);
         assert_eq!(parse_command("/cancel 0", "phonehubbot"), None);
+    }
+
+    #[test]
+    fn parses_stats_schedule_and_reports_unknown_periods() {
+        use super::*;
+        assert_eq!(parse_command("/stats", "phonehubbot"), Some(Command::Stats));
+        assert_eq!(
+            parse_command("/stats каждый день 10:00", "phonehubbot"),
+            Some(Command::StatsSchedule(Some("10:00".into())))
+        );
+        assert_eq!(
+            parse_command("/stats@PhoneHubBot каждый день", "phonehubbot"),
+            Some(Command::StatsSchedule(None))
+        );
+        assert_eq!(
+            parse_command("/stats неделя", "phonehubbot"),
+            Some(Command::StatsPeriod("неделя".into()))
+        );
+        assert_eq!(
+            parse_command("/stats 05.12.2026", "phonehubbot"),
+            Some(Command::StatsPeriod("05.12.2026".into()))
+        );
+        assert_eq!(
+            parse_command("/stats ерунда", "phonehubbot"),
+            Some(Command::StatsHint)
+        );
+        assert_eq!(parse_command("/stats@other каждый день", "phonehubbot"), None);
+        assert!(Command::StatsSchedule(None).mutates());
+        assert!(!Command::Stats.mutates());
+        assert!(!Command::StatsHint.mutates());
+    }
+
+    #[test]
+    fn parses_topic_binding_and_retry_commands() {
+        use super::*;
+        assert_eq!(parse_command("/here", "phonehubbot"), Some(Command::Here(None)));
+        assert_eq!(
+            parse_command("/here ссылки", "phonehubbot"),
+            Some(Command::Here(Some(Role::Links)))
+        );
+        assert_eq!(
+            parse_command("/everywhere@PhoneHubBot статистика", "phonehubbot"),
+            Some(Command::Everywhere(Some(Role::Stats)))
+        );
+        assert_eq!(parse_command("/here архив лишнее", "phonehubbot"), None);
+        assert_eq!(parse_command("/here нетакого", "phonehubbot"), None);
+        assert_eq!(parse_command("/retry 3", "phonehubbot"), Some(Command::Retry(2)));
+        assert_eq!(parse_command("/retry #1", "phonehubbot"), Some(Command::Retry(0)));
+        assert_eq!(parse_command("/retry 0", "phonehubbot"), None);
+        assert!(Command::Here(None).mutates());
+        assert!(Command::Everywhere(None).mutates());
+        assert!(Command::Retry(0).mutates());
     }
 
     #[test]
@@ -392,6 +561,7 @@ mod tests {
             super::Reply {
                 text: "Тест".into(),
                 thread: Some(72),
+                buttons: Vec::new(),
             },
         );
         worker.join().unwrap();

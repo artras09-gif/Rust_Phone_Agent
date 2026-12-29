@@ -11,7 +11,7 @@
 use crate::bot::SendError;
 use crate::content::FrameStat;
 use crate::jobs::{Job, Status};
-use chrono::{Datelike, Days, Local, Months, NaiveDate, NaiveTime, TimeZone, Timelike};
+use chrono::{Datelike, Days, Local, Months, NaiveDate, TimeZone};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -613,25 +613,42 @@ pub fn parse_stats_command(text: &str, bot_name: &str) -> Option<StatsCommand> {
     if rest.is_empty() {
         return Some(StatsCommand::Summary(Period::Day));
     }
-    let first = rest[0].to_lowercase();
-    if first == "каждый" {
-        if rest.get(1).map(|word| word.to_lowercase()).as_deref() != Some("день") {
-            return None;
-        }
-        let tail = rest[2..].join(" ");
-        return Some(StatsCommand::Schedule(
-            (!tail.trim().is_empty()).then_some(tail),
-        ));
+    if is_daily(&rest) {
+        return Some(StatsCommand::Schedule(schedule_argument(&rest)));
     }
     if rest.len() == 1 {
-        if let Some(period) = Period::parse(&first) {
+        if let Some(period) = Period::parse(&rest[0].to_lowercase()) {
             return Some(StatsCommand::Summary(period));
-        }
-        if is_off(&first) {
-            return Some(StatsCommand::Schedule(Some(first)));
         }
     }
     None
+}
+
+/// Слова, которыми просят ежедневную отправку: «каждый день», «каждого дня»,
+/// «ежедневно», «daily», «every day».
+fn is_daily(words: &[&str]) -> bool {
+    let joined = words.join(" ").to_lowercase();
+    let mut parts = joined.split_whitespace();
+    let first = parts.next().unwrap_or_default();
+    let second = parts.next().unwrap_or_default();
+    (first.starts_with("кажд") && (second.starts_with("день") || second.starts_with("дня")))
+        || joined.contains("ежедневн")
+        || joined.contains("daily")
+        || joined.contains("every day")
+}
+
+/// Что именно просят: время, «выкл» или ничего (показать текущее).
+fn schedule_argument(words: &[&str]) -> Option<String> {
+    if let Some(time) = words.iter().find(|word| parse_hour(word).is_some()) {
+        return Some((*time).to_owned());
+    }
+    if words.join(" ").to_lowercase().contains("не надо") {
+        return Some("выкл".into());
+    }
+    words
+        .iter()
+        .find(|word| is_off(word))
+        .map(|word| (*word).to_owned())
 }
 
 /// Обработка разобранной команды `/stats`: готовит текст сводки или меняет
@@ -645,13 +662,19 @@ pub fn apply_stats_command(
 ) -> (String, bool) {
     match command {
         StatsCommand::Summary(period) => (summary_text(period, phone, now), false),
-        StatsCommand::Schedule(argument) => match settings.apply(argument.as_deref()) {
-            Ok(message) => (message, true),
-            Err(error) => (
-                format!("Не удалось изменить ежедневную сводку: {error}"),
-                false,
-            ),
-        },
+        StatsCommand::Schedule(argument) => {
+            let argument = argument
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            match settings.apply(argument) {
+                Ok(message) => (message, argument.is_some()),
+                Err(error) => (
+                    format!("Не удалось изменить ежедневную сводку: {error}"),
+                    false,
+                ),
+            }
+        }
     }
 }
 
@@ -663,25 +686,43 @@ pub struct Settings {
     pub hour: String,
 }
 
+/// Час, на который включается ежедневная сводка по умолчанию.
+pub const DEFAULT_HOUR: &str = "21:00";
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            enabled: true,
-            hour: "21:00".into(),
+            // Как в образце: сама итог дня не присылает, пока её не включили.
+            enabled: false,
+            hour: DEFAULT_HOUR.into(),
         }
     }
 }
 
+/// Час и минута из «ЧЧ:ММ» или «ЧЧ.ММ».
 fn parse_hour(value: &str) -> Option<(u32, u32)> {
-    let time = NaiveTime::parse_from_str(value.trim(), "%H:%M").ok()?;
-    Some((time.hour(), time.minute()))
+    let (hour, minute) = value.trim().split_once([':', '.'])?;
+    if hour.is_empty()
+        || hour.len() > 2
+        || minute.len() != 2
+        || !hour.chars().all(|character| character.is_ascii_digit())
+        || !minute.chars().all(|character| character.is_ascii_digit())
+    {
+        return None;
+    }
+    let hour = hour.parse::<u32>().ok()?;
+    let minute = minute.parse::<u32>().ok()?;
+    (hour < 24 && minute < 60).then_some((hour, minute))
 }
 
 fn is_off(value: &str) -> bool {
-    matches!(
-        value.trim().to_lowercase().as_str(),
-        "выкл" | "выключить" | "отключить" | "выключена" | "off"
-    )
+    let value = value.trim().to_lowercase();
+    value.starts_with("выкл")
+        || value.starts_with("отключ")
+        || matches!(
+            value.as_str(),
+            "off" | "стоп" | "нет" | "не надо" | "не нужно"
+        )
 }
 
 impl Settings {
@@ -692,25 +733,39 @@ impl Settings {
         Ok(())
     }
 
-    /// Применить аргумент команды «/stats каждый день …».
+    /// Применить аргумент команды «/stats каждый день …». Без аргумента
+    /// настройки не меняются — возвращается текущее состояние.
     pub fn apply(&mut self, argument: Option<&str>) -> Result<String, String> {
         match argument.map(str::trim).filter(|value| !value.is_empty()) {
+            None => Ok(self.status()),
             Some(value) if is_off(value) => {
                 self.enabled = false;
-                Ok("Ежедневная сводка отключена".into())
+                Ok(format!(
+                    "Ежедневная сводка отключена. Включить снова — /stats каждый день {DEFAULT_HOUR}"
+                ))
             }
             Some(value) => {
                 let (hour, minute) = parse_hour(value)
                     .ok_or("Укажите время ежедневной сводки в формате ЧЧ:ММ или «выкл»")?;
                 self.hour = format!("{hour:02}:{minute:02}");
                 self.enabled = true;
-                Ok(format!("Ежедневная сводка включена в {}", self.hour))
+                Ok(format!(
+                    "Ежедневная сводка включена в {}. Пришлю итог за вчерашние сутки.",
+                    self.hour
+                ))
             }
-            None => {
-                self.validate()?;
-                self.enabled = true;
-                Ok(format!("Ежедневная сводка включена в {}", self.hour))
-            }
+        }
+    }
+
+    /// Что настроено сейчас — ответ на команду без времени.
+    pub fn status(&self) -> String {
+        if self.enabled {
+            format!(
+                "Ежедневная сводка приходит в {}. Другое время — /stats каждый день 10:00, выключить — /stats каждый день выкл",
+                self.hour
+            )
+        } else {
+            format!("Ежедневная сводка выключена. Включить — /stats каждый день {DEFAULT_HOUR}")
         }
     }
 }
@@ -792,7 +847,11 @@ pub fn send_to_telegram(
         client,
         api,
         chat,
-        crate::bot::Reply { text, thread },
+        crate::bot::Reply {
+            text,
+            thread,
+            buttons: Vec::new(),
+        },
     )
 }
 
@@ -1090,7 +1149,11 @@ mod tests {
     fn daily_delivery_can_be_disabled_and_runs_once_per_slot() {
         let due = local(29, 21, 5);
         let before = local(29, 12, 0);
-        let mut settings = Settings::default();
+        assert!(!Settings::default().enabled);
+        let mut settings = Settings {
+            enabled: true,
+            hour: DEFAULT_HOUR.into(),
+        };
         assert!(settings.validate().is_ok());
         let mut sent = Vec::new();
         let mut last = None;
@@ -1157,5 +1220,55 @@ mod tests {
         assert!(settings.apply(Some("25:00")).is_err());
         assert!(settings.apply(None).unwrap().contains("10:30"));
         assert_eq!(latest_slot(before, "21:00"), Some(local(28, 21, 0)));
+    }
+
+    #[test]
+    fn schedule_command_accepts_daily_words_and_reports_status_without_changes() {
+        assert_eq!(
+            parse_stats_command("/stats каждого дня 9.30", "phonehubbot"),
+            Some(StatsCommand::Schedule(Some("9.30".into())))
+        );
+        assert_eq!(
+            parse_stats_command("/stats ежедневно 08:15", "phonehubbot"),
+            Some(StatsCommand::Schedule(Some("08:15".into())))
+        );
+        assert_eq!(
+            parse_stats_command("/stats daily off", "phonehubbot"),
+            Some(StatsCommand::Schedule(Some("off".into())))
+        );
+        assert_eq!(
+            parse_stats_command("/stats каждый день не надо", "phonehubbot"),
+            Some(StatsCommand::Schedule(Some("выкл".into())))
+        );
+        assert_eq!(parse_stats_command("/stats выкл", "phonehubbot"), None);
+        assert_eq!(parse_stats_command("/stats 1", "phonehubbot"), None);
+        let mut settings = Settings {
+            enabled: false,
+            hour: "07:45".into(),
+        };
+        let (message, changed) = apply_stats_command(
+            StatsCommand::Schedule(None),
+            &mut settings,
+            None,
+            local(29, 12, 0),
+        );
+        assert!(!changed);
+        assert!(!settings.enabled);
+        assert_eq!(settings.hour, "07:45");
+        assert!(message.contains("выключена"), "{message}");
+        let (message, changed) = apply_stats_command(
+            StatsCommand::Schedule(Some("9.30".into())),
+            &mut settings,
+            None,
+            local(29, 12, 0),
+        );
+        assert!(changed);
+        assert!(settings.enabled);
+        assert_eq!(settings.hour, "09:30");
+        assert!(message.contains("09:30"), "{message}");
+        assert!(settings.validate().is_ok());
+        assert_eq!(parse_hour("25:00"), None);
+        assert_eq!(parse_hour("10:0"), None);
+        assert_eq!(parse_hour("9:30"), Some((9, 30)));
     }
 }
