@@ -36,6 +36,13 @@ impl Hub {
     }
 
     fn scenarios_page(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new(
+                "Маршрут — это последовательность шагов, по которой программа публикует ролик на выбранной площадке. Выберите площадку, откройте готовый маршрут или вставьте свой JSON.",
+            )
+            .color(MUTED),
+        );
+        ui.add_space(6.);
         ui.horizontal_wrapped(|ui| {
             ui.label("Площадка");
             let current = self
@@ -368,12 +375,20 @@ impl Hub {
                             self.first_publication_ready(),
                             egui::Button::new("Опубликовать первое"),
                         )
+                        .on_hover_text("Отправить на публикацию первое готовое задание. Публикация выполняется только по этому нажатию.")
                         .clicked()
                     {
                         self.publish_first();
                     }
                 });
             });
+            ui.label(
+                RichText::new(
+                    "Ожидает — ждёт своей очереди · Передаётся — идёт работа · Проверьте телефон — связь оборвалась, посмотрите экран · Ошибка — не получилось, можно повторить",
+                )
+                .color(MUTED)
+                .size(12.),
+            );
             let focused = self
                 .rows
                 .get(self.focus)
@@ -470,6 +485,13 @@ impl Hub {
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.heading("Недавно завершённые");
+            ui.label(
+                RichText::new(
+                    "Последние 15 заданий выбранного телефона. Кнопка «Повторить» есть только у заданий с ошибкой.",
+                )
+                .color(MUTED)
+                .size(12.),
+            );
             let focused = self
                 .rows
                 .get(self.focus)
@@ -543,6 +565,13 @@ impl Hub {
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.heading("Файл уже лежит на компьютере");
+            ui.label(
+                RichText::new(
+                    "Укажите путь к видео и нажмите «В очередь» — файл уйдёт на телефон вместе с описанием.",
+                )
+                .color(MUTED)
+                .size(12.),
+            );
             if self.queue_scenario {
                 ui.label(RichText::new("Выбран сценарий из настроек").color(MUTED));
             }
@@ -578,6 +607,13 @@ impl Hub {
         }
     }
     fn log_page(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new(
+                "Журнал команд USB: что программа отправляла телефону и что он ответил. Нужен, когда связь работает нестабильно.",
+            )
+            .color(MUTED),
+        );
+        ui.add_space(6.);
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.log_filter)
@@ -595,6 +631,14 @@ impl Hub {
             .stick_to_bottom(true)
             .max_height(670.)
             .show(ui, |ui| {
+                if self.log.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "Записей пока нет — журнал появится после первого обмена с телефоном.",
+                        )
+                        .color(MUTED),
+                    );
+                }
                 for event in &self.log {
                     if event.to_lowercase().contains(&filter) {
                         ui.label(event);
@@ -604,6 +648,13 @@ impl Hub {
     }
     fn diagnostics_page(&mut self, ui: &mut egui::Ui) {
         let mut diagnostic_command = None;
+        ui.label(
+            RichText::new(
+                "Проверка связи и возможностей выбранного телефона. Кнопка отправляет команду, ответ агента появляется ниже.",
+            )
+            .color(MUTED),
+        );
+        ui.add_space(6.);
 
         if let Some(row) = self.rows.get(self.focus) {
             ui.label(format!("{} • {}", row.phone.key, row.model));
@@ -636,30 +687,31 @@ impl Hub {
                     row.ready && row.capabilities.health,
                     egui::Button::new("Заряд, температура и время работы"),
                 )
+                .on_hover_text("Заряд батареи, температура и время работы телефона")
                 .clicked()
             {
                 diagnostic_command = Some("health");
             }
             ui.add_enabled_ui(row.ready && row.capabilities.scenarios, |ui| {
-                for (label, cmd) in [
-                    ("Состояние экрана", "state"),
-                    ("Дерево элементов", "tree"),
-                    ("Разбудить", "wake"),
-                    ("Заблокировать", "lock"),
+                for (label, cmd, hint) in [
+                    ("Состояние экрана", "state", "Включён ли экран и какое приложение открыто"),
+                    ("Дерево элементов", "tree", "Список кнопок и подписей на экране телефона"),
+                    ("Разбудить", "wake", "Включить экран"),
+                    ("Заблокировать", "lock", "Погасить экран"),
                 ] {
-                    if ui.button(label).clicked() {
+                    if ui.button(label).on_hover_text(hint).clicked() {
                         diagnostic_command = Some(cmd);
                     }
                 }
             });
             ui.add_enabled_ui(row.ready && row.capabilities.projection, |ui| {
-                for (label, cmd) in [
-                    ("Прямой показ", "capture_start preview"),
-                    ("Запись MP4", "capture_start record"),
-                    ("Состояние захвата", "capture_status"),
-                    ("Остановить захват", "capture_stop"),
+                for (label, cmd, hint) in [
+                    ("Прямой показ", "capture_start preview", "Показывать экран телефона в окне программы"),
+                    ("Запись MP4", "capture_start record", "Записывать видео с экрана телефона"),
+                    ("Состояние захвата", "capture_status", "Проверить, идёт ли показ или запись"),
+                    ("Остановить захват", "capture_stop", "Остановить показ и запись"),
                 ] {
-                    if ui.button(label).clicked() {
+                    if ui.button(label).on_hover_text(hint).clicked() {
                         diagnostic_command = Some(cmd);
                     }
                 }
@@ -701,6 +753,13 @@ impl Hub {
     }
     fn files_page(&mut self, ui: &mut egui::Ui) {
         let mut file_command = None;
+        ui.label(
+            RichText::new(
+                "Файлы из папки Download/PhoneHub на выбранном телефоне. Скачанные файлы сохраняются рядом с программой.",
+            )
+            .color(MUTED),
+        );
+        ui.add_space(6.);
 
         if let Some(row) = self.rows.get(self.focus) {
             ui.label(format!("{} • Download/PhoneHub", row.model));
@@ -716,6 +775,12 @@ impl Hub {
             egui::ScrollArea::vertical()
                 .max_height(380.)
                 .show(ui, |ui| {
+                    if row.remote_files.is_empty() {
+                        ui.label(
+                            RichText::new("Список пуст. Нажмите «Обновить список файлов».")
+                                .color(MUTED),
+                        );
+                    }
                     for file in &row.remote_files {
                         ui.horizontal(|ui| {
                             ui.label(format!("{} • {} КБ", file.name, (file.size + 1023) / 1024));
@@ -924,6 +989,32 @@ impl Page {
             Self::Api => "API и модели",
             Self::Watched => "Входящие папки",
             Self::Backup => "Резервные копии",
+        }
+    }
+
+    /// Короткое пояснение, что делает страница. Показывается под заголовком
+    /// и при наведении на вкладку, чтобы не приходилось угадывать.
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Home => "Быстрый запуск: лента, публикация и ближайшие события.",
+            Self::Devices => "Телефоны на связи, их состояние и журнал службы.",
+            Self::Control => "Снимок экрана телефона и управление жестами.",
+            Self::Library => "Подборка ссылок из Telegram: оценка и сохранение.",
+            Self::Queue => "Задания, которые ждут отправки, и недавно завершённые.",
+            Self::Calendar => "Расписание запусков и план сессий ленты.",
+            Self::Scenarios => "Маршруты публикации: встроенные, импорт и редактор JSON.",
+            Self::Files => "Файлы на телефоне: отправка, получение и публикация.",
+            Self::Diagnostics => "Проверка связи, возможностей телефона и команд.",
+            Self::Journal => "Журнал команд USB: что отправлялось и что ответил телефон.",
+            Self::Summary => "Сводка по работе: сессии, публикации, разбор ленты.",
+            Self::Analytics => "Снимки статистики по периодам и отчёты.",
+            Self::Settings => "Подключение, автозапуск и общие настройки программы.",
+            Self::Inbox => "Telegram-бот: материалы, команды и уведомления.",
+            Self::Feed => "Интересы ленты и человекоподобное поведение.",
+            Self::Posts => "Добавление видео в очередь на публикацию.",
+            Self::Api => "Нейросеть для разбора роликов: адрес, модель, ключ, очередь.",
+            Self::Watched => "Папки, за которыми следит программа.",
+            Self::Backup => "Резервные копии настроек и данных.",
         }
     }
 
@@ -1191,15 +1282,17 @@ impl Hub {
                         } else {
                             page.title().to_owned()
                         };
-                        let response = ui.add_sized(
-                            [92., 35.],
-                            egui::Button::new(RichText::new(label).color(if active {
-                                INK
-                            } else {
-                                MUTED
-                            }))
-                            .frame(false),
-                        );
+                        let response = ui
+                            .add_sized(
+                                [92., 35.],
+                                egui::Button::new(RichText::new(label).color(if active {
+                                    INK
+                                } else {
+                                    MUTED
+                                }))
+                                .frame(false),
+                            )
+                            .on_hover_text(page.hint());
                         if active {
                             use egui::{pos2, Stroke};
                             let rect = response.rect;
@@ -1259,6 +1352,9 @@ impl Hub {
                     );
                     ui.vertical(|ui| {
                         ui.set_width(width);
+                        ui.label(RichText::new(page.title()).size(21.).strong());
+                        ui.label(RichText::new(page.hint()).color(MUTED));
+                        ui.add_space(8.);
                         self.workspace_tools(ui, page);
                         if page == Page::Control {
                             self.device_view(ui, ctx);
@@ -1309,7 +1405,11 @@ impl Hub {
             if !tools.is_empty() {
                 ui.menu_button("Дополнительно", |ui| {
                     for &target in tools {
-                        if ui.button(target.title()).clicked() {
+                        if ui
+                            .button(target.title())
+                            .on_hover_text(target.hint())
+                            .clicked()
+                        {
                             self.page = target;
                             ui.close_menu();
                         }
@@ -1317,10 +1417,7 @@ impl Hub {
                 });
             }
         });
-        if tools.contains(&page) {
-            ui.label(RichText::new(page.title()).size(19.).strong());
-        }
-        ui.add_space(9.);
+        ui.add_space(4.);
     }
 
     fn workspace_page(&mut self, ui: &mut egui::Ui, page: Page) {
@@ -1356,6 +1453,7 @@ impl Hub {
                     let running = self.jobs.iter().any(|job| job.status == Status::Running);
                     if ui
                         .add_enabled(running, egui::Button::new("Остановить все"))
+                        .on_hover_text("Остановить текущие задания на всех телефонах")
                         .clicked()
                     {
                         for row in &self.rows {
@@ -1552,12 +1650,18 @@ impl Hub {
                             } else {
                                 "—"
                             };
+                            let channel_hint = match channel {
+                                "Сеть" => "Телефон подключён по сети",
+                                "USB AOA" => "Телефон подключён по кабелю в режиме AOA",
+                                _ => "Связи с телефоном нет",
+                            };
+                            let key_hint = if row.usb_notice.is_empty() {
+                                row.phone.key.clone()
+                            } else {
+                                format!("{} · {}", row.phone.key, row.usb_notice)
+                            };
                             ui.label(channel)
-                                .on_hover_text(if row.usb_notice.is_empty() {
-                                    row.phone.key.clone()
-                                } else {
-                                    format!("{} · {}", row.phone.key, row.usb_notice)
-                                });
+                                .on_hover_text(format!("{channel_hint} · {key_hint}"));
                             let state = if row.ready {
                                 "На связи"
                             } else if row.pipe.is_some() {
@@ -1567,12 +1671,18 @@ impl Hub {
                             } else {
                                 "Режим USB"
                             };
+                            let state_hint = match state {
+                                "На связи" => "Программа управляет телефоном",
+                                "Подключается" => "Идёт подключение, подождите",
+                                "Ожидает APK" => "Телефон подключён кабелем, но агент PhoneHub на нём ещё не отвечает",
+                                _ => "Телефон подключён кабелем в обычном режиме USB",
+                            };
                             ui.label(RichText::new(state).color(if row.ready {
                                 OK
                             } else {
                                 MUTED
                             }))
-                            .on_hover_text(&row.status);
+                            .on_hover_text(format!("{state_hint} · {}", row.status));
                             if ui.small_button("Журнал").clicked() {
                                 self.fleet_log_key = row.phone.key.clone();
                             }
@@ -1649,6 +1759,13 @@ impl Hub {
 
     fn calendar_page(&mut self, ui: &mut egui::Ui) {
         ui.heading("Новое правило");
+        ui.label(
+            RichText::new(
+                "Выберите тип запуска, отметьте телефоны и задайте время. Правило появится в списке ниже.",
+            )
+            .color(MUTED)
+            .size(12.),
+        );
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut self.plan_name).hint_text("Название правила"));
             ui.add(
@@ -1715,6 +1832,13 @@ impl Hub {
         }
         ui.add_space(12.);
         ui.heading("Правила");
+        ui.label(
+            RichText::new(
+                "Постоянные запуски по времени: файл, сценарий, лента, аналитика или проверка маршрута.",
+            )
+            .color(MUTED)
+            .size(12.),
+        );
         let mut toggle = None;
         for (i, rule) in self.rules.iter().enumerate() {
             let days = calendar::DAYS
@@ -2215,6 +2339,13 @@ impl Hub {
     }
 
     fn summary_page(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new(
+                "Сводка по всем заданиям. «Проверить» — связь оборвалась на середине, нужно посмотреть экран телефона.",
+            )
+            .color(MUTED),
+        );
+        ui.add_space(6.);
         let stats = [
             ("Ожидают", Status::Waiting),
             ("В работе", Status::Running),
@@ -2500,21 +2631,40 @@ impl Hub {
             .get(self.focus)
             .and_then(|row| row.identity.clone());
         ui.heading("Подключение");
+        ui.label(
+            RichText::new(
+                "Обычная работа идёт с главной страницы. Здесь собраны настройки подключения, автозапуска, нейросети и обслуживания.",
+            )
+            .color(MUTED),
+        );
+        ui.add_space(6.);
         if ui
             .checkbox(
                 &mut self.auto_connect,
                 "Переводить отмеченные устройства без передачи файлов в AOA",
             )
+            .on_hover_text("Нужно, чтобы управлять телефонами по кабелю. Файлы при этом не передаются.")
             .changed()
         {
             self.persist_preferences();
         }
         let mut paused = self.preferences.queue_paused;
-        if ui.checkbox(&mut paused, "Пауза очереди").changed() {
+        if ui
+            .checkbox(&mut paused, "Пауза очереди")
+            .on_hover_text("Временно остановить отправку заданий на все телефоны. Задания останутся в очереди.")
+            .changed()
+        {
             self.set_queue_pause(paused);
         }
         ui.add_space(12.);
         ui.collapsing("Сетевое подключение", |ui| {
+            ui.label(
+                RichText::new(
+                    "Чтобы телефоны подключались по сети, запустите сервер и один раз привяжите телефон по USB. Дальше кабель не нужен.",
+                )
+                .color(MUTED)
+                .size(12.),
+            );
             let running = self.network.running();
             ui.horizontal(|ui| {
                 ui.add_enabled(
@@ -2672,6 +2822,13 @@ impl Hub {
 
 impl Hub {
     fn inbox_page(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new(
+                "Привязка Telegram-бота к телефону: токен, разрешённый чат и темы. Пока бот запущен, настройки не меняются — сначала остановите приём.",
+            )
+            .color(MUTED),
+        );
+        ui.add_space(6.);
         let choices =
             self.inboxes
                 .iter()
@@ -3840,6 +3997,44 @@ impl Hub {
 }
 
 impl Hub {
+    /// Подсказка «что дальше»: зависит от состояния, чтобы следующий шаг
+    /// был виден сразу, без поиска по вкладкам.
+    fn next_step(&self) -> (String, String, Option<(String, Page)>) {
+        if self.rows.is_empty() {
+            return (
+                "Телефон ещё не подключён".into(),
+                "Подключите телефон кабелем к ПК и дождитесь надписи «На связи» вверху окна. Первую привязку программа делает по USB.".into(),
+                Some(("Открыть «Флот»".into(), Page::Devices)),
+            );
+        }
+        if !self.rows.iter().any(|row| row.ready) {
+            return (
+                "Телефоны не на связи".into(),
+                "Проверьте кабель, включённую службу специальных возможностей и настройки подключения.".into(),
+                Some(("Открыть «Флот»".into(), Page::Devices)),
+            );
+        }
+        if self.preferences.queue_paused {
+            return (
+                "Служба по расписанию на паузе".into(),
+                "Задания не отправляются, пока пауза не снята. Пауза и правила — во вкладке «Расписание».".into(),
+                Some(("Открыть «Расписание»".into(), Page::Calendar)),
+            );
+        }
+        if self.jobs.is_empty() {
+            return (
+                "Пока нет заданий".into(),
+                "Нажмите «Смотреть ленту», чтобы запустить просмотр, или перетащите видео в окно, чтобы добавить публикацию.".into(),
+                None,
+            );
+        }
+        (
+            "Всё готово к работе".into(),
+            "Выберите действие выше или откройте «Очередь», чтобы посмотреть задания и повторить завершённые с ошибкой.".into(),
+            Some(("Открыть «Очередь»".into(), Page::Queue)),
+        )
+    }
+
     fn home_page(&mut self, ui: &mut egui::Ui) {
         let active = self
             .rows
@@ -3960,6 +4155,24 @@ impl Hub {
             }
         });
         ui.add_space(11.);
+        let (step_title, step_text, step_action) = self.next_step();
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(step_title).strong().size(16.));
+                    ui.label(RichText::new(step_text).color(MUTED));
+                });
+                if let Some((label, page)) = step_action {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(label).clicked() {
+                            self.page = page;
+                        }
+                    });
+                }
+            });
+        });
+        ui.add_space(11.);
         let (day_start, day_end) = crate::bot::daystats::Period::Day.bounds(jobs::now());
         let in_today = |at: u64| at >= day_start && at < day_end;
         let sessions_today = self
@@ -4024,6 +4237,13 @@ impl Hub {
                         |at| format!("Следующий запуск · {}", jobs::display_time(at)),
                     );
                     ui.label(RichText::new(info).color(MUTED));
+                    ui.label(
+                        RichText::new(
+                            "Задания по расписанию уходят на телефон сами. Правила и пауза — во вкладке «Расписание».",
+                        )
+                        .color(MUTED)
+                        .size(12.),
+                    );
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let paused = self.preferences.queue_paused;
@@ -4036,6 +4256,9 @@ impl Hub {
                         },
                         if paused { WARNING } else { OK },
                     );
+                    if ui.button("Открыть расписание").clicked() {
+                        self.page = Page::Calendar;
+                    }
                 });
             });
         });
@@ -4047,11 +4270,19 @@ impl Hub {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add_enabled(busy, egui::Button::new("Остановить"))
+                        .on_hover_text("Остановить текущее задание на выбранном телефоне")
                         .clicked()
                     {
                         if let Some(row) = self.rows.get(self.focus) {
                             row.generation.fetch_add(1, Ordering::AcqRel);
                         }
+                    }
+                    if ui
+                        .button("Журнал")
+                        .on_hover_text("Полный журнал команд USB")
+                        .clicked()
+                    {
+                        self.page = Page::Journal;
                     }
                 });
             });
@@ -4076,6 +4307,13 @@ impl Hub {
     }
 
     fn library_page(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new(
+                "Ссылки, которые прислал бот или вы сохранили сами. Оценка «Нравится» и «Не подходит» помогает подбирать следующие ссылки.",
+            )
+            .color(MUTED),
+        );
+        ui.add_space(6.);
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.link_address)
@@ -4135,6 +4373,12 @@ impl Hub {
             ui.label(format!("Ссылок: {}", self.library.len()));
         });
         ui.separator();
+        if self.library.is_empty() {
+            ui.label(
+                RichText::new("Ссылок пока нет. Добавьте ссылку выше или получите её с телефона.")
+                    .color(MUTED),
+            );
+        }
         let mut rating = None;
         let filter = self.link_filter.trim().to_lowercase();
         for (index, item) in self.library.iter().enumerate() {
