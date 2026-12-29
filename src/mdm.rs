@@ -2,7 +2,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Read},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use url::Url;
 
@@ -10,7 +10,7 @@ const GRAPH: &str = "https://graph.microsoft.com/";
 const DEVICES: &str = "v1.0/deviceManagement/managedDevices";
 const FIELDS: &str = "id,deviceName,model,operatingSystem,managedDeviceOwnerType,managementState,deviceEnrollmentType,lastSyncDateTime";
 const BINDINGS_FILE: &str = "intune-bindings.json";
-const MAX_PAGES: usize = 16;
+const INVENTORY_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_RESPONSE: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -234,7 +234,11 @@ impl Client {
             .append_pair("$top", "100");
         let mut devices = BTreeMap::new();
         let mut seen = BTreeSet::new();
-        for _ in 0..MAX_PAGES {
+        let started = Instant::now();
+        loop {
+            if started.elapsed() >= INVENTORY_TIMEOUT {
+                return Err("Истекло время получения списка Intune".into());
+            }
             if !seen.insert(address.as_str().to_owned()) {
                 return Err("Intune вернул зацикленную ссылку на следующую страницу".into());
             }
@@ -249,7 +253,6 @@ impl Client {
             };
             address = self.page_url(&next)?;
         }
-        Err("Список Intune превысил предел страниц".into())
     }
 
     fn page_url(&self, next: &str) -> Result<Url, String> {

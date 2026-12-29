@@ -142,6 +142,34 @@ fn lists_bound_corporate_devices_across_pages_and_reads_offline_status() {
 }
 
 #[test]
+fn inventory_continues_past_sixteen_pages() {
+    let responses = (1..=22)
+        .map(|page| {
+            let handler: Box<dyn FnOnce(Request, SocketAddr) -> Option<Response> + Send> =
+                Box::new(move |request, address| {
+                    assert_eq!(request.verb, "GET");
+                    if page > 1 {
+                        assert_eq!(request.path, format!("/{DEVICES}?page={page}"));
+                    }
+                    let id = format!("11111111-2222-4333-8444-{page:012}");
+                    let mut payload = serde_json::json!({
+                        "value": [android(&id, "company", "androidEnterpriseFullyManaged")]
+                    });
+                    if page < 22 {
+                        payload["@odata.nextLink"] =
+                            format!("http://{address}/{DEVICES}?page={}", page + 1).into();
+                    }
+                    json(payload)
+                });
+            handler
+        })
+        .collect();
+    let (api, server) = local_api(responses);
+    assert_eq!(api.list().unwrap().len(), 22);
+    server.join().unwrap();
+}
+
+#[test]
 fn refuses_a_cross_origin_next_page() {
     let (api, server) = local_api(vec![Box::new(|_, _| {
         json(serde_json::json!({

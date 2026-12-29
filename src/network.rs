@@ -22,7 +22,6 @@ use tungstenite::{
 const FILE: &str = "network.json";
 const PATH: &str = "/phonehub";
 const MAX_FRAME: usize = 16384;
-const MAX_DEVICES: usize = 32;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 type TlsStream = StreamOwned<ServerConnection, TcpStream>;
@@ -69,8 +68,12 @@ impl Configuration {
     }
 
     fn save(&self) -> io::Result<()> {
+        self.save_at(&crate::prefs::data_path(FILE)?)
+    }
+
+    fn save_at(&self, path: &std::path::Path) -> io::Result<()> {
         let data = serde_json::to_vec(self)?;
-        crate::prefs::write(FILE, &crate::prefs::protect(&data, true)?)
+        crate::prefs::write_at(path, &crate::prefs::protect(&data, true)?)
     }
 }
 
@@ -209,6 +212,15 @@ impl Network {
     }
 
     pub fn pairing(&self, identity: &str, port: &str) -> io::Result<String> {
+        self.pair_and_save(identity, port, Configuration::save)
+    }
+
+    fn pair_and_save(
+        &self,
+        identity: &str,
+        port: &str,
+        save: impl FnOnce(&Configuration) -> io::Result<()>,
+    ) -> io::Result<String> {
         let mut state = self.0.lock().unwrap();
         if state.server.is_none() {
             return Err(io::Error::other("Включите сеть в настройках PhoneHub"));
@@ -223,9 +235,6 @@ impl Network {
                 "USB-порт привязан к другому телефону. Снимите его привязку",
             ));
         }
-        if !config.devices.contains_key(identity) && config.devices.len() >= MAX_DEVICES {
-            return Err(io::Error::other("Достигнут предел пар устройств"));
-        }
         let mut token = [0; 32];
         getrandom::fill(&mut token).map_err(io::Error::other)?;
         let old = config.devices.insert(
@@ -235,7 +244,7 @@ impl Network {
                 token,
             },
         );
-        if let Err(error) = config.save() {
+        if let Err(error) = save(config) {
             config.devices.remove(identity);
             if let Some(old) = old {
                 config.devices.insert(identity.into(), old);
@@ -636,17 +645,37 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn twenty_connections_receive_keepalives_and_independent_messages() {
-        let peers: Vec<_> = (0..20u8)
-            .map(|index| {
-                (
-                    format!("redmi-{index:02}"),
-                    format!("USB port {index}"),
-                    [index; 32],
-                )
-            })
-            .collect();
-        let lab = Loopback::with_phones(peers.clone(), Duration::from_millis(300));
+    fn sixty_four_saved_pairings_receive_independent_messages() {
+        let lab = Loopback::with_phones(
+            [("initial".into(), "USB initial".into(), [7; 32])],
+            Duration::from_millis(300),
+        );
+        let profile = tempfile::tempdir().unwrap();
+        let path = profile.path().join(FILE);
+        let mut peers = Vec::new();
+        for index in 0..64 {
+            let id = format!("redmi-{index:02}");
+            let port = format!("USB port {index}");
+            let pairing = lab
+                .network
+                .pair_and_save(&id, &port, |config| config.save_at(&path))
+                .unwrap();
+            let pairing: serde_json::Value = serde_json::from_str(&pairing).unwrap();
+            let token: [u8; 32] = STANDARD
+                .decode(pairing["token"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            peers.push((id, port, token));
+        }
+        let sealed: Vec<u8> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let stored: Configuration =
+            serde_json::from_slice(&crate::prefs::protect(&sealed, false).unwrap()).unwrap();
+        assert_eq!(stored.devices.len(), 65);
+        for (id, port, token) in &peers {
+            assert_eq!(stored.devices[id].port, *port);
+            assert_eq!(stored.devices[id].token, *token);
+        }
         let mut sockets = Vec::new();
         for (id, _, token) in &peers {
             let mut phone = lab.connect_as(id, *token);

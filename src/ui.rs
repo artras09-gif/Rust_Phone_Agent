@@ -2697,8 +2697,13 @@ impl Hub {
                         self.api_receiver = Some(rx);
                         self.api_result = "Анализирую выбранный кадр…".into();
                         std::thread::spawn(move || {
-                            let result =
-                                client.review(&frame, platform, &interests).map(|result| {
+                            let result = client
+                                .wait_for_frame(Duration::from_secs(2), || false)
+                                .ok_or_else(|| "Модель занята или анализ выключен".to_owned())
+                                .and_then(|request| {
+                                    request.review(&frame, platform, &interests, "")
+                                })
+                                .map(|result| {
                                     let screen = match result.screen {
                                         crate::feed::VisionScreen::Feed => "Лента",
                                         crate::feed::VisionScreen::Other => "Другой экран",

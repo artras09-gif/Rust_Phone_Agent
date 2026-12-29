@@ -623,6 +623,7 @@ impl Link {
     fn review_feed_frame(
         &self,
         config: &crate::feed::Config,
+        caption: &str,
         vision: &crate::api::VisionSlot,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Option<crate::feed::VisionReview>> {
@@ -630,32 +631,43 @@ impl Link {
         let Some(client) = client.filter(|client| client.active()) else {
             return Ok(None);
         };
-        if cancelled()
-            || !crate::feed::frame_allowed(config.platform, |cmd| self.read_tree_command(cmd))?
-        {
+        let current_caption =
+            || crate::feed::frame_context(config.platform, |cmd| self.read_tree_command(cmd));
+        if cancelled() || current_caption()?.as_deref() != Some(caption) {
+            return Ok(None);
+        }
+        let Some(request) = client.wait_for_frame(Duration::from_secs(2), cancelled) else {
+            return Ok(None);
+        };
+        if current_caption()?.as_deref() != Some(caption) {
             return Ok(None);
         }
         let mut frame = Vec::new();
         self.request("shot", &mut frame)?;
-        if cancelled()
-            || !client.active()
-            || !crate::feed::frame_allowed(config.platform, |cmd| self.read_tree_command(cmd))?
-        {
+        if cancelled() || !client.active() || current_caption()?.as_deref() != Some(caption) {
             return Ok(None);
         }
         let (sender, receiver) = std::sync::mpsc::channel();
         let preferences = config.preferences.clone();
         let platform = config.platform;
-        let worker = client.clone();
+        let owned_caption = caption.to_owned();
         std::thread::spawn(move || {
-            let _ = sender.send(worker.review(&frame, platform, &preferences));
+            let _ = sender.send(request.review(&frame, platform, &preferences, &owned_caption));
         });
         loop {
             if cancelled() || !client.active() {
                 return Ok(None);
             }
             match receiver.recv_timeout(Duration::from_millis(100)) {
-                Ok(result) => return result.map(Some).map_err(Into::into),
+                Ok(result) => {
+                    if cancelled()
+                        || !client.active()
+                        || current_caption()?.as_deref() != Some(caption)
+                    {
+                        return Ok(None);
+                    }
+                    return result.map(Some).map_err(Into::into);
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             }
@@ -728,7 +740,7 @@ impl Link {
                 |cmd| self.read_tree_command(cmd),
                 &request.feed_history,
                 capabilities.feed_guard,
-                |config| self.review_feed_frame(config, vision, &cancelled),
+                |config, caption| self.review_feed_frame(config, caption, vision, &cancelled),
             );
             let outcome = report.outcome.clone();
             let success = outcome == "Завершено";

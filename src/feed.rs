@@ -397,12 +397,13 @@ pub struct VisionReview {
     pub relevance: Verdict,
 }
 
-pub fn frame_allowed(
+pub fn frame_context(
     platform: Platform,
     mut send: impl FnMut(&str) -> Result<String, Error>,
-) -> Result<bool, Error> {
+) -> Result<Option<String>, Error> {
     let nodes = read_nodes(platform, &mut send)?;
-    Ok(matches!(identify_view(platform, &nodes), View::Feed(_)))
+    Ok(matches!(identify_view(platform, &nodes), View::Feed(_))
+        .then(|| caption_text(platform, &nodes)))
 }
 
 fn use_review(
@@ -710,7 +711,7 @@ pub fn run(
     mut send: impl FnMut(&str) -> Result<String, Error>,
     known: &History,
     guarded: bool,
-    mut judge: impl FnMut(&Config) -> Result<Option<VisionReview>, Error>,
+    mut judge: impl FnMut(&Config, &str) -> Result<Option<VisionReview>, Error>,
 ) -> Report {
     let start = Instant::now();
     let mut report = Report::default();
@@ -761,9 +762,10 @@ pub fn run(
                 return Err("Лента снова прерывается. Сессия остановлена".into());
             }
             let analysis_start = Instant::now();
-            let local = classify(&caption_text(platform, &nodes), &config.preferences);
+            let caption = caption_text(platform, &nodes);
+            let local = classify(&caption, &config.preferences);
             let verdict = if config.vision {
-                let review = judge(config).unwrap_or_default();
+                let review = judge(config, &caption).unwrap_or_default();
                 session.guard()?;
                 use_review(local, review, &mut report)?
             } else {
@@ -853,7 +855,7 @@ mod tests {
             },
             &History::new(),
             false,
-            |_| Ok(None),
+            |_, _| Ok(None),
         );
         assert!(report.outcome.contains("другая программа"));
         assert_eq!(report.swipes, 0);
@@ -899,7 +901,7 @@ mod tests {
             },
             &History::new(),
             false,
-            |_| Ok(None),
+            |_, _| Ok(None),
         );
         assert_eq!(report.samples, 1);
         assert_eq!(report.swipes, 0);
@@ -968,7 +970,7 @@ mod tests {
             },
             &History::new(),
             false,
-            |_| Ok(None),
+            |_, _| Ok(None),
         );
         assert_eq!(
             &spoken[..4],
@@ -1006,7 +1008,7 @@ mod tests {
             },
             &History::new(),
             false,
-            |_| Ok(None),
+            |_, _| Ok(None),
         );
         assert_eq!(spoken, ["state", "unlock-swipe"]);
         assert_eq!(report.outcome, "Android оставил экран заблокированным");
@@ -1129,7 +1131,7 @@ mod tests {
             },
             &History::new(),
             false,
-            |_| Ok(None),
+            |_, _| Ok(None),
         );
         assert!(report.outcome.contains("Остановлено"));
         assert_eq!(report.samples, 1);
@@ -1154,7 +1156,7 @@ mod tests {
             },
             &History::new(),
             false,
-            |_| {
+            |_, _| {
                 Ok(Some(VisionReview {
                     screen: VisionScreen::Other,
                     relevance: Verdict::Relevant,
