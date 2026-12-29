@@ -960,17 +960,26 @@ impl Hub {
 /// открывает в браузере, чтобы рядом с EXE ничего искать не пришлось.
 const INSTRUCTION: &str = include_str!("../ИНСТРУКЦИЯ.html");
 
-const INK: Color32 = Color32::from_rgb(232, 236, 243);
-const MUTED: Color32 = Color32::from_rgb(151, 160, 176);
-const ACCENT: Color32 = Color32::from_rgb(254, 44, 85);
-const FEED_ACCENT: Color32 = Color32::from_rgb(37, 244, 238);
-const OK: Color32 = Color32::from_rgb(99, 225, 175);
-const WARNING: Color32 = Color32::from_rgb(249, 191, 107);
+// Палитра тёмная и без неоновых акцентов: на тёмном фоне они слепят.
+const INK: Color32 = Color32::from_rgb(220, 225, 233);
+const MUTED: Color32 = Color32::from_rgb(143, 152, 168);
+const ACCENT: Color32 = Color32::from_rgb(230, 92, 117);
+const FEED_ACCENT: Color32 = Color32::from_rgb(84, 188, 206);
+const OK: Color32 = Color32::from_rgb(104, 198, 154);
+const WARNING: Color32 = Color32::from_rgb(232, 177, 98);
+const DANGER: Color32 = Color32::from_rgb(238, 106, 106);
+const LINK: Color32 = Color32::from_rgb(122, 172, 240);
 const CANVAS: Color32 = Color32::from_rgb(14, 16, 20);
 const SURFACE: Color32 = Color32::from_rgb(22, 26, 33);
 const HEADER: Color32 = Color32::from_rgb(17, 20, 25);
-const BORDER: Color32 = Color32::from_rgb(38, 44, 55);
-const CONTROL: Color32 = Color32::from_rgb(28, 33, 42);
+const POPUP: Color32 = Color32::from_rgb(27, 32, 41);
+const BORDER: Color32 = Color32::from_rgb(40, 46, 57);
+const BORDER_HOVER: Color32 = Color32::from_rgb(60, 69, 86);
+const CONTROL: Color32 = Color32::from_rgb(33, 39, 50);
+const CONTROL_HOVER: Color32 = Color32::from_rgb(43, 50, 63);
+const CONTROL_ACTIVE: Color32 = Color32::from_rgb(50, 58, 73);
+const FIELD: Color32 = Color32::from_rgb(16, 19, 25);
+const TAB_HOVER: Color32 = Color32::from_rgb(30, 35, 44);
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Page {
@@ -1073,21 +1082,97 @@ pub fn apply_theme(ctx: &egui::Context) {
         }
         ctx.set_fonts(fonts);
     }
-    let mut style = (*ctx.style()).clone();
+    // Система может быть в светлом режиме, а egui держит отдельные стили для тёмной и светлой темы.
+    // Поэтому один и тот же вид задаётся обоим стилям, а тема закрепляется тёмной.
+    ctx.set_theme(egui::ThemePreference::Dark);
+    let mut style = egui::Style::default();
+    style.visuals = theme_visuals();
     style.spacing.item_spacing = egui::vec2(8., 9.);
-    style.spacing.button_padding = egui::vec2(9., 6.);
+    style.spacing.button_padding = egui::vec2(10., 6.);
     style.spacing.slider_width = 140.;
-    style.visuals = egui::Visuals::dark();
-    style.visuals.panel_fill = CANVAS;
-    style.visuals.window_fill = SURFACE;
-    style.visuals.override_text_color = Some(INK);
-    style.visuals.widgets.inactive.bg_fill = CONTROL;
-    style.visuals.widgets.inactive.weak_bg_fill = CONTROL;
-    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(36, 43, 54);
-    style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(36, 43, 54);
-    style.visuals.selection.bg_fill = Color32::from_rgb(74, 33, 46);
-    style.visuals.selection.stroke = egui::Stroke::new(1_f32, ACCENT);
-    ctx.set_style(style);
+    style.spacing.interact_size = egui::vec2(40., 24.);
+    for (text_style, size) in [
+        (egui::TextStyle::Body, 14.),
+        (egui::TextStyle::Button, 14.),
+        (egui::TextStyle::Small, 12.),
+        (egui::TextStyle::Heading, 19.),
+    ] {
+        style
+            .text_styles
+            .insert(text_style, egui::FontId::proportional(size));
+    }
+    style
+        .text_styles
+        .insert(egui::TextStyle::Monospace, egui::FontId::monospace(13.));
+    ctx.set_style_of(egui::Theme::Dark, style.clone());
+    ctx.set_style_of(egui::Theme::Light, style);
+}
+
+fn widget_colors(
+    weak: Color32,
+    bg: Color32,
+    stroke: Color32,
+    text: Color32,
+    radius: u8,
+    expansion: f32,
+) -> egui::style::WidgetVisuals {
+    egui::style::WidgetVisuals {
+        weak_bg_fill: weak,
+        bg_fill: bg,
+        bg_stroke: egui::Stroke::new(1_f32, stroke),
+        corner_radius: egui::CornerRadius::same(radius),
+        fg_stroke: egui::Stroke::new(1_f32, text),
+        expansion,
+    }
+}
+
+fn theme_visuals() -> egui::Visuals {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = CANVAS;
+    visuals.window_fill = POPUP;
+    visuals.window_stroke = egui::Stroke::new(1_f32, BORDER);
+    visuals.window_corner_radius = egui::CornerRadius::same(8);
+    visuals.menu_corner_radius = egui::CornerRadius::same(8);
+    visuals.extreme_bg_color = FIELD;
+    visuals.faint_bg_color = Color32::from_rgb(18, 21, 27);
+    visuals.code_bg_color = Color32::from_rgb(28, 32, 40);
+    visuals.hyperlink_color = LINK;
+    visuals.warn_fg_color = WARNING;
+    visuals.error_fg_color = DANGER;
+    visuals.override_text_color = Some(INK);
+    visuals.selection.bg_fill = Color32::from_rgb(62, 45, 55);
+    visuals.selection.stroke = egui::Stroke::new(1_f32, ACCENT);
+    visuals.widgets.noninteractive = widget_colors(SURFACE, SURFACE, BORDER, INK, 4, 0.);
+    visuals.widgets.inactive = widget_colors(CONTROL, CONTROL, BORDER, INK, 4, 0.);
+    visuals.widgets.hovered =
+        widget_colors(CONTROL_HOVER, CONTROL_HOVER, BORDER_HOVER, INK, 4, 1.);
+    visuals.widgets.active = widget_colors(CONTROL_ACTIVE, CONTROL_ACTIVE, ACCENT, INK, 4, 1.);
+    visuals.widgets.open = widget_colors(CONTROL_HOVER, SURFACE, BORDER, INK, 4, 0.);
+    visuals
+}
+
+fn nav_tab(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    ui.scope(|ui| {
+        let none = egui::Stroke::new(0_f32, Color32::TRANSPARENT);
+        let visuals = ui.visuals_mut();
+        visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        visuals.widgets.inactive.bg_stroke = none;
+        visuals.widgets.hovered.weak_bg_fill = TAB_HOVER;
+        visuals.widgets.hovered.bg_stroke = none;
+        visuals.widgets.hovered.expansion = 0.;
+        visuals.widgets.active.weak_bg_fill = TAB_HOVER;
+        visuals.widgets.active.bg_stroke = none;
+        visuals.widgets.active.expansion = 0.;
+        ui.add(
+            egui::Button::new(
+                RichText::new(label)
+                    .size(14.)
+                    .color(if active { INK } else { MUTED }),
+            )
+            .corner_radius(8),
+        )
+    })
+    .inner
 }
 
 fn choose_file(filter: &str) -> Result<Option<String>, String> {
@@ -1311,24 +1396,14 @@ impl Hub {
                         } else {
                             page.title().to_owned()
                         };
-                        let response = ui
-                            .add_sized(
-                                [92., 35.],
-                                egui::Button::new(RichText::new(label).color(if active {
-                                    INK
-                                } else {
-                                    MUTED
-                                }))
-                                .frame(false),
-                            )
-                            .on_hover_text(page.hint());
+                        let response = nav_tab(ui, &label, active).on_hover_text(page.hint());
                         if active {
                             use egui::{pos2, Stroke};
                             let rect = response.rect;
                             ui.painter().line_segment(
                                 [
-                                    pos2(rect.left() + 8., rect.bottom()),
-                                    pos2(rect.right() - 8., rect.bottom()),
+                                    pos2(rect.left() + 6., rect.bottom()),
+                                    pos2(rect.right() - 6., rect.bottom()),
                                 ],
                                 Stroke::new(2_f32, ACCENT),
                             );
@@ -1337,11 +1412,8 @@ impl Hub {
                             self.page = page;
                         }
                     }
-                    ui.add_space(8.);
-                    let help = ui.add_sized(
-                        [92., 35.],
-                        egui::Button::new(RichText::new("Инструкция").color(MUTED)).frame(false),
-                    );
+                    ui.add_space(4.);
+                    let help = nav_tab(ui, "Инструкция", false);
                     if help.clicked() {
                         self.open_instruction();
                     }
@@ -4157,7 +4229,7 @@ impl Hub {
                     },
                 );
                 let button = egui::Button::new(label)
-                    .fill(SURFACE)
+                    .fill(CONTROL)
                     .stroke(egui::Stroke::new(1_f32, BORDER))
                     .corner_radius(12);
                 let response = ui
