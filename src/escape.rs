@@ -183,6 +183,8 @@ pub struct Attempt {
 #[derive(Clone, Debug)]
 pub struct Outcome {
     pub escaped: bool,
+    // Поле читают тесты и отладочные отчёты; в обычной сборке не требуется.
+    #[allow(dead_code)]
     pub attempts: Vec<Attempt>,
     pub reason: String,
 }

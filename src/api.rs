@@ -1,5 +1,7 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::io;
 use std::io::Read;
+use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
@@ -8,6 +10,65 @@ use std::time::{Duration, Instant};
 
 pub const DEEPSEEK_URL: &str = "https://api.deepseek.com";
 pub const DEEPSEEK_VISION_MODEL: &str = "deepseek-flash";
+pub const LOCAL_URL: &str = "http://127.0.0.1:1234/v1";
+pub const SETTINGS_FILE: &str = "vision-settings.json";
+pub const PRESETS: [(&str, &str, &str, &str); 4] = [
+    (
+        "qwen",
+        "Qwen · DashScope",
+        "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        "qwen-vl-plus",
+    ),
+    (
+        "openrouter",
+        "OpenRouter",
+        "https://openrouter.ai/api/v1",
+        "qwen/qwen2.5-vl-72b-instruct",
+    ),
+    ("deepseek", "DeepSeek", DEEPSEEK_URL, DEEPSEEK_VISION_MODEL),
+    ("", "свой адрес", "", ""),
+];
+
+pub fn preset(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    PRESETS
+        .iter()
+        .find(|entry| entry.0 == id)
+        .map(|entry| (entry.1, entry.2, entry.3))
+}
+
+pub fn preset_title(id: &str) -> &'static str {
+    preset(id).map_or("свой адрес", |entry| entry.0)
+}
+
+pub fn preset_for_key(key: &str) -> &'static str {
+    if key.trim().to_lowercase().starts_with("sk-or-") {
+        "openrouter"
+    } else {
+        "qwen"
+    }
+}
+
+pub fn preset_for_url(url: &str) -> &'static str {
+    let url = url.trim().to_lowercase();
+    let url = url.trim_end_matches('/');
+    if url.is_empty() {
+        return "";
+    }
+    PRESETS
+        .iter()
+        .find(|entry| {
+            !entry.2.is_empty() && url.starts_with(entry.2.trim_end_matches('/'))
+        })
+        .map_or("", |entry| entry.0)
+}
+
+pub fn defaults_for(key: &str, url: &str) -> (&'static str, &'static str) {
+    let id = match preset_for_url(url) {
+        "" => preset_for_key(key),
+        found => found,
+    };
+    preset(id).map_or(("", ""), |entry| (entry.1, entry.2))
+}
 
 #[derive(Deserialize)]
 struct Answer {
@@ -57,13 +118,168 @@ fn endpoint(input: &str) -> Result<url::Url, String> {
     }
     let local = is_loopback(&address);
     if !(address.scheme() == "https" || address.scheme() == "http" && local) {
-        return Err("Для внешнего API требуется HTTPS".into());
+        return Err("Для внешнего API требуется HTTPS, а http допустим только для localhost".into());
     }
     let path = address.path().trim_end_matches('/').to_owned();
     if !path.ends_with("/chat/completions") {
         address.set_path(&format!("{path}/chat/completions"));
     }
     Ok(address)
+}
+
+pub fn validate_address(input: &str) -> Result<(), String> {
+    endpoint(input).map(|_| ())
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub place: String,
+    pub service: String,
+    pub url: String,
+    pub model: String,
+    pub analysis: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    secret: Vec<u8>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            place: "api".into(),
+            service: "deepseek".into(),
+            url: DEEPSEEK_URL.into(),
+            model: DEEPSEEK_VISION_MODEL.into(),
+            analysis: false,
+            secret: Vec::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn load() -> io::Result<Self> {
+        crate::prefs::read(SETTINGS_FILE)
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        crate::prefs::write(SETTINGS_FILE, self)
+    }
+
+    pub fn load_from(path: &Path) -> io::Result<Self> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn save_to(&self, path: &Path) -> io::Result<()> {
+        crate::prefs::write_at(path, self)
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.place == "local"
+    }
+
+    pub fn address(&self) -> String {
+        let url = self.url.trim();
+        if !url.is_empty() {
+            return url.to_owned();
+        }
+        if self.is_local() {
+            return LOCAL_URL.to_owned();
+        }
+        preset(&self.service)
+            .map(|entry| entry.1.to_owned())
+            .unwrap_or_default()
+    }
+
+    pub fn effective_model(&self) -> String {
+        let model = self.model.trim();
+        if !model.is_empty() {
+            return model.to_owned();
+        }
+        if self.is_local() {
+            return String::new();
+        }
+        preset(&self.service)
+            .map(|entry| entry.2.to_owned())
+            .unwrap_or_default()
+    }
+
+    pub fn set_key(&mut self, key: &str) -> Result<(), String> {
+        let key = key.trim();
+        if key.is_empty() {
+            self.secret.clear();
+            return Ok(());
+        }
+        if key.bytes().any(|byte| !(0x21..=0x7e).contains(&byte)) || key.len() > 1024 {
+            return Err("Некорректный ключ API".into());
+        }
+        self.secret = crate::prefs::protect(key.as_bytes(), true)
+            .map_err(|error| format!("Не удалось сохранить ключ • {error}"))?;
+        Ok(())
+    }
+
+    pub fn has_key(&self) -> bool {
+        !self.secret.is_empty()
+    }
+
+    pub fn stored_key(&self) -> Result<String, String> {
+        if self.secret.is_empty() {
+            return Ok(String::new());
+        }
+        if self.secret.len() > 4096 {
+            return Err("Некорректный сохранённый ключ".into());
+        }
+        let decoded = crate::prefs::protect(&self.secret, false)
+            .map_err(|_| "Windows не открыл сохранённый ключ. Введите его заново".to_owned())?;
+        String::from_utf8(decoded).map_err(|_| "Некорректный сохранённый ключ".into())
+    }
+
+    pub fn effective_key(&self) -> Result<String, String> {
+        let env = configured_key(&self.address());
+        if !env.trim().is_empty() {
+            return Ok(env.trim().to_owned());
+        }
+        self.stored_key()
+    }
+
+    pub fn choose_service(&mut self, id: &str) {
+        self.service = id.to_owned();
+        if let Some((_, url, model)) = preset(id) {
+            if !url.is_empty() {
+                self.url = url.to_owned();
+                self.model = model.to_owned();
+            }
+        }
+    }
+
+    pub fn apply_key(&mut self, key: &str) -> Result<(), String> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err("Вставьте ключ от сервиса".into());
+        }
+        self.set_key(key)?;
+        self.place = "api".into();
+        let service = preset_for_key(key);
+        self.choose_service(service);
+        Ok(())
+    }
+
+    pub fn frames_client(&self) -> Result<VisionClient, String> {
+        let address = self.address();
+        if address.is_empty() {
+            return Err("Укажите адрес API".into());
+        }
+        validate_address(&address)?;
+        let model = self.effective_model();
+        if model.is_empty() {
+            return Err("Укажите имя модели".into());
+        }
+        let key = self.effective_key()?;
+        VisionClient::for_frames(&address, &model, &key)
+    }
 }
 
 pub fn check(base: &str, model: &str, token: &str, prompt: &str) -> Result<String, String> {
@@ -696,5 +912,120 @@ mod tests {
         )
         .is_err());
         assert!(super::image_url(b"not a jpg").is_err());
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn settings_survive_restart_and_hide_key_in_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(super::SETTINGS_FILE);
+        let mut settings = super::Settings::load_from(&path).unwrap();
+        assert!(!settings.is_local());
+        assert!(!settings.analysis);
+        settings.choose_service("qwen");
+        assert_eq!(settings.url, super::preset("qwen").unwrap().1);
+        assert_eq!(settings.model, "qwen-vl-plus");
+        settings.model = "qwen-vl-max".into();
+        settings.analysis = true;
+        settings.set_key("sk-or-test-secret-12345").unwrap();
+        assert!(settings.has_key());
+        settings.save_to(&path).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("sk-or-test-secret-12345"));
+        let loaded = super::Settings::load_from(&path).unwrap();
+        assert_eq!(loaded.place, "api");
+        assert_eq!(loaded.service, "qwen");
+        assert_eq!(loaded.url, settings.url);
+        assert_eq!(loaded.model, "qwen-vl-max");
+        assert!(loaded.analysis);
+        assert_eq!(loaded.stored_key().unwrap(), "sk-or-test-secret-12345");
+        assert!(!super::Settings::load_from(&dir.path().join("missing.json"))
+            .unwrap()
+            .analysis);
+    }
+
+    #[test]
+    fn environment_key_overrides_saved_key() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let old_deepseek = std::env::var_os("DEEPSEEK_API_KEY");
+        let old_phonehub = std::env::var_os("PHONEHUB_API_KEY");
+        std::env::remove_var("DEEPSEEK_API_KEY");
+        std::env::remove_var("PHONEHUB_API_KEY");
+
+        let mut settings = super::Settings::default();
+        settings.set_key("saved-deepseek-key").unwrap();
+        assert_eq!(settings.effective_key().unwrap(), "saved-deepseek-key");
+        std::env::set_var("DEEPSEEK_API_KEY", "env-deepseek-key");
+        assert_eq!(settings.effective_key().unwrap(), "env-deepseek-key");
+        assert_eq!(settings.stored_key().unwrap(), "saved-deepseek-key");
+
+        std::env::remove_var("DEEPSEEK_API_KEY");
+        let mut cloud = super::Settings::default();
+        cloud.apply_key("sk-or-v1-test").unwrap();
+        assert_eq!(cloud.stored_key().unwrap(), "sk-or-v1-test");
+        std::env::set_var("PHONEHUB_API_KEY", "env-phonehub-key");
+        assert_eq!(cloud.effective_key().unwrap(), "env-phonehub-key");
+
+        match old_deepseek {
+            Some(value) => std::env::set_var("DEEPSEEK_API_KEY", value),
+            None => std::env::remove_var("DEEPSEEK_API_KEY"),
+        }
+        match old_phonehub {
+            Some(value) => std::env::set_var("PHONEHUB_API_KEY", value),
+            None => std::env::remove_var("PHONEHUB_API_KEY"),
+        }
+    }
+
+    #[test]
+    fn key_detection_and_preset_defaults_match_sample() {
+        assert_eq!(super::preset_for_key("sk-or-v1-abc"), "openrouter");
+        assert_eq!(super::preset_for_key("sk-1234567890"), "qwen");
+        assert_eq!(
+            super::preset_for_url("https://openrouter.ai/api/v1/"),
+            "openrouter"
+        );
+        assert_eq!(
+            super::preset_for_url("https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
+            "qwen"
+        );
+        assert_eq!(super::preset_for_url("https://example.test/v1"), "");
+        let (url, model) = super::defaults_for("sk-or-xyz", "");
+        assert_eq!(url, super::preset("openrouter").unwrap().1);
+        assert_eq!(model, super::preset("openrouter").unwrap().2);
+        let (url, model) = super::defaults_for("sk-xyz", "https://example.test/v1");
+        assert_eq!(url, super::preset("qwen").unwrap().1);
+        assert_eq!(model, super::preset("qwen").unwrap().2);
+
+        let mut settings = super::Settings::default();
+        settings.apply_key("sk-or-v1-test").unwrap();
+        assert_eq!(settings.place, "api");
+        assert_eq!(settings.service, "openrouter");
+        assert_eq!(settings.url, super::preset("openrouter").unwrap().1);
+        assert_eq!(settings.model, super::preset("openrouter").unwrap().2);
+        settings.choose_service("deepseek");
+        assert_eq!(settings.url, super::DEEPSEEK_URL);
+        assert_eq!(settings.model, super::DEEPSEEK_VISION_MODEL);
+        settings.choose_service("");
+        assert_eq!(settings.service, "");
+        assert_eq!(super::preset_title(""), "свой адрес");
+    }
+
+    #[test]
+    fn rejects_address_without_https_or_loopback_with_clear_error() {
+        let error = super::validate_address("http://example.test/v1").unwrap_err();
+        assert!(error.contains("HTTPS"));
+        assert!(super::validate_address("http://127.0.0.1:1234/v1").is_ok());
+        assert!(super::validate_address("http://localhost:1234/v1").is_ok());
+        assert!(super::validate_address("https://example.test/v1").is_ok());
+        assert!(super::validate_address("ftp://example.test/v1").is_err());
+        assert!(super::validate_address("not an address").is_err());
+        let mut settings = super::Settings::default();
+        settings.url = "http://example.test/v1".into();
+        let error = match settings.frames_client() {
+            Ok(_) => panic!("недопустимый адрес принят"),
+            Err(error) => error,
+        };
+        assert!(error.contains("HTTPS"));
     }
 }

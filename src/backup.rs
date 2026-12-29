@@ -801,4 +801,30 @@ mod tests {
         }
         assert!(!valid_inbox("telegram-45-7.json/../../preferences.json"));
     }
+
+    #[test]
+    fn backup_does_not_include_vision_key() {
+        let root = Stage::new(&std::env::temp_dir()).unwrap();
+        let base = root.path.join("active");
+        let backups = root.path.join("exports");
+        fs::create_dir(&base).unwrap();
+        fs::create_dir(&backups).unwrap();
+        let mut settings = crate::api::Settings::default();
+        settings.analysis = true;
+        settings.set_key("sk-backup-secret-98765").unwrap();
+        settings
+            .save_to(&base.join(crate::api::SETTINGS_FILE))
+            .unwrap();
+        let report = create(&backups, &base, Data::default()).unwrap();
+        let manifest = fs::read_to_string(report.folder.join(MANIFEST)).unwrap();
+        assert!(!manifest.contains("sk-backup-secret-98765"));
+        assert!(!manifest.contains(crate::api::SETTINGS_FILE));
+        assert!(!report.folder.join(crate::api::SETTINGS_FILE).exists());
+        let (profile, _) = restore(&report.folder, &base).unwrap();
+        let work = prefs::profile_path(&base, &profile.id).unwrap();
+        assert!(!work.join(crate::api::SETTINGS_FILE).exists());
+        assert!(!fs::read_to_string(work.join("preferences.json"))
+            .unwrap()
+            .contains("sk-backup-secret-98765"));
+    }
 }
