@@ -2236,8 +2236,9 @@ impl Hub {
         let mut log_to = None;
         let mut stop = None;
         let mut start = None;
+        let mut connect_to = None;
         for index in 0..self.rows.len() {
-            let (title, state, working, ready) = {
+            let (title, state, working, ready, can_connect) = {
                 let row = &self.rows[index];
                 let paused = row
                     .identity
@@ -2264,7 +2265,14 @@ impl Hub {
                 } else {
                     "стоит · нет связи".to_owned()
                 };
-                (self.device_title(row).to_owned(), state, working, row.ready)
+                let can_connect = row.present && row.pipe.is_none();
+                (
+                    self.device_title(row).to_owned(),
+                    state,
+                    working,
+                    row.ready,
+                    can_connect,
+                )
             };
             ui.separator();
             ui.horizontal(|ui| {
@@ -2280,6 +2288,9 @@ impl Hub {
                     );
                     if label.clicked() {
                         focus_to = Some(index);
+                    }
+                    if label.double_clicked() && can_connect {
+                        connect_to = Some(index);
                     }
                     ui.label(RichText::new(state).color(if working { INK } else { MUTED }));
                 });
@@ -2298,6 +2309,14 @@ impl Hub {
                         if button.clicked() {
                             start = Some(index);
                         }
+                    }
+                    if can_connect
+                        && ui
+                            .button("Подключить")
+                            .on_hover_text("Подключить телефон по USB")
+                            .clicked()
+                    {
+                        connect_to = Some(index);
                     }
                     if ui.button("Журнал").clicked() {
                         log_to = Some(index);
@@ -2330,6 +2349,11 @@ impl Hub {
         }
         if let Some(index) = start {
             self.start_service(index);
+        }
+        if let Some(index) = connect_to {
+            if let Some(row) = self.rows.get_mut(index) {
+                row.connect();
+            }
         }
     }
 
