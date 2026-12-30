@@ -138,7 +138,7 @@ pub fn run(report_path: &Path, minutes: u64) -> Result<()> {
                             State::AgentUnavailable
                         }
                     },
-                    None => match phone.open().and_then(|link| Peer::connect(link, None)) {
+                    None => match phone.open_usb_with(|link| Peer::connect(link, None)) {
                         Ok(peer) if !peer.capabilities.usb_watch || peer.identity.is_none() => {
                             detail =
                                 Some("Агент не подтвердил версию с восстановлением USB".into());

@@ -74,7 +74,14 @@ mod usb {
                 return Err("Телефон ещё в обычном режиме USB. Агент по AOA не проверен.".into());
             }
         } else {
-            let link = phone.open()?;
+            let (link, observed_model) = phone.open_usb_with(|link| {
+                let model = if matches!(mode.as_str(), "" | "protocol" | "wake-accessory" | "usb-recover") {
+                    None
+                } else {
+                    Some(link.ping()?)
+                };
+                Ok((link, model))
+            })?;
             println!("Interface claimed");
             if let Transport::Usb {
                 h: Wire::WinUsb(_), ..
@@ -338,7 +345,7 @@ mod usb {
                 println!("File verified: {name}");
             }
             if mode == "ping" {
-                println!("{}", link.ping()?)
+                println!("{}", observed_model.ok_or("Агент не ответил на ping")?);
             }
         }
         Ok(())

@@ -112,44 +112,51 @@ impl Phone {
         }
         Err("Телефон не перешёл в AOA после запроса".into())
     }
-    fn open(&self) -> Result<Link> {
+    fn open_winusb(&self) -> Result<Link> {
         let device = self.device.as_ref().ok_or("USB не подключён")?;
         let config = device.config_descriptor(0)?;
-        // Сначала пробуем открыть только интерфейс аксессуара напрямую через
-        // WinUSB: путь через libusb требует свободного интерфейса ADB.
         let descriptor = device.device_descriptor()?;
+        let vid = descriptor.vendor_id();
+        let pid = descriptor.product_id();
+        let ports = device.port_numbers()?;
+        let endpoint = (device.bus_number(), device.address());
+        let mut candidates = Vec::new();
+        for candidate in rusb::devices()?.iter() {
+            let id = candidate.device_descriptor()?;
+            if (id.vendor_id(), id.product_id()) == (vid, pid)
+                && candidate.port_numbers()? == ports
+            {
+                candidates.push((candidate.bus_number(), candidate.address()));
+            }
+        }
+        // SetupAPI port chains are relative to the controller. An unlisted WinUSB
+        // node on another controller must not make an ambiguous libusb route unique.
+        if ports.is_empty() || candidates.as_slice() != [endpoint] {
+            return Err("Цепочка портов аксессуара не уникальна".into());
+        }
         let accessory = config
             .interfaces()
             .flat_map(|i| i.descriptors())
-            .find(|d| (d.class_code(), d.sub_class_code(), d.protocol_code()) == (0xff, 0xff, 0x00));
-        let direct = match accessory {
-            Some(alt) => crate::winusb::open(
-                descriptor.vendor_id(),
-                descriptor.product_id(),
-                &device.port_numbers().unwrap_or_default(),
-                alt.interface_number(),
-            )
-            .map_err(|error| error.to_string()),
-            None => Err("нет интерфейса ff/ff/00".to_owned()),
-        };
-        let h = match direct {
-            Ok(h) => {
-                let (input, output) = (h.input, h.output);
-                return Ok(Link::new(Transport::Usb {
-                    h: Wire::WinUsb(h),
-                    input,
-                    output,
-                }));
-            }
-            Err(reason) => device.open().map_err(|error| {
-                format!("Не открыт интерфейс аксессуара USB · WinUSB: {reason} · libusb: {error}")
-            })?,
-        };
+            .find(|d| (d.class_code(), d.sub_class_code(), d.protocol_code()) == (0xff, 0xff, 0x00))
+            .ok_or("Нет интерфейса аксессуара ff/ff/00")?;
+        let h = crate::winusb::open(vid, pid, &ports, accessory.interface_number())?;
+        let (input, output) = (h.input, h.output);
+        Ok(Link::new(Transport::Usb {
+            h: Wire::WinUsb(h),
+            input,
+            output,
+        }))
+    }
+
+    fn open_libusb(&self) -> Result<Link> {
+        let device = self.device.as_ref().ok_or("USB не подключён")?;
+        let config = device.config_descriptor(0)?;
+        let h = device.open()?;
         let alt = config
             .interfaces()
-            .next()
-            .and_then(|i| i.descriptors().next())
-            .ok_or("Interface")?;
+            .flat_map(|i| i.descriptors())
+            .find(|d| (d.class_code(), d.sub_class_code(), d.protocol_code()) == (0xff, 0xff, 0x00))
+            .ok_or("Нет интерфейса аксессуара ff/ff/00")?;
         let ep = |dir| {
             alt.endpoint_descriptors()
                 .find(|e| e.direction() == dir && e.transfer_type() == TransferType::Bulk)
@@ -162,6 +169,27 @@ impl Phone {
             input: ep(Direction::In)?,
             output: ep(Direction::Out)?,
         }))
+    }
+
+    fn open_usb_with<T>(&self, check: impl Fn(Link) -> Result<T>) -> Result<T> {
+        try_usb_paths(
+            || check(self.open_winusb()?),
+            || check(self.open_libusb()?),
+        )
+    }
+}
+
+// Only connection checks belong here. Commands that change phone state must
+// never be sent again just because their transport did not return an answer.
+fn try_usb_paths<T>(
+    winusb: impl FnOnce() -> Result<T>,
+    libusb: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    match winusb() {
+        Ok(connection) => Ok(connection),
+        Err(direct) => libusb().map_err(|fallback| {
+            format!("USB AOA: WinUSB · {direct}; libusb · {fallback}").into()
+        }),
     }
 }
 struct Link {
@@ -205,7 +233,7 @@ impl Wire {
             Self::Libusb(h) => Ok(h.write_control(request_type, request, value, index, data, timeout)?),
             Self::WinUsb(h) => {
                 let mut buffer = data.to_vec();
-                h.control(request_type, request, value, index, &mut buffer, timeout)
+                h.control(request_type, request, value, index, &mut buffer)
             }
         }
     }
@@ -1701,10 +1729,7 @@ fn open_usb(port: &str, receipts: &Store, restore: bool) -> UsbProbe {
     if !phone.aoa {
         return UsbProbe::Pending;
     }
-    match phone
-        .open()
-        .and_then(|link| Peer::connect(link, Some(receipts)))
-    {
+    match phone.open_usb_with(|link| Peer::connect(link, Some(receipts))) {
         Ok(peer) => UsbProbe::Ready(peer),
         Err(_) => UsbProbe::Pending,
     }
@@ -1971,6 +1996,37 @@ fn run_worker(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failed_winusb_probe_releases_the_link_before_trying_libusb() {
+        use std::cell::Cell;
+
+        struct TestLink<'a>(&'a Cell<bool>);
+        impl Drop for TestLink<'_> {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let closed = Cell::new(false);
+        let model = super::try_usb_paths(
+            || {
+                let _link = TestLink(&closed);
+                Err("агент не ответил на ping".into())
+            },
+            || {
+                assert!(closed.get());
+                Ok("Redmi")
+            },
+        ).unwrap();
+        assert_eq!(model, "Redmi");
+    }
+
+    #[test]
+    fn a_confirmed_winusb_connection_does_not_open_libusb() {
+        let model = super::try_usb_paths(|| Ok("Redmi"), || panic!("Лишнее подключение"));
+        assert_eq!(model.unwrap(), "Redmi");
+    }
+
     mod network_failover {
         include!("network_failover_test.rs");
     }
