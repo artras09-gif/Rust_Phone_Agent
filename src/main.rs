@@ -31,6 +31,7 @@ mod shelf;
 mod ui;
 mod usb;
 mod watch;
+mod winusb;
 use eframe::egui::{self};
 use jobs::{Job, Status};
 use std::sync::mpsc::{self, Receiver, SyncSender};
