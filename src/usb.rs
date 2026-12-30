@@ -113,12 +113,38 @@ impl Phone {
         Err("Телефон не перешёл в AOA после запроса".into())
     }
     fn open(&self) -> Result<Link> {
-        let h = self.device.as_ref().ok_or("USB не подключён")?.open()?;
-        let config = self
-            .device
-            .as_ref()
-            .ok_or("USB не подключён")?
-            .config_descriptor(0)?;
+        let device = self.device.as_ref().ok_or("USB не подключён")?;
+        let config = device.config_descriptor(0)?;
+        // Сначала пробуем открыть только интерфейс аксессуара напрямую через
+        // WinUSB: путь через libusb требует свободного интерфейса ADB.
+        let descriptor = device.device_descriptor()?;
+        let accessory = config
+            .interfaces()
+            .flat_map(|i| i.descriptors())
+            .find(|d| (d.class_code(), d.sub_class_code(), d.protocol_code()) == (0xff, 0xff, 0x00));
+        let direct = match accessory {
+            Some(alt) => crate::winusb::open(
+                descriptor.vendor_id(),
+                descriptor.product_id(),
+                &device.port_numbers().unwrap_or_default(),
+                alt.interface_number(),
+            )
+            .map_err(|error| error.to_string()),
+            None => Err("нет интерфейса ff/ff/00".to_owned()),
+        };
+        let h = match direct {
+            Ok(h) => {
+                let (input, output) = (h.input, h.output);
+                return Ok(Link::new(Transport::Usb {
+                    h: Wire::WinUsb(h),
+                    input,
+                    output,
+                }));
+            }
+            Err(reason) => device.open().map_err(|error| {
+                format!("Не открыт интерфейс аксессуара USB · WinUSB: {reason} · libusb: {error}")
+            })?,
+        };
         let alt = config
             .interfaces()
             .next()
@@ -132,7 +158,7 @@ impl Phone {
         };
         h.claim_interface(alt.interface_number())?;
         Ok(Link::new(Transport::Usb {
-            h,
+            h: Wire::Libusb(h),
             input: ep(Direction::In)?,
             output: ep(Direction::Out)?,
         }))
@@ -144,9 +170,58 @@ struct Link {
     attempted_change: std::cell::Cell<bool>,
 }
 
+/// Канал USB: прямой доступ к интерфейсу аксессуара через WinUSB или
+/// прежний путь через libusb.
+enum Wire {
+    Libusb(Handle),
+    WinUsb(crate::winusb::WinUsb),
+}
+
+impl Wire {
+    fn write_bulk(&self, endpoint: u8, data: &[u8], timeout: Duration) -> Result<usize> {
+        match self {
+            Self::Libusb(h) => Ok(h.write_bulk(endpoint, data, timeout)?),
+            Self::WinUsb(h) => h.write(data, timeout),
+        }
+    }
+
+    fn read_bulk(&self, endpoint: u8, buffer: &mut [u8], timeout: Duration) -> Result<usize> {
+        match self {
+            Self::Libusb(h) => Ok(h.read_bulk(endpoint, buffer, timeout)?),
+            Self::WinUsb(h) => h.read(buffer, timeout),
+        }
+    }
+
+    fn write_control(
+        &self,
+        request_type: u8,
+        request: u8,
+        value: u16,
+        index: u16,
+        data: &[u8],
+        timeout: Duration,
+    ) -> Result<usize> {
+        match self {
+            Self::Libusb(h) => Ok(h.write_control(request_type, request, value, index, data, timeout)?),
+            Self::WinUsb(h) => {
+                let mut buffer = data.to_vec();
+                h.control(request_type, request, value, index, &mut buffer, timeout)
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn clear_halt(&self, endpoint: u8) -> Result<()> {
+        match self {
+            Self::Libusb(h) => Ok(h.clear_halt(endpoint)?),
+            Self::WinUsb(h) => h.clear_halt(endpoint),
+        }
+    }
+}
+
 enum Transport {
     Usb {
-        h: Handle,
+        h: Wire,
         input: u8,
         output: u8,
     },

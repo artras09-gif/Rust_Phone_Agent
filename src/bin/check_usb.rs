@@ -76,6 +76,12 @@ mod usb {
         } else {
             let link = phone.open()?;
             println!("Interface claimed");
+            if let Transport::Usb {
+                h: Wire::WinUsb(_), ..
+            } = &link.medium
+            {
+                println!("Канал аксессуара открыт напрямую через WinUSB");
+            }
             if mode == "usb-recover" {
                 let Transport::Usb { h, input, output } = &link.medium else {
                     return Err("Не открыт интерфейс USB AOA".into());
@@ -338,6 +344,8 @@ mod usb {
         Ok(())
     }
 }
+#[path = "../winusb.rs"]
+mod winusb;
 fn main() -> usb::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("deepseek-check") {
         let token = api::configured_key(api::DEEPSEEK_URL);
