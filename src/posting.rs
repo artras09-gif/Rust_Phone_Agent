@@ -371,6 +371,10 @@ pub fn load_check_route(
     let reference = routes
         .get(&platform)
         .map_or(platform.default_route(), String::as_str);
+    check_route(platform, reference)
+}
+
+fn check_route(platform: Platform, reference: &str) -> Result<Scenario, String> {
     let mut route = crate::scenario::load_ref(reference).map_err(|error| error.to_string())?;
     validate_route(&route, platform, Mode::Check)?;
     for step in &mut route.steps {
@@ -380,6 +384,55 @@ pub fn load_check_route(
         }
     }
     Ok(route)
+}
+
+/// A model can select a built-in check route, never a path or a list of commands.
+pub(crate) fn pick_check_backup(
+    platform: Platform,
+    original: &Scenario,
+    obstacle: &str,
+    ask: impl FnOnce(&str, &str) -> Result<String, String>,
+) -> Result<Option<(&'static str, Scenario)>, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Selection {
+        route: Option<String>,
+    }
+
+    let original = serde_json::to_value(&original.steps).map_err(|error| error.to_string())?;
+    let mut choices = Vec::new();
+    for (reference, method) in [
+        (platform.phoneagent(), "навигация по встроенному маршруту площадки"),
+        (platform.editor(), "прямая передача точного тестового файла в редактор"),
+    ] {
+        let route = check_route(platform, reference)?;
+        let route_value = serde_json::to_value(&route.steps).map_err(|error| error.to_string())?;
+        if route_value != original {
+            choices.push((reference, method, route));
+        }
+    }
+    if choices.is_empty() {
+        return Ok(None);
+    }
+    let question = serde_json::json!({
+        "platform": platform.detail().0,
+        "obstacle": obstacle,
+        "allowed_routes": choices.iter().map(|(id, method, _)| {
+            serde_json::json!({"id": id, "method": method})
+        }).collect::<Vec<_>>(),
+    });
+    let message = ask(
+        "Выбери один запасной маршрут для пробного прогона без публикации. Используй только id из allowed_routes. При неоднозначном файле в галерее предпочти прямую передачу. Верни строго JSON {\"route\":\"id\"} или {\"route\":null}, если подходящего маршрута нет. Не предлагай команды и не меняй идентификаторы.",
+        &question.to_string(),
+    )?;
+    let selection: Selection = serde_json::from_str(message.trim())
+        .map_err(|_| "Модель вернула неверный ответ для запасного маршрута".to_owned())?;
+    let Some(route) = selection.route else {
+        return Ok(None);
+    };
+    choices.into_iter().find(|(id, _, _)| *id == route)
+        .map(|(id, _, recipe)| Some((id, recipe)))
+        .ok_or_else(|| "Модель выбрала маршрут вне проверенного списка".into())
 }
 
 fn route_key(platform: Platform) -> &'static str {
@@ -614,6 +667,29 @@ pub fn duplicate(queue: &[Job], job: &Job, now: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn check_backup_is_selected_only_from_distinct_validated_presets() {
+        let platform = Platform::TikTok;
+        let mut primary = check_route(platform, platform.phoneagent()).unwrap();
+        primary.name = "Переименованный основной маршрут".into();
+        let chosen = pick_check_backup(platform, &primary, "Неоднозначный файл", |_, question| {
+            assert!(question.contains("@editor-tiktok"));
+            assert!(!question.contains("@phoneagent-tiktok"));
+            Ok(r#"{"route":"@editor-tiktok"}"#.into())
+        }).unwrap().unwrap();
+        assert_eq!(chosen.0, "@editor-tiktok");
+        validate_route(&chosen.1, platform, Mode::Check).unwrap();
+
+        for answer in [
+            r#"{"route":"@editor-reels"}"#,
+            r#"{"route":"@phoneagent-tiktok"}"#,
+            r#"{"route":"@editor-tiktok","steps":[]}"#,
+        ] {
+            assert!(pick_check_backup(platform, &primary, "Сбой", |_, _| Ok(answer.into())).is_err());
+        }
+        assert!(pick_check_backup(platform, &primary, "Сбой", |_, _| Ok(r#"{"route":null}"#.into())).unwrap().is_none());
+    }
+
     use super::*;
 
     #[test]

@@ -16,6 +16,21 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Handle = DeviceHandle<GlobalContext>;
 const TIME: Duration = Duration::from_secs(12);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+
+#[derive(Clone, Copy)]
+enum CheckObstacle {
+    Navigation,
+    AmbiguousMedia,
+}
+
+impl CheckObstacle {
+    fn summary(self) -> &'static str {
+        match self {
+            Self::Navigation => "До передачи тестового файла не найден ожидаемый экран",
+            Self::AmbiguousMedia => "Галерея не позволяет однозначно определить тестовый ролик",
+        }
+    }
+}
 #[derive(Clone)]
 pub struct Phone {
     pub key: String,
@@ -943,7 +958,60 @@ impl Link {
         vision: &crate::api::VisionSlot,
         cancelled: impl Fn() -> bool,
     ) -> Result<String> {
+        self.run_job_route(request, tx, vision, &cancelled, None)
+    }
+
+    fn select_check_backup(
+        &self,
+        platform: crate::posting::Platform,
+        primary: &crate::scenario::Scenario,
+        obstacle: CheckObstacle,
+        tx: &Sender<Event>,
+        vision: &crate::api::VisionSlot,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Option<(&'static str, crate::scenario::Scenario)>> {
+        let Some(client) = vision.read().ok().and_then(|value| value.clone()).filter(|client| client.active()) else {
+            return Ok(None);
+        };
+        let safe_screen = |route: &crate::scenario::Scenario| -> Result<bool> {
+            let package = platform.detail().1;
+            let state = self.display_state()?;
+            if !state.screen || state.locked || state.package != package {
+                return Ok(false);
+            }
+            let nodes = serde_json::from_str::<Vec<crate::escape::Node>>(&self.read_tree_command("tree")?)?;
+            Ok(check_backup_screen(package, &nodes, &route.blocked_targets()))
+        };
+        if !safe_screen(primary)? {
+            return Err("Экран телефона не подходит для повторной проверки".into());
+        }
+        let _ = tx.send(Event::Progress("DeepSeek • подбираю запасной маршрут".into()));
+        let selected = crate::posting::pick_check_backup(
+            platform,
+            primary,
+            obstacle.summary(),
+            |instructions, request| client.suggest(instructions, request),
+        )?;
+        let Some((id, route)) = selected else {
+            return Err("Модель не предложила допустимый запасной маршрут".into());
+        };
+        if cancelled() || !safe_screen(&route)? {
+            return Err("После ответа модели состояние телефона не позволяет начать проверку".into());
+        }
+        let _ = tx.send(Event::Progress(format!("DeepSeek выбрал {id} • проверяю до кнопки публикации")));
+        Ok(Some((id, route)))
+    }
+
+    fn run_job_route(
+        &self,
+        request: &crate::jobs::Run,
+        tx: &Sender<Event>,
+        vision: &crate::api::VisionSlot,
+        cancelled: &impl Fn() -> bool,
+        backup: Option<(&crate::scenario::Scenario, &str)>,
+    ) -> Result<String> {
         let task = &request.job;
+        let route = backup.map(|(route, _)| route).or(task.scenario.as_ref());
         let cover_asset = task
             .publication
             .as_ref()
@@ -1047,7 +1115,7 @@ impl Link {
                 Err(outcome.into())
             };
         }
-        if let Some(scenario) = &task.scenario {
+        if let Some(scenario) = route {
             if scenario.needs_review() {
                 return Err("В сценарии есть неперенесённые шаги".into());
             }
@@ -1066,10 +1134,7 @@ impl Link {
             }
         }
         if let Some(plan) = &task.publication {
-            let route = task
-                .scenario
-                .as_ref()
-                .ok_or("Маршрут публикации не задан")?;
+            let route = route.ok_or("Маршрут публикации не задан")?;
             crate::posting::validate_route(route, plan.platform, plan.mode)?;
             if cover_asset.is_some() {
                 crate::posting::validate_cover_route(
@@ -1093,15 +1158,23 @@ impl Link {
             }
             self.unlock_by_swipe()?;
         }
-        let file = if let Some(plan) = check_plan {
+        let file = if let Some((_, file)) = backup {
+            Some(file.to_owned())
+        } else if let Some(plan) = check_plan {
             Some(self.route_check_media(plan, &cancelled)?)
         } else if task.path.is_empty() {
             None
         } else {
             Some(self.upload_checked(&task.path, task.publication.as_ref(), &cancelled)?)
         };
-        if let Some(scenario) = &task.scenario {
+        if let Some(scenario) = route {
             use crate::scenario::Step;
+            use std::cell::Cell;
+
+            let may_try_backup = check_plan.is_some() && backup.is_none() && cover_asset.is_none();
+            let media_handed_off = Cell::new(false);
+            let obstacle = Cell::new(None);
+            let current_step = Cell::new(0);
             let blocked = if check_plan.is_some() || cover_asset.is_some() {
                 match scenario.steps.last() {
                     Some(Step::Publish { target, .. }) => vec![target],
@@ -1130,6 +1203,12 @@ impl Link {
             };
             let send = |command: &str| guarded(command);
             let mut evidence = |failure: &crate::scenario::Failure<'_>| {
+                if may_try_backup && !media_handed_off.get()
+                    && failure.operation == "wait_for"
+                    && failure.error.contains("Элемент не найден")
+                {
+                    obstacle.set(Some(CheckObstacle::Navigation));
+                }
                 let platform = task
                     .publication
                     .as_ref()
@@ -1162,6 +1241,9 @@ impl Link {
             };
             let mut recover = |failure: &crate::scenario::Failure<'_>|
              -> std::result::Result<crate::scenario::Recovery, Box<dyn std::error::Error>> {
+                if backup.is_some() || obstacle.get().is_some() {
+                    return Ok(crate::scenario::Recovery::Unrecovered);
+                }
                 let Some(goal) = failure.goal else {
                     return Ok(crate::scenario::Recovery::Unrecovered);
                 };
@@ -1290,9 +1372,28 @@ impl Link {
                 live,
                 &cancelled,
                 |index, total, operation| {
+                    current_step.set(index.saturating_sub(1));
                     let _ = tx.send(Event::Progress(format!("{index}/{total} • {operation}")));
                 },
                 |cmd| {
+                    if may_try_backup {
+                        if cmd == "select_recent_tiktok_video" {
+                            let Some(selector) = tiktok_first_video(&send("tree")?, crate::posting::CHECK_SECONDS)? else {
+                                if !media_handed_off.get() {
+                                    obstacle.set(Some(CheckObstacle::AmbiguousMedia));
+                                }
+                                return Err("Тестовый ролик в галерее не определён однозначно".into());
+                            };
+                            media_handed_off.set(true);
+                            return send(&format!("click {selector}"));
+                        }
+                        if cmd.starts_with("share_to ")
+                            || (cmd.starts_with("click ") && matches!(scenario.steps.get(current_step.get()), Some(Step::SelectMedia { .. })))
+                            || matches!(scenario.steps.get(current_step.get()), Some(Step::FillField { .. } | Step::TextIn { .. } | Step::CaptionIn { .. } | Step::SetAudience { .. }))
+                        {
+                            media_handed_off.set(true);
+                        }
+                    }
                     if cmd == "select_recent_tiktok_video" {
                         let duration = if check_plan.is_some() {
                             crate::posting::CHECK_SECONDS
@@ -1332,7 +1433,23 @@ impl Link {
                 &mut evidence,
                 &mut commit,
             );
-            let (count, stopped_before_publish) = result?;
+            let (count, stopped_before_publish) = match result {
+                Ok(result) => result,
+                Err(original) => {
+                    let eligible = check_plan.zip(obstacle.get()).zip(file.as_deref());
+                    let Some(((plan, obstacle), file)) = eligible
+                        .filter(|_| may_try_backup && !media_handed_off.get() && !cancelled())
+                    else {
+                        return Err(original);
+                    };
+                    let chosen = self.select_check_backup(plan.platform, scenario, obstacle, tx, vision, cancelled)
+                        .map_err(|error| format!("{original} · запасной маршрут: {error}"))?;
+                    let Some((reference, selected)) = chosen else { return Err(original); };
+                    let result = self.run_job_route(request, tx, vision, cancelled, Some((&selected, file)))
+                        .map_err(|error| format!("{original} · запасной маршрут {reference}: {error}"))?;
+                    return Ok(format!("DeepSeek • запасной маршрут {reference} • {result}"));
+                }
+            };
             if let Some((target, image)) = studio.filter(|_| !stopped_before_publish) {
                 let _ = tx.send(Event::Progress(
                     "Загрузка подтверждена • ищу ролик в Studio".into(),
@@ -1536,6 +1653,29 @@ impl Capabilities {
             self.cover
         }
     }
+}
+
+fn check_backup_screen(
+    package: &str,
+    nodes: &[crate::escape::Node],
+    blocked: &[crate::scenario::Selector],
+) -> bool {
+    let relevant = |node: &&crate::escape::Node| node.package == package;
+    nodes.iter().any(|node| node.package == package)
+        && !nodes.iter().filter(relevant).any(|node| {
+            let editor = match package {
+                "com.zhiliaoapp.musically" => &["dzp", "lj5", "lk5", "dlm", "caption_edit"][..],
+                "com.google.android.youtube" => &["upload_bottom_button", "custom_confirm_dialog_confirm_button"][..],
+                "com.instagram.android" => &["save_draft_button", "caption_input_text_view"][..],
+                _ => &[][..],
+            };
+            editor.contains(&node.id.rsplit('/').next().unwrap_or_default())
+                || blocked.iter().any(|selector| crate::escape::matches(selector, node))
+                || [&node.text, &node.description].iter().any(|label| {
+                    matches!(label.trim().to_lowercase().as_str(),
+                        "опубликовать" | "publish" | "post" | "сохранить черновик" | "сохранить в черновики" | "save draft")
+                })
+        })
 }
 
 fn tiktok_first_video(tree: &str, duration: f64) -> Result<Option<serde_json::Value>> {
@@ -1996,6 +2136,20 @@ fn run_worker(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn backup_check_requires_the_target_app_and_rejects_an_existing_editor() {
+        const PACKAGE: &str = "com.zhiliaoapp.musically";
+        let nodes: Vec<crate::escape::Node> = serde_json::from_value(serde_json::json!([
+            {"package":PACKAGE,"id":"com.zhiliaoapp.musically:id/qve","text":"Все"}
+        ])).unwrap();
+        assert!(super::check_backup_screen(PACKAGE, &nodes, &[]));
+        assert!(!super::check_backup_screen("com.instagram.android", &nodes, &[]));
+        let editor: Vec<crate::escape::Node> = serde_json::from_value(serde_json::json!([
+            {"package":PACKAGE,"id":"com.zhiliaoapp.musically:id/dzp","clickable":true}
+        ])).unwrap();
+        assert!(!super::check_backup_screen(PACKAGE, &editor, &[]));
+    }
+
     #[test]
     fn a_failed_winusb_probe_releases_the_link_before_trying_libusb() {
         use std::cell::Cell;

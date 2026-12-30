@@ -1,28 +1,12 @@
 package io.phonehub.usb
 
 internal class UsbIoWatchdog {
-    enum class Operation { READ, WRITE }
+    private var writeStartedAt: Long? = null
 
-    private var operation: Operation? = null
-    private var startedAt = 0L
-    private var replied = false
+    // A read with no request from the PC is normal, even after a long idle period.
+    fun beginWrite(now: Long) { writeStartedAt = now }
 
-    fun begin(operation: Operation, now: Long) {
-        this.operation = operation
-        startedAt = now
-    }
+    fun endWrite() { writeStartedAt = null }
 
-    fun end(successful: Boolean) {
-        if (successful && operation == Operation.WRITE) replied = true
-        operation = null
-    }
-
-    fun timedOut(now: Long): Boolean {
-        val limit = when (operation) {
-            Operation.READ -> if (replied) 120_000L else 60_000L
-            Operation.WRITE -> 25_000L
-            null -> return false
-        }
-        return now - startedAt >= limit
-    }
+    fun timedOut(now: Long): Boolean = writeStartedAt?.let { now - it >= 25_000L } ?: false
 }

@@ -50,13 +50,13 @@ internal class AccessorySession(private val service: Control) {
             descriptor = null
         }
 
-        @Synchronized fun beginIo(operation: UsbIoWatchdog.Operation) {
+        @Synchronized fun beginWrite() {
             check(!cancelled)
-            watchdog.begin(operation, SystemClock.elapsedRealtime())
+            watchdog.beginWrite(SystemClock.elapsedRealtime())
         }
 
-        @Synchronized fun endIo(successful: Boolean) {
-            watchdog.end(successful)
+        @Synchronized fun endWrite() {
+            watchdog.endWrite()
         }
 
         @Synchronized fun closeIfStalled(now: Long): Boolean {
@@ -88,8 +88,14 @@ internal class AccessorySession(private val service: Control) {
         prompted = null
         retryAt = 0
         failures = 0
-        current?.close()
+        closeCurrent()
         status = "Ожидаю подключение ПК по USB"
+    }
+
+    private fun closeCurrent() {
+        val active = current
+        current = null
+        active?.close()
     }
 
     fun requestFromForeground(): Boolean {
@@ -151,7 +157,7 @@ internal class AccessorySession(private val service: Control) {
         when {
             candidate == null -> status = "Ожидаю подключение ПК по USB"
             !usb.hasPermission(candidate) -> {
-                current?.close()
+                closeCurrent()
                 status = "Подтвердите доступ к USB в Android"
             }
             else -> supervise(candidate, SystemClock.elapsedRealtime())
@@ -166,7 +172,7 @@ internal class AccessorySession(private val service: Control) {
         }
         if (active.cancelled) return
         if (active.closeIfStalled(now)) {
-            status = "ПК не отвечает. Восстанавливаю USB-сеанс."
+            finished(active, accessory)
             return
         }
         val last = active.lastTraffic
@@ -191,7 +197,7 @@ internal class AccessorySession(private val service: Control) {
                     handler.post {
                         if (current === channel && !channel.cancelled) status = "USB-сеанс открыт. Ожидаю ПК."
                     }
-                    val packets = UsbPackets(fd, channel::beginIo, channel::endIo)
+                    val packets = UsbPackets(fd, channel::beginWrite, channel::endWrite)
                     Session(service, packets, { channel.cancelled }) {
                         channel.lastTraffic = SystemClock.elapsedRealtime()
                     }.run()

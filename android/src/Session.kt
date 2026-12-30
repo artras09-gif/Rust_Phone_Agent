@@ -13,27 +13,20 @@ internal interface Packets {
 
 internal class UsbPackets(
     fd: ParcelFileDescriptor,
-    private val beginIo: (UsbIoWatchdog.Operation) -> Unit,
-    private val endIo: (Boolean) -> Unit,
+    private val beginWrite: () -> Unit,
+    private val endWrite: () -> Unit,
 ) : Packets {
     private val input = FileInputStream(fd.fileDescriptor)
     private val output = FileOutputStream(fd.fileDescriptor)
 
-    override fun read(buffer: ByteArray): Int =
-        transfer(UsbIoWatchdog.Operation.READ) { input.read(buffer) }
+    override fun read(buffer: ByteArray): Int = input.read(buffer)
 
-    override fun write(packet: ByteArray) =
-        transfer(UsbIoWatchdog.Operation.WRITE) { output.write(packet) }
-
-    private inline fun <T> transfer(operation: UsbIoWatchdog.Operation, block: () -> T): T {
-        beginIo(operation)
-        var successful = false
+    override fun write(packet: ByteArray) {
+        beginWrite()
         try {
-            val result = block()
-            successful = true
-            return result
+            output.write(packet)
         } finally {
-            endIo(successful)
+            endWrite()
         }
     }
 }
