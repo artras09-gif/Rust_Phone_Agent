@@ -455,6 +455,7 @@ fn has_side_effect(step: &Step) -> bool {
             | Step::Publish { .. }
             | Step::PublishAny { .. }
             | Step::Cover { .. }
+            | Step::FillField { .. }
             | Step::TextIn { .. }
             | Step::CaptionIn { .. }
             | Step::Text { .. }
@@ -1393,31 +1394,29 @@ impl Scenario {
                                     break Err(error);
                                 }
                                 let total = fixed.steps.len();
-                                let sub = Scenario {
-                                    name: fixed.name.clone(),
-                                    steps: fixed.steps[i..].to_vec(),
-                                };
-                                let outcome = {
-                                    // Типы обратных вызовов стираются до `dyn`: иначе
-                                    // рекурсивный вызов наращивает ссылки (`&&&…`) и
-                                    // компиляция упирается в предел инстанциации.
-                                    let progress_ref: &mut dyn FnMut(usize, usize, &str) =
-                                        &mut progress;
+                                let boundary = (i..total)
+                                    .find(|&index| {
+                                        let step = &fixed.steps[index];
+                                        !crate::escape::editable(step)
+                                            && !matches!(step, Step::Wait { .. } | Step::WaitForApp { .. })
+                                    })
+                                    .unwrap_or(total);
+                                if boundary == i {
+                                    break Err(error);
+                                }
+                                let mut run_section = |start: usize,
+                                                       end: usize,
+                                                       publish: bool,
+                                                       progress: &mut dyn FnMut(usize, usize, &str)| {
+                                    let sub = Scenario {
+                                        name: fixed.name.clone(),
+                                        steps: fixed.steps[start..end].to_vec(),
+                                    };
                                     let mut sub_progress =
                                         |index: usize, _total: usize, operation: &str| {
-                                            progress_ref(i + index, total, operation)
+                                            progress(start + index, total, operation)
                                         };
-                                    let mut no_recovery = |_: &Failure<'_>| {
-                                        Ok::<Recovery, Box<dyn std::error::Error>>(
-                                            Recovery::Unrecovered,
-                                        )
-                                    };
-                                    let mut no_evidence = |_: &Failure<'_>| {};
-                                    let mut no_commit = |_: &Scenario| {
-                                        Err::<String, Box<dyn std::error::Error>>(
-                                            "Ревизия маршрута не сохраняется".into(),
-                                        )
-                                    };
+                                    // Стираем типы обратных вызовов при входе в подмаршрут.
                                     let inner_cancelled: &dyn Fn() -> bool = &cancelled;
                                     let inner_progress: &mut dyn FnMut(usize, usize, &str) =
                                         &mut sub_progress;
@@ -1427,50 +1426,33 @@ impl Scenario {
                                     let inner_cover: &mut dyn FnMut(
                                         &crate::cover::Flow,
                                     ) -> Result<(), ScenarioError> = &mut cover;
-                                    sub.run_with_recovery(
+                                    sub.run_with_cover(
                                         caption,
                                         media,
-                                        allow_publish,
+                                        publish,
                                         inner_cancelled,
                                         inner_progress,
                                         inner_send,
                                         inner_cover,
-                                        &mut no_recovery,
-                                        &mut no_evidence,
-                                        &mut no_commit,
                                     )
                                 };
-                                match outcome {
-                                    Ok((count, stopped)) => {
-                                        match commit(&fixed) {
-                                            Ok(name) => progress(
-                                                i + 1,
-                                                total,
-                                                &format!(
-                                                    "Маршрут исправлен моделью • ревизия {name}"
-                                                ),
-                                            ),
-                                            Err(save) => progress(
-                                                i + 1,
-                                                total,
-                                                &format!(
-                                                    "Ревизия маршрута не сохранена · {save}"
-                                                ),
-                                            ),
-                                        }
-                                        return Ok((i + count, stopped));
-                                    }
-                                    Err(trial) => {
-                                        progress(
-                                            i + 1,
-                                            total,
-                                            &format!(
-                                                "Пробный прогон исправленного маршрута не удался · {trial}"
-                                            ),
-                                        );
-                                        break Err(error);
-                                    }
+                                if let Err(trial) = run_section(i, boundary, false, &mut progress) {
+                                    progress(i + 1, total, &format!(
+                                        "Пробный прогон исправленного маршрута не удался · {trial}"
+                                    ));
+                                    break Err(error);
                                 }
+                                stop()?;
+                                let name = commit(&fixed).map_err(|save| {
+                                    format!("Пробный прогон прошёл, ревизия маршрута не сохранена · {save}")
+                                })?;
+                                progress(i + 1, total, &format!("Маршрут исправлен моделью • ревизия {name}"));
+                                if boundary == total {
+                                    return Ok((total, false));
+                                }
+                                let (remaining, stopped) =
+                                    run_section(boundary, total, allow_publish, &mut progress)?;
+                                return Ok((boundary + remaining, stopped));
                             }
                             Err(detail) => {
                                 break Err(format!("{error} · выход не выполнен: {detail}").into())
@@ -1968,5 +1950,49 @@ mod tests {
         assert!(error.contains("Шаг 1"));
         assert!(error.contains("Элемент не найден"));
         assert_eq!(commits.get(), 0, "при неудаче маршрут не сохраняется");
+    }
+
+    #[test]
+    fn repaired_route_does_not_send_the_video_before_saving_the_revision() {
+        let recipe: Scenario = serde_json::from_value(serde_json::json!({"name":"Тест","steps":[
+            {"op":"wait_for","selector":{"package":"io.phonehub.usb","text":"Старый"},"timeout_ms":100},
+            {"op":"share","package":"io.phonehub.usb"}
+        ]})).unwrap();
+        let mut fixed = recipe.clone();
+        fixed.steps[0] = serde_json::from_value(serde_json::json!({
+            "op":"wait_for","selector":{"package":"io.phonehub.usb","text":"Новый"},"timeout_ms":100
+        })).unwrap();
+        for can_save in [true, false] {
+            let events = std::cell::RefCell::new(Vec::new());
+            let outcome = recipe.run_with_recovery(
+                "",
+                Some("test.mp4"),
+                true,
+                || false,
+                |_, _, _| {},
+                |cmd| {
+                    if cmd.starts_with("exists ") {
+                        return Ok(if cmd.contains("Новый") { "yes" } else { "no" }.into());
+                    }
+                    assert!(cmd.starts_with("share_to "), "{cmd}");
+                    events.borrow_mut().push("передача");
+                    Ok("OK".into())
+                },
+                |_| Ok(()),
+                &mut |_| Ok(Recovery::Repaired(fixed.clone())),
+                &mut |_| {},
+                &mut |_| {
+                    events.borrow_mut().push("ревизия");
+                    if can_save { Ok("test.json".into()) } else { Err("Диск недоступен".into()) }
+                },
+            );
+            if can_save {
+                assert_eq!(outcome.unwrap(), (2, false));
+                assert_eq!(*events.borrow(), vec!["ревизия", "передача"]);
+            } else {
+                assert!(outcome.unwrap_err().to_string().contains("ревизия маршрута не сохранена"));
+                assert_eq!(*events.borrow(), vec!["ревизия"]);
+            }
+        }
     }
 }

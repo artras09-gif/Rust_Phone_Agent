@@ -37,6 +37,9 @@ mod usb {
     mod pilot {
         include!("diagnostics/network_pilot.rs");
     }
+    mod deepseek {
+        include!("diagnostics/deepseek_pilot.rs");
+    }
     pub fn test() -> Result<()> {
         if std::env::args().nth(1).as_deref() == Some("network-pilot") {
             let address = std::env::args()
@@ -88,6 +91,9 @@ mod usb {
             } = &link.medium
             {
                 println!("Канал аксессуара открыт напрямую через WinUSB");
+            }
+            if mode == "deepseek-pilot" {
+                return deepseek::run(&link);
             }
             if mode == "usb-recover" {
                 let Transport::Usb { h, input, output } = &link.medium else {
@@ -146,7 +152,10 @@ mod usb {
                     .ok_or("Pass a platform, for example shorts")?;
                 let platform: crate::posting::Platform =
                     serde_json::from_value(serde_json::Value::String(target))?;
-                let route = crate::posting::load_check_route(&Default::default(), platform)?;
+                let routes = std::env::args().nth(3).map_or_else(Default::default, |reference| {
+                    std::collections::BTreeMap::from([(platform, reference)])
+                });
+                let route = crate::posting::load_check_route(&routes, platform)?;
                 link.ping()?;
                 let request = crate::jobs::Run {
                     id: 0,

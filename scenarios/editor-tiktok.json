@@ -13,6 +13,11 @@
       "ready": [
         {
           "package": "com.zhiliaoapp.musically",
+          "id": "dzp",
+          "class_contains": "EditText"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
           "id": "caption_edit"
         },
         {
@@ -60,6 +65,11 @@
     {
       "op": "fill_field",
       "selectors": [
+        {
+          "package": "com.zhiliaoapp.musically",
+          "id": "dzp",
+          "class_contains": "EditText"
+        },
         {
           "package": "com.zhiliaoapp.musically",
           "id": "caption_edit"
@@ -125,6 +135,11 @@
           }
         ],
         "back_to": [
+          {
+            "package": "com.zhiliaoapp.musically",
+            "id": "dzp",
+            "class_contains": "EditText"
+          },
           {
             "package": "com.zhiliaoapp.musically",
             "id": "caption_edit"
