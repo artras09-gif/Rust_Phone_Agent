@@ -294,6 +294,53 @@ struct Node {
     clickable: bool,
 }
 
+impl From<&crate::escape::Node> for Node {
+    fn from(node: &crate::escape::Node) -> Self {
+        Node {
+            package: node.package.clone(),
+            id: node.id.clone(),
+            text: node.text.clone(),
+            description: node.description.clone(),
+            selected: node.selected,
+            clickable: node.clickable,
+        }
+    }
+}
+
+/// Видна ли лента в дереве экрана, которое снял агент.
+pub fn feed_visible(platform: Platform, nodes: &[crate::escape::Node]) -> bool {
+    nodes
+        .iter()
+        .map(Node::from)
+        .any(|node| node.package == platform.package() && feed_marker(platform, &node))
+}
+
+/// Селекторы экранов, которые нельзя нажимать: вход, оплата, публикация, редактор.
+pub fn blocked_selectors(
+    platform: Platform,
+    nodes: &[crate::escape::Node],
+) -> Vec<crate::scenario::Selector> {
+    nodes
+        .iter()
+        .map(Node::from)
+        .filter(|node| {
+            BLOCKED_IDS.contains(&tail(&node.id))
+                || platform.editor_ids().contains(&tail(&node.id))
+                || exact_label(node, BLOCKED_TITLES)
+        })
+        .map(|node| crate::scenario::Selector {
+            package: node.package,
+            id: (!node.id.is_empty()).then_some(node.id),
+            text: (!node.text.trim().is_empty()).then_some(node.text),
+            contains: None,
+            description: (!node.description.trim().is_empty()).then_some(node.description),
+            description_contains: None,
+            class_contains: None,
+            clickable: None,
+        })
+        .collect()
+}
+
 type Error = Box<dyn std::error::Error>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -312,6 +359,8 @@ pub enum Method {
     BackTwice,
     Tab,
     Reopen,
+    /// Экран убирает модель: она нажимает только закрывающие кнопки.
+    Model,
 }
 
 pub type History = BTreeMap<Obstruction, Method>;
@@ -1297,6 +1346,17 @@ fn read_nodes(
     Ok(nodes)
 }
 
+/// Дерево экрана без проверки, что открыто именно приложение ленты: после
+/// «назад» на экране может быть рабочий стол или системное окно.
+fn read_any(
+    platform: Platform,
+    send: &mut impl FnMut(&str) -> Result<String, Error>,
+) -> Result<Vec<Node>, Error> {
+    let mut nodes: Vec<Node> = serde_json::from_str(&send("tree")?)?;
+    nodes.retain(|node| node.package == platform.package());
+    Ok(nodes)
+}
+
 fn screen(send: &mut impl FnMut(&str) -> Result<String, Error>) -> Result<Screen, Error> {
     let state = read_screen(send)?;
     if state.locked || !state.screen {
@@ -1462,15 +1522,124 @@ fn recover_screen(
     Err("Не удалось подтвердить возврат в ленту. Свайпы остановлены".into())
 }
 
+/// Лесенка для экрана, который не распознан или закрыт помехой: модель
+/// закрывает то, что мешает, затем перезапуск приложения и только потом
+/// «назад». На экранах входа, оплаты и публикации «назад» при включённой
+/// защите ленты не нажимается: их убирает перезапуск.
+fn recover_unknown(
+    config: &Config,
+    guarded: bool,
+    blocked: bool,
+    report: &mut Report,
+    mut settle: impl FnMut(Duration) -> Result<bool, Error>,
+    send: &mut impl FnMut(&str) -> Result<String, Error>,
+    rescue: &mut dyn FnMut(&Config) -> Result<bool, Error>,
+) -> Result<Option<Vec<Node>>, Error> {
+    let platform = config.platform;
+    let methods: &[Method] = if blocked && guarded {
+        &[Method::Reopen, Method::Model]
+    } else if blocked {
+        &[Method::Reopen, Method::Model, Method::Back, Method::BackTwice]
+    } else {
+        &[Method::Model, Method::Reopen, Method::Back, Method::BackTwice]
+    };
+    for &method in methods {
+        if !settle(Duration::ZERO)? {
+            return Ok(None);
+        }
+        let performed = match method {
+            Method::Back => {
+                send("back")?;
+                true
+            }
+            Method::BackTwice => {
+                send("back")?;
+                if !settle(Duration::from_millis(800))? {
+                    return Ok(None);
+                }
+                send("back")?;
+                true
+            }
+            Method::Reopen => {
+                let features = send("features").unwrap_or_default();
+                if agent_has_close(&features) {
+                    let _ = send(&close_command(&features, platform.package()));
+                    if !settle(Duration::from_millis(1000))? {
+                        return Ok(None);
+                    }
+                }
+                send(&format!("open {}", platform.package()))?;
+                true
+            }
+            Method::Model => rescue(config)?,
+            Method::Tab => false,
+        };
+        if !performed {
+            continue;
+        }
+        report.recovery_attempts += 1;
+        if !settle(Duration::from_millis(1200))? {
+            return Ok(None);
+        }
+        let mut nodes = read_any(platform, send)?;
+        if method == Method::Reopen
+            && matches!(identify_view(platform, &nodes), View::Unknown)
+            && select_tab(platform, &nodes, send)?
+        {
+            report.recovery_attempts += 1;
+            if !settle(Duration::from_millis(1200))? {
+                return Ok(None);
+            }
+            nodes = read_any(platform, send)?;
+        }
+        if matches!(identify_view(platform, &nodes), View::Feed(_)) {
+            report.recoveries += 1;
+            return Ok(Some(nodes));
+        }
+    }
+    Err("Не удалось вернуться в ленту. Сессия остановлена".into())
+}
+
 fn confirm_feed(
     session: &Session<'_, impl Fn() -> bool>,
     known: &History,
     report: &mut Report,
-    send: &mut impl FnMut(&str) -> Result<String, Error>,
+    mut send: impl FnMut(&str) -> Result<String, Error>,
+    rescue: &mut dyn FnMut(&Config) -> Result<bool, Error>,
 ) -> Result<Option<(Vec<Node>, bool)>, Error> {
     session.guard()?;
     let platform = session.config.platform;
-    let nodes = read_nodes(platform, send)?;
+    let mut settle = |delay: Duration| -> Result<bool, Error> {
+        session.pause(delay)?;
+        Ok(!session.elapsed())
+    };
+    let mut nodes = match read_nodes(platform, &mut send) {
+        Ok(nodes) => nodes,
+        Err(error) => {
+            if !session.config.recover {
+                return Err(error);
+            }
+            let text = error.to_string();
+            if text.contains("Экран выключен") {
+                send("unlock-swipe")?;
+                if !settle(Duration::from_millis(1200))? {
+                    return Ok(None);
+                }
+            } else if !text.contains("другая программа") {
+                return Err(error);
+            }
+            return recover_unknown(
+                session.config,
+                session.guarded,
+                false,
+                report,
+                &mut settle,
+                &mut send,
+                rescue,
+            )
+            .map(|result| result.map(|nodes| (nodes, true)));
+        }
+    };
     if matches!(identify_view(platform, &nodes), View::Feed(_)) {
         return Ok(Some((nodes, false)));
     }
@@ -1482,28 +1651,55 @@ fn confirm_feed(
     if session.elapsed() {
         return Ok(None);
     }
-    let nodes = read_nodes(platform, send)?;
-    match identify_view(platform, &nodes) {
-        View::Feed(_) => Ok(Some((nodes, true))),
-        View::Obstructed(kind, _) => recover_screen(
+    nodes = match read_nodes(platform, &mut send) {
+        Ok(nodes) => nodes,
+        Err(error) => {
+            if !error.to_string().contains("другая программа") {
+                return Err(error);
+            }
+            return recover_unknown(
+                session.config,
+                session.guarded,
+                false,
+                report,
+                &mut settle,
+                &mut send,
+                rescue,
+            )
+            .map(|result| result.map(|nodes| (nodes, true)));
+        }
+    };
+    let (blocked, kind) = match identify_view(platform, &nodes) {
+        View::Feed(_) => return Ok(Some((nodes, true))),
+        View::Obstructed(kind, _) => (false, Some(kind)),
+        View::Blocked => (true, None),
+        View::Unknown => (false, None),
+    };
+    if let Some(kind) = kind {
+        let settled = recover_screen(
             session.config,
             session.guarded,
             kind,
             nodes,
             known,
             report,
-            |delay| {
-                session.pause(delay)?;
-                Ok(!session.elapsed())
-            },
-            send,
-        )
-        .map(|result| result.map(|nodes| (nodes, true))),
-        View::Blocked => {
-            Err("Открыт экран, требующий участия пользователя. Сессия остановлена".into())
+            &mut settle,
+            &mut send,
+        );
+        if let Ok(result) = settled {
+            return Ok(result.map(|nodes| (nodes, true)));
         }
-        View::Unknown => Err("Не удалось распознать экран ленты. Жесты остановлены".into()),
     }
+    recover_unknown(
+        session.config,
+        session.guarded,
+        blocked || kind.is_some(),
+        report,
+        &mut settle,
+        &mut send,
+        rescue,
+    )
+    .map(|result| result.map(|nodes| (nodes, true)))
 }
 
 pub fn known_methods(jobs: &[crate::jobs::Job], phone: &str, platform: Platform) -> History {
@@ -1659,7 +1855,58 @@ pub fn run_with_seed(
     )
 }
 
+/// Сессия с моделью на случай нераспознанного или закрытого помехой экрана:
+/// `rescue` вызывается на таком экране и возвращает, видна ли лента снова.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_seed_and_rescue(
+    config: &Config,
+    seed: Option<u64>,
+    stop: impl Fn() -> bool,
+    progress: impl FnMut(&Report),
+    send: impl FnMut(&str) -> Result<String, Error>,
+    known: &History,
+    guarded: bool,
+    judge: impl FnMut(&Config, &str) -> Result<Option<VisionReview>, Error>,
+    record: impl FnMut(&Config, &str) -> Result<bool, Error>,
+    rescue: impl FnMut(&Config) -> Result<bool, Error>,
+) -> Report {
+    let mut rng = match seed {
+        Some(seed) => Rng::new(seed),
+        None => Rng::from_entropy(),
+    };
+    let mut rescue = rescue;
+    run_seeded_rescue(
+        config, stop, progress, send, known, guarded, judge, record, &mut rescue, &mut rng,
+    )
+}
+
 fn run_seeded(
+    config: &Config,
+    stop: impl Fn() -> bool,
+    progress: impl FnMut(&Report),
+    send: impl FnMut(&str) -> Result<String, Error>,
+    known: &History,
+    guarded: bool,
+    judge: impl FnMut(&Config, &str) -> Result<Option<VisionReview>, Error>,
+    record: impl FnMut(&Config, &str) -> Result<bool, Error>,
+    rng: &mut Rng,
+) -> Report {
+    run_seeded_rescue(
+        config,
+        stop,
+        progress,
+        send,
+        known,
+        guarded,
+        judge,
+        record,
+        &mut |_: &Config| Ok(false),
+        rng,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_seeded_rescue(
     config: &Config,
     stop: impl Fn() -> bool,
     mut progress: impl FnMut(&Report),
@@ -1668,6 +1915,7 @@ fn run_seeded(
     guarded: bool,
     mut judge: impl FnMut(&Config, &str) -> Result<Option<VisionReview>, Error>,
     mut record: impl FnMut(&Config, &str) -> Result<bool, Error>,
+    rescue: &mut dyn FnMut(&Config) -> Result<bool, Error>,
     rng: &mut Rng,
 ) -> Report {
     let start = Instant::now();
@@ -1747,12 +1995,13 @@ fn run_seeded(
         }
         let mut interrupted = 0;
         while !session.elapsed() {
-            let Some((nodes, restored)) = confirm_feed(&session, known, &mut report, &mut send)?
+            let Some((nodes, restored)) =
+                confirm_feed(&session, known, &mut report, &mut send, rescue)?
             else {
                 break;
             };
-            interrupted += u8::from(restored);
-            if interrupted > 3 {
+            interrupted = if restored { interrupted + 1 } else { 0 };
+            if interrupted > 8 {
                 return Err("Лента снова прерывается. Сессия остановлена".into());
             }
             let analysis_start = Instant::now();
@@ -1844,7 +2093,8 @@ fn run_seeded(
                     break;
                 }
             }
-            let Some((after, restored)) = confirm_feed(&session, known, &mut report, &mut send)?
+            let Some((after, restored)) =
+                confirm_feed(&session, known, &mut report, &mut send, rescue)?
             else {
                 break;
             };
