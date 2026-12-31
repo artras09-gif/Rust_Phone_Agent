@@ -211,6 +211,7 @@ struct Link {
     medium: Transport,
     receipt_target: std::cell::OnceCell<(String, Store)>,
     attempted_change: std::cell::Cell<bool>,
+    unconfirmed_change: std::cell::Cell<bool>,
 }
 
 /// Канал USB: прямой доступ к интерфейсу аксессуара через WinUSB или
@@ -319,6 +320,7 @@ impl Link {
             medium,
             receipt_target: std::cell::OnceCell::new(),
             attempted_change: std::cell::Cell::new(false),
+            unconfirmed_change: std::cell::Cell::new(false),
         }
     }
 
@@ -444,6 +446,7 @@ impl Link {
         {
             let id = store.record(phone, kind)?;
             let wire = format!("run_once {id} {cmd}");
+            let previous = self.unconfirmed_change.replace(true);
             let response = self
                 .request(&wire, &mut std::io::sink())
                 .map_err(|error| format!("Проверьте телефон · команда {id} · {error}"))?;
@@ -454,9 +457,14 @@ impl Link {
                     format!("Проверьте телефон · команда {id} · не совпал идентификатор ответа")
                 })?;
             store.confirm(phone, std::slice::from_ref(&id), std::slice::from_ref(&id))?;
+            self.unconfirmed_change.set(previous);
             return Ok(result.to_owned());
         }
-        self.request(cmd, &mut std::io::sink())
+        let result = self.request(cmd, &mut std::io::sink());
+        if result.is_err() && may_change_phone(b'C', cmd.as_bytes()) {
+            self.unconfirmed_change.set(true);
+        }
+        result
     }
     fn display_state(&self) -> Result<DisplayState> {
         Ok(serde_json::from_str(&self.probe("state")?)?)
@@ -985,6 +993,7 @@ crate::content::Store::profile()?.enqueue(phone, config.platform, caption, &jpeg
     ) -> (crate::jobs::Outcome, Result<String>) {
         use crate::jobs::Outcome;
         self.attempted_change.set(false);
+        self.unconfirmed_change.set(false);
         let result = if cancelled() {
             Err("Задание отменено до отправки".into())
         } else {
@@ -1245,6 +1254,9 @@ crate::content::Store::profile()?.enqueue(phone, config.platform, caption, &jpeg
                 Vec::new()
             };
             let guarded = |command: &str| {
+                if self.unconfirmed_change.get() {
+                    return Err("Проверьте телефон · предыдущая команда не подтверждена".into());
+                }
                 if let Some(selector) = command
                     .strip_prefix("click ")
                     .filter(|_| check_plan.is_some())
@@ -1269,11 +1281,16 @@ crate::content::Store::profile()?.enqueue(phone, config.platform, caption, &jpeg
                     .publication
                     .as_ref()
                     .map_or("route", |plan| plan.platform.detail().0);
-                let tree = guarded("tree").unwrap_or_default();
-                let mut shot = Vec::new();
-                if self.request("shot", &mut shot).is_err() {
-                    shot.clear();
-                }
+                let (tree, shot) = if self.unconfirmed_change.get() {
+                    (String::new(), Vec::new())
+                } else {
+                    let tree = guarded("tree").unwrap_or_default();
+                    let mut shot = Vec::new();
+                    if self.request("shot", &mut shot).is_err() {
+                        shot.clear();
+                    }
+                    (tree, shot)
+                };
                 match crate::scenario::save_failure(
                     platform,
                     failure.step,
@@ -1297,6 +1314,9 @@ crate::content::Store::profile()?.enqueue(phone, config.platform, caption, &jpeg
             };
             let mut recover = |failure: &crate::scenario::Failure<'_>|
              -> std::result::Result<crate::scenario::Recovery, Box<dyn std::error::Error>> {
+                if self.unconfirmed_change.get() {
+                    return Ok(crate::scenario::Recovery::Unrecovered);
+                }
                 let Some(goal) = failure.goal else {
                     return Ok(crate::scenario::Recovery::Unrecovered);
                 };
@@ -1529,9 +1549,12 @@ let mut cover_run = |flow: &crate::cover::Flow| -> Result<()> {
                 match result {
                     Ok(result) => break result,
                     Err(original) => {
+                        if self.unconfirmed_change.get() || final_pressed.get() || cancelled() {
+                            return Err(original);
+                        }
                         let eligible = check_plan.zip(obstacle.get()).zip(file.as_deref());
                         if let Some(((plan, obstacle), file)) = eligible
-                            .filter(|_| may_try_backup && !media_handed_off.get() && !cancelled())
+                            .filter(|_| may_try_backup && !media_handed_off.get())
                         {
                             let chosen = self.select_check_backup(plan.platform, scenario, obstacle, tx, vision, cancelled)
                                 .map_err(|error| format!("{original} · запасной маршрут: {error}"))?;
@@ -1540,7 +1563,7 @@ let mut cover_run = |flow: &crate::cover::Flow| -> Result<()> {
                                 .map_err(|error| format!("{original} · запасной маршрут {reference}: {error}"))?;
                             return Ok(format!("DeepSeek • запасной маршрут {reference} • {result}"));
                         }
-                        if final_pressed.get() || cancelled() || attempt >= ROUTE_ATTEMPTS {
+                        if attempt >= ROUTE_ATTEMPTS {
                             return Err(original);
                         }
                         let _ = tx.send(Event::Progress(format!("Маршрут не пройден · {original}")));
@@ -1555,7 +1578,13 @@ let mut cover_run = |flow: &crate::cover::Flow| -> Result<()> {
                                 self.command("home")
                             };
                         }
+                        if self.unconfirmed_change.get() {
+                            return Err(original);
+                        }
                         let _ = self.unlock_by_swipe();
+                        if self.unconfirmed_change.get() {
+                            return Err(original);
+                        }
                         if !media_handed_off.get() {
                             file = if let Some((_, file)) = backup {
                                 Some(file.to_owned())
