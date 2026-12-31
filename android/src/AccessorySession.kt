@@ -11,7 +11,7 @@ import android.os.SystemClock
 import android.util.Log
 import kotlin.concurrent.thread
 
-internal class AccessorySession(private val service: Control) {
+internal class AccessorySession(private val service: TransportService) {
     companion object {
         const val PERMISSION_CHANGED = "io.phonehub.usb.USB_PERMISSION_CHANGED"
     }
@@ -139,7 +139,7 @@ internal class AccessorySession(private val service: Control) {
                 Log.w("PhoneHub", "USB monitor will retry", error)
                 monitorError = error.javaClass
             }
-            status = "Служба включена. Повторяю проверку USB."
+            status = "Повторяю проверку USB."
         } finally {
             if (running) handler.postDelayed(tick, 2000)
         }

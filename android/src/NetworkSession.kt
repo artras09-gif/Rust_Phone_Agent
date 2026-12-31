@@ -13,14 +13,20 @@ import java.net.URI
 import java.security.KeyStore
 import java.security.cert.CertificateFactory
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.ThreadLocalRandom
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManagerFactory
 import kotlin.concurrent.thread
 
-internal class NetworkSession(private val service: Control) {
-    private val preferences = service.getSharedPreferences("phonehub_network", Context.MODE_PRIVATE)
+internal class NetworkSession(private val service: TransportService) {
+    companion object {
+        private fun preferences(context: Context) = context.getSharedPreferences("phonehub_network", Context.MODE_PRIVATE)
+        fun hasPairing(context: Context): Boolean = preferences(context).contains("pair")
+    }
+
+    private val preferences = preferences(service)
     private var worker: Connection? = null
 
     @Volatile
@@ -43,6 +49,11 @@ internal class NetworkSession(private val service: Control) {
         worker = null
         status = null
         old?.stop()
+    }
+
+    @Synchronized
+    fun retrySoon() {
+        worker?.retrySoon()
     }
 
     @Synchronized
@@ -87,6 +98,7 @@ internal class NetworkSession(private val service: Control) {
         @Volatile private var active: WebSocket? = null
         private var authenticated = false
         private lateinit var loop: Thread
+        private val retry = Semaphore(0)
 
         fun start() {
             loop = thread(name = "PhoneHub WebSocket", start = false) { reconnect() }
@@ -97,6 +109,10 @@ internal class NetworkSession(private val service: Control) {
             running = false
             active?.closeTransport()
             loop.interrupt()
+        }
+
+        fun retrySoon() {
+            if (retry.availablePermits() == 0) retry.release()
         }
 
         private fun reconnect() {
@@ -118,7 +134,11 @@ internal class NetworkSession(private val service: Control) {
                 if (authenticated) delay = 1000L
                 report(this, "Сеть недоступна. Повторяю подключение.")
                 try {
-                    Thread.sleep(delay + ThreadLocalRandom.current().nextLong(250, 900))
+                    val wait = delay + ThreadLocalRandom.current().nextLong(250, 900)
+                    if (retry.tryAcquire(wait, TimeUnit.MILLISECONDS)) {
+                        delay = 1000L
+                        continue
+                    }
                 } catch (_: InterruptedException) {
                     return
                 }

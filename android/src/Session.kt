@@ -32,7 +32,7 @@ internal class UsbPackets(
 }
 
 internal class Session(
-    private val service: Control,
+    private val service: TransportService,
     private val channel: Packets,
     private val cancelled: () -> Boolean,
     private val traffic: () -> Unit = {},
@@ -40,7 +40,8 @@ internal class Session(
     private val resolver=service.contentResolver
     private val downloads=MediaStore.Downloads.EXTERNAL_CONTENT_URI
     private val photos=MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-    private val ui=ScreenUi(service)
+    private val control: Control get() = checkNotNull(Control.active) { "Служба управления Android недоступна" }
+    private val ui: ScreenUi get() = ScreenUi(control)
     private var pending:Uri?=null
     private var sink:OutputStream?=null
     private fun send(tag:Char,data:ByteArray,count:Int=data.size) {
@@ -95,6 +96,7 @@ internal class Session(
         const val ROUTE_CHECK_SHA256 = "599e3fba3224b083a0302947bf1bf669052a8320ff92b115a1d35c2a5e9934ec"
         const val COVER_DIRECTORY = "Pictures/PhoneHub/Covers/"
         val coverName = Regex("phonehub-cover-[0-9a-f]{64}\\.jpg")
+        val availableWithoutControl = setOf("identity", "agent_version", "features", "command_results", "health")
         val tracked = setOf("tap", "swipe", "click", "check_click", "cover_choose", "studio_content", "studio_refresh", "feed_swipe", "feed_guarded", "lock", "close",
             "share_to", "fill_field", "text_in", "hide_keyboard", "text", "open", "home",
             "back", "recent", "share", "end")
@@ -201,9 +203,15 @@ internal class Session(
                 val command = if (buf[0] == 'C'.code.toByte()) {
                     String(buf, 3, size, Charsets.UTF_8)
                 } else null
-                if (command == "ping") {
-                    ok("PhoneHub/1 " + Build.MODEL)
-                    continue
+                when (command) {
+                    "ping" -> {
+                        ok("PhoneHub/1 " + Build.MODEL)
+                        continue
+                    }
+                    "control_status" -> {
+                        ok(Control.state(service).wire)
+                        continue
+                    }
                 }
                 synchronized(service.commandLock) {
                     if (cancelled()) return
@@ -227,10 +235,14 @@ internal class Session(
 
     private fun execute(command: String) {
         val parts=command.split(" ")
-        when(parts.first()) {
+        val operation = parts.first()
+        if (operation !in availableWithoutControl) {
+            check(Control.active != null) { "Служба управления Android недоступна" }
+        }
+        when(operation) {
             "identity" -> ok(service.identity())
             "agent_version" -> ok(service.packageManager.getPackageInfo(service.packageName, 0).versionName.orEmpty())
-            "features" -> ok("scenario,screen_state,share_to,media_name,projection,selectors_v2,feed_v1,link_inbox,health_v1,editor_v1,feed_guard_v2,usb_watch_v1,usb_background_v1,wss_v1,receipts_v1,route_check_v1,cover_v1,studio_cover_v1,close")
+            "features" -> ok("scenario,screen_state,share_to,media_name,projection,selectors_v2,feed_v1,link_inbox,health_v1,editor_v1,feed_guard_v2,usb_watch_v1,usb_background_v1,wss_v1,receipts_v1,route_check_v1,cover_v1,studio_cover_v1,close,control_lifecycle_v1")
             "run_once" -> runOnce(command.substringAfter(' ', ""))
             "command_results" -> {
                 val ids = command.substringAfter(' ', "").split(',')
@@ -249,7 +261,7 @@ internal class Session(
                 val requested=parts.getOrNull(1)
                 require(requested=="preview" || requested=="record")
                 check(ProjectionCapture.mode=="off") { "Захват уже активен" }
-                service.startActivity(android.content.Intent(service,ProjectionRequest::class.java)
+                control.startActivity(android.content.Intent(service,ProjectionRequest::class.java)
                     .putExtra("record",requested=="record")
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
                 ok()
@@ -279,7 +291,7 @@ internal class Session(
             "health" -> ok(Health.read(service))
             "state" -> ok(ui.state())
             "wake" -> { ui.wake(); ok() }
-            "lock" -> { check(service.performGlobalAction(8)); ok() }
+            "lock" -> { check(control.performGlobalAction(8)); ok() }
             "tree" -> stream(ui.tree().byteInputStream())
             "cover_tree" -> stream(ui.coverTree().byteInputStream())
             "cover_choose" -> { ui.coverChoose(org.json.JSONObject(command.substringAfter(" "))); ok() }
@@ -291,35 +303,36 @@ internal class Session(
             "click" -> { check(ui.inspect(command.substringAfter(" "),true)); ok() }
             "check_click" -> { ui.checkClick(org.json.JSONObject(command.substringAfter(" "))); ok() }
             "fixture" -> {
-                service.startActivity(android.content.Intent(service,UsbFixture::class.java)
+                control.startActivity(android.content.Intent(service,UsbFixture::class.java)
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
                 ok()
             }
             "share_to" -> {
                 val data=org.json.JSONObject(command.substringAfter(" "))
-                service.shareFile(lookup(data.getString("name")),data.getString("package"),data.optString("caption"))
+                control.shareFile(lookup(data.getString("name")),data.getString("package"),data.optString("caption"))
                 ok()
             }
             "fill_field" -> { ui.fillEditor(org.json.JSONObject(command.substringAfter(" "))); ok() }
             "text_in" -> {
                 val args=org.json.JSONObject(command.substringAfter(" "))
-                service.setText(args.getString("value"),args.getString("package"))
+                control.setText(args.getString("value"),args.getString("package"))
                 ok()
             }
             "hide_keyboard" -> {
-                val ime=service.windows.any { it.type==android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD }
-                if(ime) check(service.performGlobalAction(1))
+                val accessibility = control
+                val ime=accessibility.windows.any { it.type==android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+                if(ime) check(accessibility.performGlobalAction(1))
                 ok()
             }
-            "text" -> { service.setText(command.substringAfter(" ")); ok() }
-            "open" -> { service.launchApp(command.substringAfter(" ")); ok() }
+            "text" -> { control.setText(command.substringAfter(" ")); ok() }
+            "open" -> { control.launchApp(command.substringAfter(" ")); ok() }
             "home","back","recent" -> {
-                check(service.performGlobalAction(when(command) { "home" -> 2; "recent" -> 3; else -> 1 }))
+                check(control.performGlobalAction(when(command) { "home" -> 2; "recent" -> 3; else -> 1 }))
                 ok()
             }
             "close" -> {
                 val pkg = command.substringAfter(' ', "").trim()
-                check(service.performGlobalAction(2)) { "Не удалось свернуть приложение" }
+                check(control.performGlobalAction(2)) { "Не удалось свернуть приложение" }
                 SystemClock.sleep(400)
                 if (pkg.matches(Regex("[A-Za-z0-9_]+([.][A-Za-z0-9_]+)+"))) {
                     try {
@@ -333,8 +346,8 @@ internal class Session(
                 }
                 ok()
             }
-            "tap","swipe" -> { service.gesture(parts); ok() }
-            "shot" -> stream(service.capture().inputStream())
+            "tap","swipe" -> { control.gesture(parts); ok() }
+            "shot" -> stream(control.capture().inputStream())
             "put","get","share" -> {
                 val name=command.substringAfter(" ")
                 require(name.isNotBlank() && name!="." && name!=".." && '/' !in name && '\\' !in name)
@@ -354,7 +367,7 @@ internal class Session(
                     ok()
                 } else {
                     val uri=lookup(name)
-                    if(parts.first()=="share") { service.shareFile(uri); ok() }
+                    if(parts.first()=="share") { control.shareFile(uri); ok() }
                     else stream(resolver.openInputStream(uri)!!)
                 }
             }

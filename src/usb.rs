@@ -309,6 +309,7 @@ fn may_change_phone(tag: u8, data: &[u8]) -> bool {
             | b"links"
             | b"get"
             | b"command_results"
+            | b"control_status"
             | b"agent_version"
             | b"capture_status"
             | b"health"
@@ -575,6 +576,7 @@ impl Link {
                 "usb_background_v1" => result.usb_background = true,
                 "link_inbox" => result.links = true,
                 "health_v1" => result.health = true,
+                "control_lifecycle_v1" => result.control_lifecycle = true,
                 "editor_v1" => result.editor = true,
                 "receipts_v1" => result.receipts = true,
                 "route_check_v1" => result.route_check = true,
@@ -1789,6 +1791,7 @@ pub struct Capabilities {
     pub usb_background: bool,
     pub links: bool,
     pub health: bool,
+    pub control_lifecycle: bool,
     pub editor: bool,
     pub receipts: bool,
     pub route_check: bool,
@@ -1902,18 +1905,11 @@ impl SessionHealth {
     }
 }
 
-fn check_heartbeat(peer: &Link, tx: &Sender<Event>) -> Result<String> {
-    let start = Instant::now();
-    let result = peer.ping();
-    let latency = result.as_ref().ok().map(|_| start.elapsed());
-    let _ = tx.send(Event::Heartbeat(latency));
-    result
-}
-
 pub enum Event {
     Recovering,
     Heartbeat(Option<Duration>),
     Ready(String, Option<String>, Capabilities, bool),
+    Control(ControlState),
     Diagnostic(String, String),
     UsbStandby(String),
     Progress(String),
@@ -1923,6 +1919,25 @@ pub enum Event {
     Analytics(usize, crate::analytics::Snapshot),
     Message(String),
     Screen(eframe::egui::ColorImage, Vec<u8>, bool),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ControlState {
+    Ready,
+    Waiting,
+    Disabled,
+    Unknown,
+}
+
+impl ControlState {
+    pub fn status(self) -> &'static str {
+        match self {
+            Self::Ready => "На связи",
+            Self::Waiting => "На связи · Android не запустил службу управления",
+            Self::Disabled => "На связи · служба управления выключена",
+            Self::Unknown => "На связи · служба управления недоступна",
+        }
+    }
 }
 
 struct Peer {
@@ -1962,6 +1977,31 @@ impl Peer {
             self.capabilities,
             self.link.network_channel().is_some(),
         ));
+    }
+
+    fn check_control(&self, tx: &Sender<Event>) -> Result<bool> {
+        if !self.capabilities.control_lifecycle {
+            return Ok(true);
+        }
+        let state = match self.link.probe("control_status")?.as_str() {
+            "ready" => ControlState::Ready,
+            "waiting" => ControlState::Waiting,
+            "disabled" => ControlState::Disabled,
+            "unknown" => ControlState::Unknown,
+            _ => return Err("Неизвестный ответ службы управления Android".into()),
+        };
+        let _ = tx.send(Event::Control(state));
+        Ok(state == ControlState::Ready)
+    }
+
+    fn heartbeat(&self, tx: &Sender<Event>) -> Result<()> {
+        let start = Instant::now();
+        let reply = self.link.ping();
+        let latency = reply.as_ref().ok().map(|_| start.elapsed());
+        let _ = tx.send(Event::Heartbeat(latency));
+        reply?;
+        self.check_control(tx)?;
+        Ok(())
     }
 }
 
@@ -2178,6 +2218,7 @@ fn run_worker(
         if last_session != selected {
             if let Some((_, peer)) = preferred {
                 peer.announce(&tx);
+                let _ = peer.check_control(&tx);
                 if let Ok(count) = peer.link.reconcile_commands() {
                     if count > 0 {
                         let _ = tx.send(Event::Message(format!(
@@ -2197,7 +2238,7 @@ fn run_worker(
                 if Instant::now() >= heartbeat_at {
                     heartbeat_at = Instant::now() + Duration::from_secs(4);
                     if let Some(peer) = &ws {
-                        if check_heartbeat(&peer.link, &tx).is_err() {
+                        if peer.heartbeat(&tx).is_err() {
                             if let Some(channel) = peer.link.network_channel() {
                                 channel.close();
                             }
@@ -2212,7 +2253,7 @@ fn run_worker(
                         }
                     } else if usb
                         .as_ref()
-                        .is_some_and(|peer| check_heartbeat(&peer.link, &tx).is_err())
+                        .is_some_and(|peer| peer.heartbeat(&tx).is_err())
                     {
                         usb = None;
                         let _ = tx.send(Event::UsbStandby("USB AOA не отвечает".into()));
@@ -2256,14 +2297,26 @@ fn run_worker(
             continue;
         } else if let Some(raw) = cmd.strip_prefix("job-json ") {
             let request: crate::jobs::Run = serde_json::from_str(raw)?;
-            let cancelled = || generation.load(Ordering::Acquire) != request.generation;
-            let (outcome, result) = peer.link.attempt_job(&request, &tx, &vision, cancelled);
-            let detail = result
-                .as_ref()
-                .map(String::clone)
-                .unwrap_or_else(|error| error.to_string());
-            let _ = tx.send(Event::Job(request.id, outcome, detail));
-            result
+            match peer.check_control(&tx) {
+                Ok(true) => {
+                    let cancelled = || generation.load(Ordering::Acquire) != request.generation;
+                    let (outcome, result) = peer.link.attempt_job(&request, &tx, &vision, cancelled);
+                    let detail = result
+                        .as_ref()
+                        .map(String::clone)
+                        .unwrap_or_else(|error| error.to_string());
+                    let _ = tx.send(Event::Job(request.id, outcome, detail));
+                    result
+                }
+                Ok(false) => {
+                    let _ = tx.send(Event::JobDeferred(request.id));
+                    continue;
+                }
+                Err(error) => {
+                    let _ = tx.send(Event::JobDeferred(request.id));
+                    Err(error)
+                }
+            }
         } else {
             peer.link.execute(&cmd, &tx)
         };
@@ -2274,7 +2327,7 @@ fn run_worker(
             }
             Err(error) => {
                 let _ = tx.send(Event::Message(format!("Ошибка команды • {error}")));
-                if check_heartbeat(&peer.link, &tx).is_err() {
+                if peer.heartbeat(&tx).is_err() {
                     if via_network {
                         if let Some(channel) = peer.link.network_channel() {
                             channel.close();

@@ -1,13 +1,14 @@
 package io.phonehub.usb
 
-import android.accessibilityservice.*
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.app.*
 import android.content.*
-import android.graphics.*
-import android.hardware.usb.*
+import android.graphics.Bitmap
+import android.graphics.Path
+import android.hardware.usb.UsbManager
 import android.os.*
-import android.provider.*
-import android.util.Log
+import android.provider.Settings
 import android.view.View
 import android.view.accessibility.AccessibilityEvent
 import android.widget.*
@@ -21,12 +22,17 @@ class Main : Activity() {
     private var requestUsbOnResume = false
     private val refreshStatus = object : Runnable {
         override fun run() {
-            val service = Control.active
-            setup.visibility = if (service == null) View.VISIBLE else View.GONE
+            val service = TransportService.active
+            val state = Control.state(this@Main)
+            setup.visibility = if (state == Control.State.READY) View.GONE else View.VISIBLE
             if (requestUsbOnResume && service?.requestUsbFromForeground() == true) {
                 requestUsbOnResume = false
             }
-            connectionStatus.text = service?.connectionStatus() ?: serviceStatus()
+            connectionStatus.text = listOfNotNull(
+                service?.connectionStatus(),
+                state.message,
+                if (service == null && state == Control.State.READY) "Служба связи пока не запущена." else null,
+            ).joinToString("\n")
             connectionStatus.postDelayed(this, 2000)
         }
     }
@@ -54,21 +60,9 @@ class Main : Activity() {
         setContentView(box)
     }
 
-    private fun serviceStatus(): String {
-        val ownService = ComponentName(this, Control::class.java)
-        val enabled = runCatching {
-            Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
-                ?.split(':')?.any { ComponentName.unflattenFromString(it) == ownService } == true
-        }.getOrNull()
-        return when (enabled) {
-            true -> "PhoneHub включён в настройках. Android пока не запустил службу управления."
-            false -> "Служба PhoneHub выключена в специальных возможностях Android."
-            null -> "Служба управления PhoneHub сейчас недоступна."
-        }
-    }
-
     override fun onResume() {
         super.onResume()
+        TransportService.ensureStarted(this)
         requestUsbOnResume = true
         refreshStatus.run()
     }
@@ -84,83 +78,59 @@ class AccessoryAttached : Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         if (intent.action == UsbManager.ACTION_USB_ACCESSORY_ATTACHED) {
-            Control.active?.refreshUsb()
+            TransportService.ensureStarted(this)
         }
         finish()
     }
 }
 
 class Control : AccessibilityService() {
-    companion object { @Volatile var active:Control? = null }
-    private lateinit var usbSession: AccessorySession
-    private val networkSession = lazy { NetworkSession(this) }
-    private val network by networkSession
-    internal val commandLock = Any()
-    internal val commandJournal by lazy { CommandJournal(this) }
-    private var observingUsb = false
-    private val usbEvents = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            when (intent.action) {
-                UsbManager.ACTION_USB_ACCESSORY_DETACHED -> usbSession.accessoryDetached()
-                AccessorySession.PERMISSION_CHANGED -> refreshUsb()
+    internal enum class State(val wire: String, val message: String?) {
+        READY("ready", null),
+        WAITING("waiting", "PhoneHub включён в настройках. Android пока не запустил службу управления."),
+        DISABLED("disabled", "Служба PhoneHub выключена в специальных возможностях Android."),
+        UNKNOWN("unknown", "Служба управления PhoneHub сейчас недоступна."),
+    }
+
+    companion object {
+        @Volatile internal var active: Control? = null
+            private set
+
+        internal fun state(context: Context): State {
+            if (active != null) return State.READY
+            val component = ComponentName(context, Control::class.java)
+            return try {
+                val enabled = Settings.Secure.getString(
+                    context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                )
+                if (enabled?.split(':')?.any { ComponentName.unflattenFromString(it) == component } == true) {
+                    State.WAITING
+                } else {
+                    State.DISABLED
+                }
+            } catch (_: RuntimeException) {
+                State.UNKNOWN
             }
         }
     }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
-        if (!::usbSession.isInitialized) {
-            usbSession = AccessorySession(this)
-        }
         active = this
-        if (!observingUsb) {
-            val filter = IntentFilter(UsbManager.ACTION_USB_ACCESSORY_DETACHED).apply {
-                addAction(AccessorySession.PERMISSION_CHANGED)
-            }
-            try {
-                if (Build.VERSION.SDK_INT >= 33) registerReceiver(usbEvents, filter, RECEIVER_NOT_EXPORTED)
-                else registerReceiver(usbEvents, filter)
-                observingUsb = true
-            } catch (error: RuntimeException) {
-                Log.w("PhoneHub", "USB events unavailable. Using periodic USB checks.", error)
-            }
-        }
-        usbSession.begin()
-        network.begin()
+        TransportService.ensureStarted(this)
     }
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
     override fun onInterrupt() {}
     override fun onUnbind(intent: Intent?): Boolean {
-        stopSessions()
+        if (active === this) active = null
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
-        stopSessions()
+        if (active === this) active = null
         super.onDestroy()
     }
 
-    private fun stopSessions() {
-        if (active === this) active = null
-        if (observingUsb) {
-            observingUsb = false
-            runCatching { unregisterReceiver(usbEvents) }
-        }
-        if (::usbSession.isInitialized) usbSession.stop()
-        if (networkSession.isInitialized()) network.stop()
-    }
-    fun refreshUsb() = usbSession.refresh()
-    fun connectionStatus(): String = listOfNotNull(usbSession.status, network.status).joinToString("\n")
-    fun configureNetwork(data: String) = network.configure(data)
-    fun requestUsbFromForeground() = usbSession.requestFromForeground()
-
-    @Synchronized fun identity():String {
-        val prefs=getSharedPreferences("usb_identity", MODE_PRIVATE)
-        val existing=prefs.getString("id",null)
-        if(existing!=null) return existing
-        val id=java.util.UUID.randomUUID().toString()
-        check(prefs.edit().putString("id",id).commit())
-        return id
-    }
     fun setText(text:String, expectedPackage:String?=null) {
         val node=findFocus(android.view.accessibility.AccessibilityNodeInfo.FOCUS_INPUT)
             ?: error("No focused input field")

@@ -1,4 +1,4 @@
-use super::super::{packet, run_worker, Event, Link, Peer, Phone, Transport, UsbProbe};
+use super::super::{packet, run_worker, ControlState, Event, Link, Peer, Phone, Transport, UsbProbe};
 use crate::{
     jobs::{self, Outcome, Run, Status},
     network::{tests::Loopback, Network},
@@ -8,7 +8,7 @@ use std::{
     collections::HashSet,
     net::Shutdown,
     sync::{
-        atomic::AtomicU64,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver},
         Arc, Mutex,
     },
@@ -263,6 +263,79 @@ fn defers_a_job_that_never_reached_either_transport() {
     assert!(jobs[0].status == Status::Waiting);
     drop(input);
     worker.join().unwrap().unwrap();
+}
+
+#[test]
+fn connected_phone_defers_jobs_until_android_binds_the_control_service() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::at(temp.path().join("jobs.sqlite"));
+    let control = Arc::new(AtomicBool::new(false));
+    let device_control = control.clone();
+    let (usb_out, from_host) = mpsc::channel();
+    let (to_host, usb_in) = mpsc::channel();
+    let link = Arc::new(Mutex::new(Some(Link::new(Transport::MockUsb(usb_out, usb_in)))));
+    let device = thread::spawn(move || {
+        let mut fixture = Fixture::default();
+        while let Ok(frame) = from_host.recv() {
+            let command = command(&frame);
+            let reply = match command {
+                "features" => "scenario,receipts_v1,control_lifecycle_v1".to_owned(),
+                "control_status" if device_control.load(Ordering::Acquire) => "ready".to_owned(),
+                "control_status" => "waiting".to_owned(),
+                _ => {
+                    if command.starts_with("run_once ") {
+                        assert!(device_control.load(Ordering::Acquire));
+                    }
+                    response(command, &mut fixture, None).unwrap()
+                }
+            };
+            to_host.send(packet(b'O', reply.as_bytes())).unwrap();
+        }
+        assert_eq!(fixture.taps, ["tap 1200 1200", "tap 9500 9500"]);
+    });
+    let (input, rx) = mpsc::channel();
+    let (tx, events) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        run_worker(
+            phone(),
+            rx,
+            tx,
+            Arc::new(AtomicU64::new(0)),
+            Default::default(),
+            Network::default(),
+            store,
+            move |_, store, _| {
+                link.lock().unwrap().take()
+                    .and_then(|link| Peer::connect(link, Some(store)).ok())
+                    .map_or(UsbProbe::Pending, UsbProbe::Ready)
+            },
+        )
+        .map_err(|error| error.to_string())
+    });
+    next_event(&events, |event| matches!(event, Event::Control(ControlState::Waiting)).then_some(()));
+
+    let request = run_request();
+    let command = format!("job-json {}", serde_json::to_string(&request).unwrap());
+    input.send(command.clone()).unwrap();
+    let id = next_event(&events, |event| match event {
+        Event::JobDeferred(id) => Some(id),
+        _ => None,
+    });
+    let mut jobs = vec![request.job];
+    assert!(jobs::defer(&mut jobs, id));
+    assert!(jobs[0].status == Status::Waiting);
+
+    control.store(true, Ordering::Release);
+    next_event(&events, |event| matches!(event, Event::Control(ControlState::Ready)).then_some(()));
+    input.send(command).unwrap();
+    let outcome = next_event(&events, |event| match event {
+        Event::Job(_, outcome, _) => Some(outcome),
+        _ => None,
+    });
+    assert_eq!(outcome, Outcome::Done);
+    drop(input);
+    worker.join().unwrap().unwrap();
+    device.join().unwrap();
 }
 
 #[test]

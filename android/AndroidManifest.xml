@@ -1,8 +1,12 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.phonehub.usb" android:versionCode="21" android:versionName="0.21">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.phonehub.usb" android:versionCode="22" android:versionName="0.22">
 <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="35"/>
 <uses-permission android:name="android.permission.INTERNET"/>
+<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+<uses-permission android:name="android.permission.CHANGE_NETWORK_STATE"/>
+<uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
 <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES"/>
 <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
 <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
 <uses-feature android:name="android.hardware.usb.accessory" android:required="true"/>
 <queries><intent><action android:name="android.intent.action.SEND"/><data android:mimeType="video/*"/></intent><intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent></queries>
@@ -19,6 +23,13 @@
 </activity>
 <activity android:name=".ProjectionRequest" android:exported="false" android:excludeFromRecents="true"/>
 <service android:name=".ProjectionCapture" android:exported="false" android:foregroundServiceType="mediaProjection"/>
+<service android:name=".TransportService" android:exported="false" android:foregroundServiceType="connectedDevice"/>
+<receiver android:name=".TransportStartup" android:exported="false">
+<intent-filter>
+<action android:name="android.intent.action.BOOT_COMPLETED"/>
+<action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+</intent-filter>
+</receiver>
 <activity android:name=".WakeScreen" android:exported="false" android:excludeFromRecents="true"/>
 <activity android:name=".UsbFixture" android:exported="false"/>
 <service android:name=".Control" android:label="PhoneHub USB" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE" android:exported="true">

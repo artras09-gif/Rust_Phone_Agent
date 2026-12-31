@@ -63,6 +63,7 @@ struct Row {
     present: bool,
     vision: api::VisionSlot,
     ready: bool,
+    control_state: Option<usb::ControlState>,
     status: String,
     model: String,
     identity: Option<String>,
@@ -91,6 +92,7 @@ impl Row {
             present: true,
             vision: api::VisionSlot::default(),
             ready: false,
+            control_state: None,
             status: "Ожидает подключения".into(),
             model: String::new(),
             identity: None,
@@ -122,6 +124,7 @@ impl Row {
         self.status = "Подключение…".into();
         self.retry_at = Some(Instant::now() + Duration::from_secs(8));
         self.ready = false;
+        self.control_state = None;
         self.pipe = Some((tx, events));
         std::thread::Builder::new()
             .name(p.key.clone())
@@ -154,7 +157,20 @@ impl Row {
                         self.identity = identity;
                         self.capabilities = capabilities;
                         self.ready = true;
-                        self.status = "На связи".into();
+                        self.control_state =
+                            (!capabilities.control_lifecycle).then_some(usb::ControlState::Ready);
+                        self.status = if self.control_state.is_some() {
+                            "На связи".into()
+                        } else {
+                            "На связи · проверяю службу управления".into()
+                        };
+                    }
+                    Ok(Event::Control(state)) => {
+                        if self.control_state != Some(state) {
+                            self.control_state = Some(state);
+                            self.status = state.status().into();
+                            let _ = journal::add("Служба Android", &self.phone.key, state.status());
+                        }
                     }
                     Ok(Event::Diagnostic(kind, data)) => {
                         if kind == "capture_status" {
@@ -2410,6 +2426,7 @@ impl Hub {
                 .find(|row| {
                     row.ready
                         && row.present
+                        && row.control_state == Some(usb::ControlState::Ready)
                         && row.identity.as_ref() == Some(&job.phone)
                         && (job.scenario.is_none() || row.capabilities.scenarios)
                         && (job.feed.is_none() || row.capabilities.feed)
@@ -2594,6 +2611,7 @@ impl eframe::App for Hub {
         }
         if let Some(row) = self.rows.get_mut(self.focus) {
             if row.ready
+                && row.control_state == Some(usb::ControlState::Ready)
                 && row
                     .next_capture_check
                     .is_some_and(|at| at <= Instant::now())

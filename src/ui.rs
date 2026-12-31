@@ -2250,11 +2250,14 @@ impl Hub {
                     .and_then(|id| self.running_job_for(id))
                     .map(job_action);
                 let connecting = row.pipe.is_some() && !row.ready;
-                let working = row.ready && !paused;
+                let control_ready = row.control_state == Some(crate::usb::ControlState::Ready);
+                let working = row.ready && control_ready && !paused;
                 let state = if paused && row.ready {
                     "остановлен кнопкой".to_owned()
                 } else if paused {
                     "остановлен кнопкой · нет связи".to_owned()
+                } else if row.ready && !control_ready {
+                    "на связи · ожидает службу Android".to_owned()
                 } else if row.ready {
                     match action {
                         Some(action) => format!("{action} · работает"),
