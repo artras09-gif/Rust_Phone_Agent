@@ -427,28 +427,12 @@ fn find<'a>(
     }
 }
 
-/// Шаг, на котором можно попробовать выйти из незнакомого экрана: у него есть
-/// селекторы, по которым видно, что маршрут снова на месте.
-fn recovery_goal(step: &Step) -> Option<crate::escape::Goal> {
-    let (package, selectors) = match step {
-        Step::WaitFor { selector, .. } => (selector.package.clone(), vec![selector.clone()]),
-        Step::FindAny { selectors, action, .. } if !matches!(action, FindAction::RequireAbsent) => {
-            (selectors.first()?.package.clone(), selectors.clone())
-        }
-        Step::AdvanceEditor { ready, next, .. } => {
-            let package = ready.first()?.package.clone();
-            let mut all = ready.clone();
-            all.extend_from_slice(next);
-            (package, all)
-        }
-        Step::SetAudience { open, .. } => (open.first()?.package.clone(), open.clone()),
-        _ => return None,
-    };
-    (!selectors.is_empty()).then(|| crate::escape::Goal { package, selectors })
-}
+/// Сколько раз на одном шаге можно обойти неожиданный экран.
+pub const RECOVERY_ROUNDS: usize = 3;
 
-/// Действия с побочным эффектом: после них маршрут не восстанавливается.
-fn has_side_effect(step: &Step) -> bool {
+/// Шаг, после которого видео уже в приложении: до него обход ведёт к кнопке
+/// шага, после — только расчищает экран.
+fn hands_off_media(step: &Step) -> bool {
     matches!(
         step,
         Step::Share { .. }
@@ -460,10 +444,84 @@ fn has_side_effect(step: &Step) -> bool {
             | Step::CaptionIn { .. }
             | Step::Text { .. }
             | Step::Caption
-            | Step::Tap { .. }
-            | Step::Swipe { .. }
             | Step::SelectMedia { .. }
     )
+}
+
+/// Цель, режим и слова для модели на упавшем шаге: по каким селекторам видно,
+/// что маршрут снова на месте, и как можно обойти помеху. Шаги без селекторов
+/// (ввод текста, жесты, открытие приложений, проверка черновика) обхода не имеют.
+fn recovery_goal(
+    step: &Step,
+    handed_off: bool,
+    media: Option<&str>,
+) -> Option<(crate::escape::Goal, crate::escape::Mode, String)> {
+    use crate::escape::Mode;
+    let after = if handed_off { Mode::Clear } else { Mode::Reach };
+    let publish = "кнопку публикации (её нажмёт маршрут, тебе нажимать нельзя)";
+    let (package, selectors, mode, target) = match step {
+        Step::WaitFor { selector, .. } | Step::Click { selector } => {
+            (selector.package.clone(), vec![selector.clone()], after, String::new())
+        }
+        Step::FindAny { selectors, action, .. } if !matches!(action, FindAction::RequireAbsent) => {
+            (selectors.first()?.package.clone(), selectors.clone(), after, String::new())
+        }
+        Step::AdvanceEditor { ready, next, .. } => {
+            let package = ready.first()?.package.clone();
+            let mut all = ready.clone();
+            all.extend_from_slice(next);
+            (package, all, Mode::Clear, String::new())
+        }
+        Step::SetAudience { open, .. } => (
+            open.first()?.package.clone(),
+            open.clone(),
+            Mode::Clear,
+            String::new(),
+        ),
+        Step::FillField { selectors, .. } => (
+            selectors.first()?.package.clone(),
+            selectors.clone(),
+            Mode::Clear,
+            String::new(),
+        ),
+        Step::SelectMedia { package, .. } => {
+            let name = media?;
+            let selectors: Vec<Selector> = serde_json::from_value(serde_json::json!([
+                {"package":package,"text":name},
+                {"package":package,"description":name}
+            ]))
+            .ok()?;
+            (
+                package.clone(),
+                selectors,
+                Mode::Dismiss,
+                format!("файл «{name}» в галерее"),
+            )
+        }
+        Step::Publish { target, .. } => (
+            target.package.clone(),
+            vec![target.clone()],
+            Mode::Clear,
+            publish.to_owned(),
+        ),
+        Step::PublishAny { targets, .. } => (
+            targets.first()?.package.clone(),
+            targets.clone(),
+            Mode::Clear,
+            publish.to_owned(),
+        ),
+        _ => return None,
+    };
+    if selectors.is_empty() {
+        return None;
+    }
+    let goal = crate::escape::Goal { package, selectors };
+    let target = if target.is_empty() {
+        crate::escape::wanted(&goal)
+    } else {
+        target
+    };
+    Some((goal, mode, target))
 }
 
 /// Имя шага для улик сбоя и сообщений.
@@ -506,6 +564,10 @@ pub struct Failure<'a> {
     pub error: &'a str,
     pub route: &'a Scenario,
     pub goal: Option<&'a crate::escape::Goal>,
+    /// Как можно обойти помеху на этом шаге.
+    pub mode: crate::escape::Mode,
+    /// Что должно снова появиться на экране, словами для модели.
+    pub target: &'a str,
     pub blocked: &'a [Selector],
 }
 
@@ -898,11 +960,11 @@ impl Scenario {
         blocked
     }
 
-    /// Маршрут с выходом из незнакомого экрана и исправлением навигационных
-    /// шагов. `recover` вызывается только на навигационных шагах и только до
-    /// первого действия с побочным эффектом: прерванный маршрут и нажатие
-    /// публикации не повторяются. `on_failure` получает улики сбоя, а
-    /// `commit` сохраняет исправленный маршрут как новую ревизию.
+/// Маршрут с обходом неожиданного экрана и исправлением навигационных
+    /// шагов. `recover` вызывается на каждом шаге, у которого есть цель, до
+    /// трёх раз на шаг и только до нажатия финальной кнопки: нажатие публикации
+    /// не повторяется. `on_failure` получает улики сбоя, а `commit` сохраняет
+    /// исправленный маршрут как новую ревизию.
     #[allow(clippy::too_many_arguments)]
     pub fn run_with_recovery(
         &self,
@@ -913,6 +975,38 @@ impl Scenario {
         mut progress: impl FnMut(usize, usize, &str),
         mut send: impl FnMut(&str) -> Result<String, ScenarioError>,
         mut cover: impl FnMut(&crate::cover::Flow) -> Result<(), ScenarioError>,
+        recover: &mut dyn FnMut(&Failure<'_>) -> Result<Recovery, Box<dyn std::error::Error>>,
+        on_failure: &mut dyn FnMut(&Failure<'_>),
+        commit: &mut dyn FnMut(&Scenario) -> Result<String, Box<dyn std::error::Error>>,
+    ) -> Result<(usize, bool), Box<dyn std::error::Error>> {
+        self.run_recovering(
+            0,
+            false,
+            caption,
+            media,
+            allow_publish,
+            &cancelled,
+            &mut progress,
+            &mut send,
+            &mut cover,
+            recover,
+            on_failure,
+            commit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_recovering(
+        &self,
+        start: usize,
+        mut handed_off: bool,
+        caption: &str,
+        media: Option<&str>,
+        allow_publish: bool,
+        cancelled: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(usize, usize, &str),
+        mut send: &mut dyn FnMut(&str) -> Result<String, ScenarioError>,
+        mut cover: &mut dyn FnMut(&crate::cover::Flow) -> Result<(), ScenarioError>,
         recover: &mut dyn FnMut(&Failure<'_>) -> Result<Recovery, Box<dyn std::error::Error>>,
         on_failure: &mut dyn FnMut(&Failure<'_>),
         commit: &mut dyn FnMut(&Scenario) -> Result<String, Box<dyn std::error::Error>>,
@@ -939,41 +1033,46 @@ impl Scenario {
             }
             Ok(())
         };
-        let blocked = self.blocked_targets();
-        let mut side_effect = false;
-        for (i, step) in self.steps.iter().enumerate() {
-            if !allow_publish {
-                let dry = match step {
+let mut route = self.clone();
+        let mut blocked = route.blocked_targets();
+        let mut i = start;
+        'steps: while i < route.steps.len() {
+            let step = route.steps[i].clone();
+            let dry = if !allow_publish {
+                match &step {
                     Step::Publish {
                         target, timeout_ms, ..
-                    } => Some((std::slice::from_ref(target), *timeout_ms)),
+                    } => Some((vec![target.clone()], *timeout_ms)),
                     Step::PublishAny {
                         targets,
                         timeout_ms,
                         ..
-                    } => Some((targets.as_slice(), *timeout_ms)),
+                    } => Some((targets.clone(), *timeout_ms)),
                     _ => None,
-                };
-                if let Some((targets, time)) = dry {
-                    stop()?;
-                    progress(i + 1, self.steps.len(), "Пробный прогон • проверка кнопки");
-                    find(targets, time.min(25_000), &stop, &pause, &mut send)?
-                        .ok_or("Кнопка публикации не найдена в пробном прогоне")?;
-                    return Ok((i, true));
                 }
-            }
+            } else {
+                None
+            };
             stop()?;
-            let mut retried = false;
+            let pressed = std::cell::Cell::new(false);
+            let halted = std::cell::Cell::new(false);
+            let mut rounds = 0;
             let mut noted = false;
             let result = loop {
                 let attempt = (|| -> Result<(), Box<dyn std::error::Error>> {
-                let cmd = match step {
+                if let Some((targets, time)) = &dry {
+                    progress(i + 1, route.steps.len(), "Пробный прогон • проверка кнопки");
+                    find(targets, (*time).min(25_000), &stop, &pause, &mut send)?
+                        .ok_or("Кнопка публикации не найдена в пробном прогоне")?;
+                    return Ok(());
+                }
+                let cmd = match &step {
                     Step::Open { package } => format!("open {package}"),
                     Step::WaitForApp {
                         package,
                         timeout_ms,
                     } => {
-                        progress(i + 1, self.steps.len(), "Проверка открытого приложения");
+                        progress(i + 1, route.steps.len(), "Проверка открытого приложения");
                         let deadline = Instant::now() + Duration::from_millis(*timeout_ms);
                         loop {
                             stop()?;
@@ -1015,7 +1114,7 @@ impl Scenario {
                         selector,
                         timeout_ms,
                     } => {
-                        progress(i + 1, self.steps.len(), "Поиск элемента");
+                        progress(i + 1, route.steps.len(), "Поиск элемента");
                         find(
                             std::slice::from_ref(selector),
                             *timeout_ms,
@@ -1033,7 +1132,7 @@ impl Scenario {
                         skip_if,
                         only_if,
                     } => {
-                        progress(i + 1, self.steps.len(), "Поиск подходящего элемента");
+                        progress(i + 1, route.steps.len(), "Поиск подходящего элемента");
                         if !only_if.is_empty() {
                             let mut allowed = false;
                             for guard in only_if {
@@ -1079,7 +1178,7 @@ impl Scenario {
                         timeout_ms,
                         max_steps,
                     } => {
-                        progress(i + 1, self.steps.len(), "Редактор • переход к описанию");
+                        progress(i + 1, route.steps.len(), "Редактор • переход к описанию");
                         let mut choices = ready.clone();
                         choices.extend_from_slice(next);
                         let mut previous_screen = None;
@@ -1111,7 +1210,7 @@ impl Scenario {
                         field,
                         timeout_ms,
                     } => {
-                        progress(i + 1, self.steps.len(), "Проверка поля и ввод");
+                        progress(i + 1, route.steps.len(), "Проверка поля и ввод");
                         let value = field_text(caption, *field);
                         let chosen = find(selectors, *timeout_ms, &stop, &pause, &mut send)?
                             .ok_or("Поле редактора не найдено")?;
@@ -1126,7 +1225,7 @@ impl Scenario {
                         timeout_ms,
                         duration_fallback,
                     } => {
-                        progress(i + 1, self.steps.len(), "Выбор файла по точному имени");
+                        progress(i + 1, route.steps.len(), "Выбор файла по точному имени");
                         let name = media.ok_or("Нужен отправленный файл")?;
                         let selectors: [Selector; 2] = serde_json::from_value(serde_json::json!([
                             {"package":package,"text":name},
@@ -1142,7 +1241,7 @@ impl Scenario {
                             if *duration_fallback {
                                 progress(
                                     i + 1,
-                                    self.steps.len(),
+                                    route.steps.len(),
                                     "Сверка длительности первого видео",
                                 );
                                 send("select_recent_tiktok_video")?;
@@ -1168,7 +1267,7 @@ impl Scenario {
                             }
                             return Ok(());
                         };
-                        progress(i + 1, self.steps.len(), "Настройка аудитории YouTube");
+                        progress(i + 1, route.steps.len(), "Настройка аудитории YouTube");
                         let field = find(open, 8000, &stop, &pause, &mut send)?
                             .ok_or("Настройка аудитории не найдена")?;
                         stop()?;
@@ -1221,10 +1320,11 @@ impl Scenario {
                         confirm_targets,
                         timeout_ms,
                     } => {
-                        progress(i + 1, self.steps.len(), "Отправка и ожидание подтверждения");
+                        progress(i + 1, route.steps.len(), "Отправка и ожидание подтверждения");
                         // A success marker from an earlier post must never confirm this job.
                         for selector in confirmations.iter().chain(confirm_gate) {
                             if exists(selector, &mut send)? {
+                                halted.set(true);
                                 return Err(
                                     "На экране уже есть подтверждение другой публикации".into()
                                 );
@@ -1234,6 +1334,7 @@ impl Scenario {
                             find(targets, (*timeout_ms).min(25_000), &stop, &pause, &mut send)?
                                 .ok_or("Кнопка публикации не найдена")?;
                         stop()?;
+                        pressed.set(true);
                         send(&format!("click {}", serde_json::to_string(target)?))?;
                         let mut outcomes = confirmations.clone();
                         outcomes.extend_from_slice(confirm_gate);
@@ -1263,8 +1364,9 @@ impl Scenario {
                         confirmation,
                         timeout_ms,
                     } => {
-                        progress(i + 1, self.steps.len(), "Публикация с проверкой результата");
+                        progress(i + 1, route.steps.len(), "Публикация с проверкой результата");
                         if exists(confirmation, &mut send)? {
+                            halted.set(true);
                             return Err(
                                 "Экран подтверждения уже открыт. Действие остановлено".into()
                             );
@@ -1279,6 +1381,7 @@ impl Scenario {
                         )?
                         .ok_or("Кнопка публикации не найдена")?;
                         stop()?;
+                        pressed.set(true);
                         send(&format!("click {}", serde_json::to_string(target)?))?;
                         find(
                             std::slice::from_ref(confirmation),
@@ -1312,7 +1415,7 @@ impl Scenario {
                         timeout_ms,
                     } => {
                         if !unless.is_empty() {
-                            progress(i + 1, self.steps.len(), "Ожидание смены экрана");
+                            progress(i + 1, route.steps.len(), "Ожидание смены экрана");
                             let deadline = Instant::now() + Duration::from_millis(*timeout_ms);
                             loop {
                                 stop()?;
@@ -1343,7 +1446,7 @@ impl Scenario {
                     Step::Text { value } => format!("text {value}"),
                     Step::Caption => format!("text {caption}"),
                     Step::Wait { ms } => {
-                        progress(i + 1, self.steps.len(), "Пауза");
+                        progress(i + 1, route.steps.len(), "Пауза");
                         return pause(Duration::from_millis(*ms));
                     }
                     Step::Wake => "wake".into(),
@@ -1353,40 +1456,52 @@ impl Scenario {
                 };
                 progress(
                     i + 1,
-                    self.steps.len(),
+                    route.steps.len(),
                     cmd.split_once(' ').map_or(cmd.as_str(), |(op, _)| op),
                 );
                 send(&cmd)?;
                 Ok(())
                 })();
-                match attempt {
+match attempt {
                     Ok(()) => break Ok(()),
                     Err(error) => {
-                        let goal = recovery_goal(step);
+                        let recovery = recovery_goal(&step, handed_off, media);
                         let error_text = error.to_string();
+                        // После нажатия финальной кнопки и при неясном состоянии
+                        // экрана обход не выполняется: нажатие не повторяется.
+                        let safe = !pressed.get() && !halted.get();
+                        let recoverable = safe && recovery.is_some() && rounds < RECOVERY_ROUNDS;
                         let failure = Failure {
                             step: i + 1,
-                            operation: step_operation(step),
+                            operation: step_operation(&step),
                             error: &error_text,
-                            route: self,
-                            goal: goal.as_ref(),
+                            route: &route,
+                            goal: recovery.as_ref().map(|(goal, _, _)| goal),
+                            mode: recovery
+                                .as_ref()
+                                .map_or(crate::escape::Mode::Clear, |(_, mode, _)| *mode),
+                            target: recovery
+                                .as_ref()
+                                .map_or("", |(_, _, target)| target.as_str()),
                             blocked: &blocked,
                         };
-                        if !side_effect && !noted && crate::escape::editable(step) {
+                        // Улики сбоя нужны при любой остановке до нажатия
+                        // финальной кнопки, даже если обойти экран нельзя.
+                        if !noted && safe {
                             noted = true;
                             on_failure(&failure);
                         }
-                        let recoverable = !side_effect && !retried && goal.is_some();
                         if !recoverable {
                             break Err(error);
                         }
-                        retried = true;
+                        rounds += 1;
                         progress(
                             i + 1,
-                            self.steps.len(),
-                            "Неожиданный экран • выход по подсказке модели",
+                            route.steps.len(),
+                            "Неожиданный экран • обход по подсказке модели",
                         );
-                        match recover(&failure) {
+                        let outcome = recover(&failure);
+                        match outcome {
                             Ok(Recovery::Escaped) => continue,
                             Ok(Recovery::Unrecovered) => break Err(error),
                             Ok(Recovery::Repaired(fixed)) => {
@@ -1404,39 +1519,20 @@ impl Scenario {
                                 if boundary == i {
                                     break Err(error);
                                 }
-                                let mut run_section = |start: usize,
-                                                       end: usize,
-                                                       publish: bool,
-                                                       progress: &mut dyn FnMut(usize, usize, &str)| {
-                                    let sub = Scenario {
-                                        name: fixed.name.clone(),
-                                        steps: fixed.steps[start..end].to_vec(),
-                                    };
-                                    let mut sub_progress =
-                                        |index: usize, _total: usize, operation: &str| {
-                                            progress(start + index, total, operation)
-                                        };
-                                    // Стираем типы обратных вызовов при входе в подмаршрут.
-                                    let inner_cancelled: &dyn Fn() -> bool = &cancelled;
-                                    let inner_progress: &mut dyn FnMut(usize, usize, &str) =
-                                        &mut sub_progress;
-                                    let inner_send: &mut dyn FnMut(
-                                        &str,
-                                    ) -> Result<String, ScenarioError> = &mut send;
-                                    let inner_cover: &mut dyn FnMut(
-                                        &crate::cover::Flow,
-                                    ) -> Result<(), ScenarioError> = &mut cover;
-                                    sub.run_with_cover(
-                                        caption,
-                                        media,
-                                        publish,
-                                        inner_cancelled,
-                                        inner_progress,
-                                        inner_send,
-                                        inner_cover,
-                                    )
+let sub = Scenario {
+                                    name: fixed.name.clone(),
+                                    steps: fixed.steps[i..boundary].to_vec(),
                                 };
-                                if let Err(trial) = run_section(i, boundary, false, &mut progress) {
+                                let trial = sub.run_with_cover(
+                                    caption,
+                                    media,
+                                    false,
+                                    cancelled,
+                                    |index, _total, operation| progress(i + index, total, operation),
+                                    &mut send,
+                                    &mut cover,
+                                );
+                                if let Err(trial) = trial {
                                     progress(i + 1, total, &format!(
                                         "Пробный прогон исправленного маршрута не удался · {trial}"
                                     ));
@@ -1450,12 +1546,13 @@ impl Scenario {
                                 if boundary == total {
                                     return Ok((total, false));
                                 }
-                                let (remaining, stopped) =
-                                    run_section(boundary, total, allow_publish, &mut progress)?;
-                                return Ok((boundary + remaining, stopped));
+                                route = fixed;
+                                blocked = route.blocked_targets();
+                                i = boundary;
+                                continue 'steps;
                             }
-                            Err(detail) => {
-                                break Err(format!("{error} · выход не выполнен: {detail}").into())
+Err(detail) => {
+                                break Err(format!("{error} · обход не выполнен: {detail}").into())
                             }
                         }
                     }
@@ -1464,11 +1561,15 @@ impl Scenario {
             if let Err(e) = result {
                 return Err(format!("Шаг {}: {e}", i + 1).into());
             }
-            if has_side_effect(step) {
-                side_effect = true;
+            if dry.is_some() {
+                return Ok((i, true));
             }
+            if hands_off_media(&step) {
+                handed_off = true;
+            }
+            i += 1;
         }
-        Ok((self.steps.len(), false))
+        Ok((route.steps.len(), false))
     }
 }
 
@@ -1579,14 +1680,15 @@ mod tests {
         assert_eq!(result, (1, false));
     }
 
-    #[test]
-    fn recovery_is_not_attempted_after_a_side_effect() {
+#[test]
+    fn recovery_is_attempted_after_the_media_is_handed_off() {
         let recipe: Scenario = serde_json::from_str(
             r#"{"name":"Тест","steps":[{"op":"text","value":"описание"},{"op":"wait_for","selector":{"package":"io.phonehub.usb","text":"Готово"},"timeout_ms":100}]}"#,
         )
         .unwrap();
         let attempts = std::cell::Cell::new(0);
         let evidence = std::cell::Cell::new(0);
+        let modes = std::cell::RefCell::new(Vec::new());
         let error = recipe
             .run_with_recovery(
                 "",
@@ -1601,8 +1703,9 @@ mod tests {
                     Ok("OK".into())
                 },
                 |_| Ok(()),
-                &mut |_: &Failure<'_>| {
+                &mut |failure: &Failure<'_>| {
                     attempts.set(attempts.get() + 1);
+                    modes.borrow_mut().push(failure.mode);
                     Ok(Recovery::Escaped)
                 },
                 &mut |_: &Failure<'_>| {
@@ -1612,9 +1715,111 @@ mod tests {
             )
             .unwrap_err()
             .to_string();
-        assert_eq!(attempts.get(), 0);
-        assert_eq!(evidence.get(), 0);
+        assert_eq!(attempts.get(), RECOVERY_ROUNDS);
+        assert_eq!(evidence.get(), 1);
+        assert!(modes
+            .borrow()
+            .iter()
+            .all(|mode| *mode == crate::escape::Mode::Clear));
         assert!(error.contains("Шаг 2"));
+    }
+
+    #[test]
+    fn recovery_runs_several_rounds_on_one_step() {
+        let recipe: Scenario = serde_json::from_str(
+            r#"{"name":"Тест","steps":[{"op":"wait_for","selector":{"package":"io.phonehub.usb","text":"Готово"},"timeout_ms":100}]}"#,
+        )
+        .unwrap();
+        let recoveries = std::cell::Cell::new(0);
+        let result = recipe
+            .run_with_recovery(
+                "",
+                None,
+                true,
+                || false,
+                |_, _, _| {},
+                |cmd| {
+                    assert!(cmd.starts_with("exists "));
+                    Ok(if recoveries.get() >= 2 { "yes" } else { "no" }.into())
+                },
+                |_| Ok(()),
+                &mut |_: &Failure<'_>| {
+                    recoveries.set(recoveries.get() + 1);
+                    Ok(Recovery::Escaped)
+                },
+                &mut |_: &Failure<'_>| {},
+                &mut |_: &Scenario| panic!("ревизия не сохраняется"),
+            )
+            .unwrap();
+        assert_eq!(recoveries.get(), 2);
+        assert_eq!(result, (1, false));
+    }
+
+    #[test]
+    fn the_final_button_is_never_repeated_or_recovered() {
+        let recipe: Scenario = serde_json::from_str(
+            r#"{"name":"Тест","steps":[{"op":"publish","target":{"package":"io.phonehub.usb","text":"Submit"},"confirmation":{"package":"io.phonehub.usb","text":"Confirmed"},"timeout_ms":100}]}"#,
+        )
+        .unwrap();
+        let clicks = std::cell::Cell::new(0);
+        let error = recipe
+            .run_with_recovery(
+                "",
+                None,
+                true,
+                || false,
+                |_, _, _| {},
+                |cmd| {
+                    if cmd.starts_with("click ") {
+                        clicks.set(clicks.get() + 1);
+                        return Ok("OK".into());
+                    }
+                    Ok(if cmd.contains("Submit") { "yes" } else { "no" }.into())
+                },
+                |_| Ok(()),
+                &mut |_: &Failure<'_>| panic!("после нажатия финальной кнопки обхода нет"),
+                &mut |_: &Failure<'_>| panic!("после нажатия финальной кнопки улики не нужны"),
+                &mut |_: &Scenario| panic!("ревизия не сохраняется"),
+            )
+            .unwrap_err()
+            .to_string();
+        assert_eq!(clicks.get(), 1);
+        assert!(error.contains("не подтверждён"));
+    }
+
+    #[test]
+    fn dry_run_recovers_before_the_publish_button() {
+        let recipe: Scenario = serde_json::from_str(
+            r#"{"name":"Тест","steps":[{"op":"publish","target":{"package":"io.phonehub.usb","text":"Submit"},"confirmation":{"package":"io.phonehub.usb","text":"Confirmed"},"timeout_ms":100}]}"#,
+        )
+        .unwrap();
+        let recovered = std::cell::Cell::new(false);
+        let attempts = std::cell::Cell::new(0);
+        let result = recipe
+            .run_with_recovery(
+                "",
+                None,
+                false,
+                || false,
+                |_, _, _| {},
+                |cmd| {
+                    assert!(cmd.starts_with("exists "), "пробный прогон не нажимает");
+                    Ok(if recovered.get() { "yes" } else { "no" }.into())
+                },
+                |_| Ok(()),
+                &mut |failure: &Failure<'_>| {
+                    attempts.set(attempts.get() + 1);
+                    assert_eq!(failure.mode, crate::escape::Mode::Clear);
+                    assert_eq!(failure.blocked.len(), 2);
+                    recovered.set(true);
+                    Ok(Recovery::Escaped)
+                },
+                &mut |_: &Failure<'_>| {},
+                &mut |_: &Scenario| panic!("ревизия не сохраняется"),
+            )
+            .unwrap();
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(result, (0, true));
     }
 
     #[test]
