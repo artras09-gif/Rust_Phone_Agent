@@ -1,6 +1,7 @@
 package io.phonehub.usb
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Base64
 import com.neovisionaries.ws.client.WebSocket
 import com.neovisionaries.ws.client.WebSocketAdapter
@@ -16,6 +17,8 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.ThreadLocalRandom
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManagerFactory
 import kotlin.concurrent.thread
@@ -23,7 +26,6 @@ import kotlin.concurrent.thread
 internal class NetworkSession(private val service: TransportService) {
     companion object {
         private fun preferences(context: Context) = context.getSharedPreferences("phonehub_network", Context.MODE_PRIVATE)
-        fun hasPairing(context: Context): Boolean = preferences(context).contains("pair")
     }
 
     private val preferences = preferences(service)
@@ -52,8 +54,19 @@ internal class NetworkSession(private val service: TransportService) {
     }
 
     @Synchronized
-    fun retrySoon() {
-        worker?.retrySoon()
+    fun routeChanged() {
+        worker?.routeChanged()
+    }
+
+    @Synchronized
+    fun supervise(now: Long) {
+        val connection = worker
+        if (connection == null || connection.needsRestart()) {
+            worker = null
+            begin()
+        } else {
+            connection.recoverStale(now)
+        }
     }
 
     @Synchronized
@@ -95,30 +108,44 @@ internal class NetworkSession(private val service: TransportService) {
 
     private inner class Connection(private val pairingData: String) {
         @Volatile private var running = true
-        @Volatile private var active: WebSocket? = null
+        @Volatile private var active: WebSocketPackets? = null
+        @Volatile private var invalidPairing = false
         private var authenticated = false
-        private lateinit var loop: Thread
+        private val generation = AtomicInteger()
         private val retry = Semaphore(0)
+        private val loop = thread(name = "PhoneHub WebSocket", start = false) { reconnect() }
 
         fun start() {
-            loop = thread(name = "PhoneHub WebSocket", start = false) { reconnect() }
             loop.start()
         }
 
         fun stop() {
             running = false
-            active?.closeTransport()
+            active?.close()
             loop.interrupt()
         }
 
-        fun retrySoon() {
+        fun needsRestart(): Boolean = !invalidPairing && !loop.isAlive
+
+        fun routeChanged() {
+            generation.incrementAndGet()
+            active?.close()
             if (retry.availablePermits() == 0) retry.release()
+        }
+
+        fun recoverStale(now: Long) {
+            val channel = active ?: return
+            if (channel.heartbeat.isStale(now) && channel.close()) {
+                report(this, "ПК не отвечает по сети. Восстанавливаю соединение.")
+                if (retry.availablePermits() == 0) retry.release()
+            }
         }
 
         private fun reconnect() {
             val pair = try {
                 Pairing(pairingData)
             } catch (_: Exception) {
+                invalidPairing = true
                 report(this, "Сетевая привязка повреждена. Подключите телефон по USB.")
                 return
             }
@@ -147,7 +174,7 @@ internal class NetworkSession(private val service: TransportService) {
         }
 
         private fun connected(pair: Pairing) {
-            val channel = WebSocketPackets()
+            val route = generation.get()
             val socket = WebSocketFactory()
                 .setSSLContext(pair.tls)
                 .setVerifyHostname(true)
@@ -155,12 +182,13 @@ internal class NetworkSession(private val service: TransportService) {
                 .setSocketTimeout(30000)
                 .createSocket(pair.address)
                 .setFrameQueueSize(16)
-                .addListener(channel)
-            channel.socket = socket
-            active = socket
+            val channel = WebSocketPackets(socket)
+            socket.addListener(channel)
+            active = channel
             try {
-                check(running)
+                check(running && route == generation.get() && !channel.closed)
                 socket.connect()
+                check(running && route == generation.get() && !channel.closed)
                 val hello = JSONObject().put("identity", service.identity()).put("token", pair.token)
                 socket.sendText(hello.toString())
                 check(channel.awaitPairing() && running)
@@ -168,38 +196,57 @@ internal class NetworkSession(private val service: TransportService) {
                 report(this, "Сеть на связи")
                 Session(service, channel, { !running || channel.closed }).run()
             } finally {
-                channel.closed = true
+                channel.end()
                 socket.closeTransport()
                 active = null
             }
         }
     }
 
-    private class WebSocketPackets : WebSocketAdapter(), Packets {
-        @Volatile var closed = false
+    private class WebSocketPackets(private val socket: WebSocket) : WebSocketAdapter(), Packets {
+        private val ended = AtomicBoolean(false)
+        val closed: Boolean get() = ended.get()
+        val heartbeat = NetworkHeartbeat()
         private val auth = ArrayBlockingQueue<Boolean>(1)
         private val packets = ArrayBlockingQueue<ByteArray>(8)
-        lateinit var socket: WebSocket
+
+        fun end(): Boolean {
+            if (!ended.compareAndSet(false, true)) return false
+            auth.offer(false)
+            return true
+        }
+
+        fun close(): Boolean {
+            if (!end()) return false
+            socket.closeTransport()
+            return true
+        }
 
         override fun onTextMessage(websocket: WebSocket, text: String) {
-            if (!auth.offer(text == "PhoneHub/1")) closed = true
+            if (text == "PhoneHub/1") heartbeat.received(SystemClock.elapsedRealtime())
+            if (!auth.offer(text == "PhoneHub/1")) close()
         }
 
         override fun onBinaryMessage(websocket: WebSocket, binary: ByteArray) {
-            if (binary.size !in 3..16384 || !packets.offer(binary)) {
-                closed = true
-                websocket.closeTransport()
-            }
+            if (closed) return
+            if (binary.size !in 3..16384 || !packets.offer(binary)) close()
+            else heartbeat.received(SystemClock.elapsedRealtime())
+        }
+
+        override fun onPingFrame(websocket: WebSocket, frame: WebSocketFrame) {
+            heartbeat.received(SystemClock.elapsedRealtime())
+        }
+
+        override fun onPongFrame(websocket: WebSocket, frame: WebSocketFrame) {
+            heartbeat.received(SystemClock.elapsedRealtime())
         }
 
         override fun onDisconnected(websocket: WebSocket, server: WebSocketFrame?, client: WebSocketFrame?, byServer: Boolean) {
-            closed = true
-            auth.offer(false)
+            end()
         }
 
         override fun onError(websocket: WebSocket, cause: WebSocketException) {
-            closed = true
-            auth.offer(false)
+            end()
         }
 
         fun awaitPairing(): Boolean = auth.poll(6, TimeUnit.SECONDS) == true && !closed
@@ -222,5 +269,5 @@ internal class NetworkSession(private val service: TransportService) {
 
 private fun WebSocket.closeTransport() {
     runCatching { connectedSocket.close() }
-    disconnect()
+    runCatching { disconnect() }
 }

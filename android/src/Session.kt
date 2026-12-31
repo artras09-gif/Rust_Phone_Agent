@@ -44,6 +44,7 @@ internal class Session(
     private val ui: ScreenUi get() = ScreenUi(control)
     private var pending:Uri?=null
     private var sink:OutputStream?=null
+    private fun stopped(): Boolean = !service.accepting || cancelled()
     private fun send(tag:Char,data:ByteArray,count:Int=data.size) {
         require(count<=16000)
         // Odd transfer size forces a USB short packet even for aligned payloads.
@@ -193,9 +194,9 @@ internal class Session(
         val buf=ByteArray(16384)
         try {
             while(true) {
-                if (cancelled()) return
+                if (stopped()) return
                 val n=channel.read(buf)
-                if (cancelled()) return
+                if (stopped()) return
                 if(n<0) return
                 require(n>=3)
                 val size=(buf[1].toInt() and 255)*256+(buf[2].toInt() and 255)
@@ -214,7 +215,7 @@ internal class Session(
                     }
                 }
                 synchronized(service.commandLock) {
-                    if (cancelled()) return
+                    if (stopped()) return
                     try {
                         if (command != null) {
                             execute(command)
@@ -225,7 +226,7 @@ internal class Session(
                         }
                     } catch(e:Exception) {
                         cleanup()
-                        if (cancelled()) return
+                        if (stopped()) return
                         send('E',e.toString().take(500).toByteArray())
                     }
                 }

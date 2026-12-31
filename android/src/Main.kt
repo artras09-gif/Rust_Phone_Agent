@@ -19,19 +19,30 @@ import kotlin.concurrent.thread
 class Main : Activity() {
     private lateinit var connectionStatus: TextView
     private lateinit var setup: Button
+    private lateinit var connectionButton: Button
+    private val authorization by lazy { TransportAuthorization(this) }
     private var requestUsbOnResume = false
     private val refreshStatus = object : Runnable {
         override fun run() {
             val service = TransportService.active
             val state = Control.state(this@Main)
+            val recovery = authorization.state()
             setup.visibility = if (state == Control.State.READY) View.GONE else View.VISIBLE
-            if (requestUsbOnResume && service?.requestUsbFromForeground() == true) {
+            connectionButton.visibility = if (recovery == RecoveryState.PERMISSION_REQUIRED) View.GONE else View.VISIBLE
+            connectionButton.text = if (recovery == RecoveryState.ENABLED) "Остановить связь" else "Возобновить связь"
+            if (recovery == RecoveryState.ENABLED && service == null) TransportService.ensureStarted(this@Main)
+            if (recovery == RecoveryState.ENABLED && requestUsbOnResume && service?.requestUsbFromForeground() == true) {
                 requestUsbOnResume = false
             }
             connectionStatus.text = listOfNotNull(
-                service?.connectionStatus(),
+                when (recovery) {
+                    RecoveryState.PAUSED -> "Связь с ПК остановлена."
+                    RecoveryState.STOPPED_BY_ANDROID -> "Android сообщил об остановке PhoneHub."
+                    RecoveryState.PERMISSION_REQUIRED -> null
+                    RecoveryState.ENABLED -> service?.connectionStatus()
+                        ?: TransportService.startupMessage ?: "Запускаю связь с ПК…"
+                },
                 state.message,
-                if (service == null && state == Control.State.READY) "Служба связи пока не запущена." else null,
             ).joinToString("\n")
             connectionStatus.postDelayed(this, 2000)
         }
@@ -57,12 +68,26 @@ class Main : Activity() {
             setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
         }
         box.addView(setup)
+        connectionButton = Button(this).apply {
+            setOnClickListener {
+                connectionStatus.removeCallbacks(refreshStatus)
+                if (authorization.state() == RecoveryState.ENABLED) {
+                    TransportService.pause(this@Main)
+                } else if (authorization.resume()) {
+                    requestUsbOnResume = true
+                    TransportService.ensureStarted(this@Main)
+                } else {
+                    Toast.makeText(this@Main, "Не удалось сохранить настройку связи", Toast.LENGTH_SHORT).show()
+                }
+                refreshStatus.run()
+            }
+        }
+        box.addView(connectionButton)
         setContentView(box)
     }
 
     override fun onResume() {
         super.onResume()
-        TransportService.ensureStarted(this)
         requestUsbOnResume = true
         refreshStatus.run()
     }
@@ -97,19 +122,25 @@ class Control : AccessibilityService() {
             private set
 
         internal fun state(context: Context): State {
-            if (active != null) return State.READY
+            return when (configured(context)) {
+                true -> if (active != null) State.READY else State.WAITING
+                false -> State.DISABLED
+                null -> State.UNKNOWN
+            }
+        }
+
+        internal fun configured(context: Context): Boolean? {
             val component = ComponentName(context, Control::class.java)
             return try {
+                if (Settings.Secure.getInt(context.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0) != 1) {
+                    return false
+                }
                 val enabled = Settings.Secure.getString(
                     context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
                 )
-                if (enabled?.split(':')?.any { ComponentName.unflattenFromString(it) == component } == true) {
-                    State.WAITING
-                } else {
-                    State.DISABLED
-                }
+                enabled?.split(':')?.any { ComponentName.unflattenFromString(it) == component } == true
             } catch (_: RuntimeException) {
-                State.UNKNOWN
+                null
             }
         }
     }

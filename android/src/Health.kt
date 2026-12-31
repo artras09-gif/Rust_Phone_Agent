@@ -29,6 +29,7 @@ object Health {
             .put("sdk",Build.VERSION.SDK_INT)
             .put("uptime_seconds",SystemClock.elapsedRealtime()/1000)
             .put("control_state", Control.state(context).wire)
+            .put("transport_recovery", TransportAuthorization(context).state().name.lowercase())
             .put("android_last_exit_reason", lastExit?.reason ?: JSONObject.NULL)
             .put("android_last_exit_at_ms", lastExit?.timestamp ?: JSONObject.NULL)
             .put("charge_pct",percent)

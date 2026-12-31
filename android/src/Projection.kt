@@ -36,7 +36,7 @@ class ProjectionRequest : Activity() {
     @Deprecated("Retained for the platform capture consent activity")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 1 && resultCode == RESULT_OK && data != null) {
+        if (requestCode == 1 && resultCode == RESULT_OK && data != null && TransportService.active?.accepting == true) {
             startForegroundService(Intent(this, ProjectionCapture::class.java)
                 .putExtra("record", recording)
                 .putExtra("consent", data))
