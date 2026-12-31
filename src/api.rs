@@ -1030,6 +1030,38 @@ impl VisionClient {
         )
     }
 
+    /// Запрос с кадром экрана: модель видит снимок и выбирает шаг из списка.
+    /// Если модель не принимает изображения или запрос со снимком не прошёл,
+    /// запрос повторяется без снимка.
+    pub fn suggest_with_image(
+        &self,
+        instructions: &str,
+        question: &str,
+        jpeg: &[u8],
+    ) -> Result<String, String> {
+        if self.verify_vision_model().is_err() {
+            return self.suggest(instructions, question);
+        }
+        let with_image = image_url(jpeg).and_then(|url| {
+            self.complete(
+                serde_json::json!([
+                    {"role":"system","content":instructions},
+                    {"role":"user","content":[
+                        {"type":"text","text":question},
+                        {"type":"image_url","image_url":{"url":url}}
+                    ]}
+                ]),
+                true,
+            )
+        });
+        match with_image {
+            Ok(answer) => Ok(answer),
+            Err(image_error) => self
+                .suggest(instructions, question)
+                .map_err(|text_error| format!("{image_error} • без снимка: {text_error}")),
+        }
+    }
+
     pub fn for_frames(base: &str, model: &str, token: &str) -> Result<Self, String> {
         let client = Self::new(base, model, token)?;
         client.verify_vision_model()?;
