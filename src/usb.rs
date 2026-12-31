@@ -920,8 +920,60 @@ impl Link {
         if cancelled() {
             return Ok(false);
         }
-        crate::content::Store::profile()?.enqueue(phone, config.platform, caption, &jpeg)?;
+crate::content::Store::profile()?.enqueue(phone, config.platform, caption, &jpeg)?;
         Ok(true)
+    }
+
+    /// Вернуть ленту, когда экран не распознан или закрыт помехой: модель
+    /// видит снимок и может закрыть только то, что мешает.
+    fn rescue_feed(
+        &self,
+        config: &crate::feed::Config,
+        vision: &crate::api::VisionSlot,
+        tx: &Sender<Event>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<bool> {
+        let Some(client) = vision
+            .read()
+            .ok()
+            .and_then(|value| value.clone())
+            .filter(|client| client.active())
+        else {
+            return Ok(false);
+        };
+        let platform = config.platform;
+        let tree = self.read_tree_command("tree")?;
+        let nodes: Vec<crate::escape::Node> = serde_json::from_str(&tree).unwrap_or_default();
+        let blocked = crate::feed::blocked_selectors(platform, &nodes);
+        let mut send = |command: &str| self.read_tree_command(command);
+        let mut shot = || -> Result<Vec<u8>> {
+            let mut jpeg = Vec::new();
+            self.request("shot", &mut jpeg)?;
+            Ok(jpeg)
+        };
+        let mut ask = |instructions: &str, question: &str, image: Option<&[u8]>| match image {
+            Some(jpeg) => client.suggest_with_image(instructions, question, jpeg),
+            None => client.suggest(instructions, question),
+        };
+        let plan = crate::escape::Guide {
+            mode: crate::escape::Mode::Dismiss,
+            package: platform.package(),
+            target: "лента роликов: вкладка ленты выбрана, ролик на весь экран",
+            blocked: &blocked,
+            visible: &|nodes: &[crate::escape::Node]| crate::feed::feed_visible(platform, nodes),
+        };
+        let outcome = crate::escape::guide(
+            &plan,
+            &mut send,
+            &mut shot,
+            &mut ask,
+            cancelled,
+            |line| {
+                let _ = tx.send(Event::Progress(line.to_owned()));
+            },
+        )?;
+        let _ = tx.send(Event::Progress(format!("Лента • {}", outcome.reason)));
+        Ok(outcome.escaped)
     }
 
     fn attempt_job(
@@ -1087,7 +1139,7 @@ impl Link {
             let seed = profile
                 .as_ref()
                 .map(|profile| profile.session_seed(task.at, job_id as u64));
-            let report = crate::feed::run_with_seed(
+            let report = crate::feed::run_with_seed_and_rescue(
                 &tuned,
                 seed,
                 &cancelled,
@@ -1105,6 +1157,7 @@ impl Link {
                 capabilities.feed_guard,
                 |config, caption| self.review_feed_frame(config, caption, vision, &cancelled),
                 |config, caption| self.record_feed_frame(config, &task.phone, caption, &cancelled),
+                |config| self.rescue_feed(config, vision, tx, &cancelled),
             );
             let outcome = report.outcome.clone();
             let success = outcome == "Завершено";
@@ -1175,6 +1228,9 @@ impl Link {
             let media_handed_off = Cell::new(false);
             let obstacle = Cell::new(None);
             let current_step = Cell::new(0);
+            let final_pressed = Cell::new(false);
+            let final_targets = scenario.blocked_targets();
+            let latest_route = std::cell::RefCell::new(None::<crate::scenario::Scenario>);
             let blocked = if check_plan.is_some() || cover_asset.is_some() {
                 match scenario.steps.last() {
                     Some(Step::Publish { target, .. }) => vec![target],
@@ -1241,9 +1297,6 @@ impl Link {
             };
             let mut recover = |failure: &crate::scenario::Failure<'_>|
              -> std::result::Result<crate::scenario::Recovery, Box<dyn std::error::Error>> {
-                if backup.is_some() || obstacle.get().is_some() {
-                    return Ok(crate::scenario::Recovery::Unrecovered);
-                }
                 let Some(goal) = failure.goal else {
                     return Ok(crate::scenario::Recovery::Unrecovered);
                 };
@@ -1256,12 +1309,27 @@ impl Link {
                     return Ok(crate::scenario::Recovery::Unrecovered);
                 };
                 let mut send = |command: &str| guarded(command);
+                let mut shot = || -> Result<Vec<u8>> {
+                    let mut jpeg = Vec::new();
+                    self.request("shot", &mut jpeg)?;
+                    Ok(jpeg)
+                };
                 let mut ask =
-                    |question: &str| client.suggest(crate::escape::INSTRUCTIONS, question);
-                let outcome = crate::escape::run(
-                    goal,
-                    failure.blocked,
+                    |instructions: &str, question: &str, image: Option<&[u8]>| match image {
+                        Some(jpeg) => client.suggest_with_image(instructions, question, jpeg),
+                        None => client.suggest(instructions, question),
+                    };
+                let plan = crate::escape::Guide {
+                    mode: failure.mode,
+                    package: &goal.package,
+                    target: failure.target,
+                    blocked: failure.blocked,
+                    visible: &|nodes: &[crate::escape::Node]| crate::escape::visible(nodes, goal),
+                };
+                let outcome = crate::escape::guide(
+                    &plan,
                     &mut send,
+                    &mut shot,
                     &mut ask,
                     &cancelled,
                     |line| {
@@ -1272,10 +1340,15 @@ impl Link {
                     return Ok(crate::scenario::Recovery::Escaped);
                 }
                 let _ = tx.send(Event::Progress(format!(
-                    "Выход не выполнен · {}",
+                    "Обход не выполнен · {}",
                     outcome.reason
                 )));
-                if check_plan.is_some() || task.publication.is_none() {
+                if !failure
+                    .route
+                    .steps
+                    .get(failure.step - 1)
+                    .is_some_and(crate::escape::editable)
+                {
                     return Ok(crate::scenario::Recovery::Unrecovered);
                 }
                 let tree = guarded("tree")?;
@@ -1309,6 +1382,10 @@ impl Link {
             };
             let mut commit = |fixed: &crate::scenario::Scenario|
              -> std::result::Result<String, Box<dyn std::error::Error>> {
+                latest_route.replace(Some(fixed.clone()));
+                if check_plan.is_some() {
+                    return Ok("на время проверки".to_owned());
+                }
                 let platform = task
                     .publication
                     .as_ref()
@@ -1366,17 +1443,55 @@ impl Link {
                 };
                 let _ = self.command("lock");
             };
-            let result = scenario.run_with_recovery(
-                &task.caption,
-                file.as_deref(),
-                live,
-                &cancelled,
-                |index, total, operation| {
-                    current_step.set(index.saturating_sub(1));
-                    let _ = tx.send(Event::Progress(format!("{index}/{total} • {operation}")));
-                },
-                |cmd| {
-                    if may_try_backup {
+let mut cover_run = |flow: &crate::cover::Flow| -> Result<()> {
+                if let Some(asset) = cover_asset {
+                    let _ = tx.send(Event::Progress("Обложка • проверяю изображение".into()));
+                    let message = match asset.prepare() {
+                        Ok(image) => match self.upload_cover(&image, &cancelled) {
+                            Ok(name) => {
+                                uploaded_cover = Some(name);
+                                crate::cover::apply(self, flow, &image, &blocked, &cancelled)?
+                            }
+                            Err(error)
+                                if crate::cover::caption_ready(self, flow, &cancelled)? =>
+                            {
+                                format!("Без обложки · {error}")
+                            }
+                            Err(error) => return Err(error),
+                        },
+                        Err(error) => format!("Без обложки · {error}"),
+                    };
+                    let _ = tx.send(Event::Progress(message.clone()));
+                    cover_result = Some(message);
+                }
+                Ok(())
+            };
+            let mut file = file;
+            let mut attempt = 0;
+            let (count, stopped_before_publish) = loop {
+                attempt += 1;
+                let current: crate::scenario::Scenario = latest_route
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| scenario.clone());
+                let result = current.run_with_recovery(
+                    &task.caption,
+                    file.as_deref(),
+                    live,
+                    &cancelled,
+                    |index, total, operation| {
+                        current_step.set(index.saturating_sub(1));
+                        let _ = tx.send(Event::Progress(format!("{index}/{total} • {operation}")));
+                    },
+                    |cmd| {
+                        if let Some(payload) = cmd.strip_prefix("click ") {
+                            if serde_json::from_str::<crate::scenario::Selector>(payload)
+                                .is_ok_and(|selector| final_targets.contains(&selector))
+                            {
+                                final_pressed.set(true);
+                            }
+                        }
+                        if may_try_backup {
                         if cmd == "select_recent_tiktok_video" {
                             let Some(selector) = tiktok_first_video(&send("tree")?, crate::posting::CHECK_SECONDS)? else {
                                 if !media_handed_off.get() {
@@ -1406,48 +1521,56 @@ impl Link {
                         send(cmd)
                     }
                 },
-                |flow| {
-                    if let Some(asset) = cover_asset {
-                        let _ = tx.send(Event::Progress("Обложка • проверяю изображение".into()));
-                        let message = match asset.prepare() {
-                            Ok(image) => match self.upload_cover(&image, &cancelled) {
-                                Ok(name) => {
-                                    uploaded_cover = Some(name);
-                                    crate::cover::apply(self, flow, &image, &blocked, &cancelled)?
-                                }
-                                Err(error)
-                                    if crate::cover::caption_ready(self, flow, &cancelled)? =>
-                                {
-                                    format!("Без обложки · {error}")
-                                }
-                                Err(error) => return Err(error),
-                            },
-                            Err(error) => format!("Без обложки · {error}"),
-                        };
-                        let _ = tx.send(Event::Progress(message.clone()));
-                        cover_result = Some(message);
+                &mut cover_run,
+                    &mut recover,
+                    &mut evidence,
+                    &mut commit,
+                );
+                match result {
+                    Ok(result) => break result,
+                    Err(original) => {
+                        let eligible = check_plan.zip(obstacle.get()).zip(file.as_deref());
+                        if let Some(((plan, obstacle), file)) = eligible
+                            .filter(|_| may_try_backup && !media_handed_off.get() && !cancelled())
+                        {
+                            let chosen = self.select_check_backup(plan.platform, scenario, obstacle, tx, vision, cancelled)
+                                .map_err(|error| format!("{original} · запасной маршрут: {error}"))?;
+                            let Some((reference, selected)) = chosen else { return Err(original); };
+                            let result = self.run_job_route(request, tx, vision, cancelled, Some((&selected, file)))
+                                .map_err(|error| format!("{original} · запасной маршрут {reference}: {error}"))?;
+                            return Ok(format!("DeepSeek • запасной маршрут {reference} • {result}"));
+                        }
+                        if final_pressed.get() || cancelled() || attempt >= ROUTE_ATTEMPTS {
+                            return Err(original);
+                        }
+                        let _ = tx.send(Event::Progress(format!("Маршрут не пройден · {original}")));
+                        let _ = tx.send(Event::Progress(format!(
+                            "Повтор маршрута с начала • попытка {}/{ROUTE_ATTEMPTS}",
+                            attempt + 1
+                        )));
+                        if let Some(package) = task.publication.as_ref().map(|plan| plan.platform.detail().1) {
+                            let _ = if self.capabilities().close {
+                                self.command(&format!("close {package}"))
+                            } else {
+                                self.command("home")
+                            };
+                        }
+                        let _ = self.unlock_by_swipe();
+                        if !media_handed_off.get() {
+                            file = if let Some((_, file)) = backup {
+                                Some(file.to_owned())
+                            } else if let Some(plan) = check_plan {
+                                Some(self.route_check_media(plan, &cancelled)?)
+                            } else if task.path.is_empty() {
+                                None
+                            } else {
+                                Some(self.upload_checked(&task.path, task.publication.as_ref(), &cancelled)?)
+                            };
+                        }
+                        media_handed_off.set(false);
+                        obstacle.set(None);
+                        current_step.set(0);
                     }
-                    Ok(())
-                },
-                &mut recover,
-                &mut evidence,
-                &mut commit,
-            );
-            let (count, stopped_before_publish) = match result {
-                Ok(result) => result,
-                Err(original) => {
-                    let eligible = check_plan.zip(obstacle.get()).zip(file.as_deref());
-                    let Some(((plan, obstacle), file)) = eligible
-                        .filter(|_| may_try_backup && !media_handed_off.get() && !cancelled())
-                    else {
-                        return Err(original);
-                    };
-                    let chosen = self.select_check_backup(plan.platform, scenario, obstacle, tx, vision, cancelled)
-                        .map_err(|error| format!("{original} · запасной маршрут: {error}"))?;
-                    let Some((reference, selected)) = chosen else { return Err(original); };
-                    let result = self.run_job_route(request, tx, vision, cancelled, Some((&selected, file)))
-                        .map_err(|error| format!("{original} · запасной маршрут {reference}: {error}"))?;
-                    return Ok(format!("DeepSeek • запасной маршрут {reference} • {result}"));
                 }
             };
             if let Some((target, image)) = studio.filter(|_| !stopped_before_publish) {
@@ -1654,6 +1777,9 @@ impl Capabilities {
         }
     }
 }
+
+/// Сколько раз маршрут можно пройти с начала, пока финальная кнопка не нажата.
+const ROUTE_ATTEMPTS: usize = 3;
 
 fn check_backup_screen(
     package: &str,
