@@ -58,7 +58,7 @@ impl Node {
 struct Phone {
     screen: Screen,
     named_media: bool,
-    duplicate_duration: bool,
+    foreign_newest: bool,
     opened: bool,
     caption_entered: bool,
     keyboard_hidden: bool,
@@ -72,7 +72,7 @@ impl Phone {
         Self {
             screen,
             named_media,
-            duplicate_duration: false,
+            foreign_newest: false,
             opened: false,
             caption_entered: false,
             keyboard_hidden: false,
@@ -100,8 +100,8 @@ impl Phone {
             Screen::Gallery => vec![
                 node("qti", "Видео", "", true),
                 node("eve", "", if self.named_media { VIDEO } else { "" }, true),
-                node("dp3", "00:08", "", false),
-                node("dp3", if self.duplicate_duration { "00:08" } else { "00:15" }, "", false),
+                node("dp3", if self.foreign_newest { "00:15" } else { "00:08" }, "", false),
+                node("gs5", "00:08", "", false),
             ],
             Screen::Selected => vec![node("ojk", "Далее (1)", "", true)],
             Screen::Edit => {
@@ -133,8 +133,26 @@ impl Phone {
                 return Ok(json!({"screen":true, "locked":false, "package":TIKTOK}).to_string());
             }
             "tree" => return Ok(Value::Array(self.nodes().iter().map(Node::json).collect()).to_string()),
+            "cover_tree" => {
+                let mut cells = Vec::new();
+                for (index, node) in self.nodes().iter().enumerate() {
+                    let left = 20 + index as i64 * 260;
+                    cells.push(json!({
+                        "package": TIKTOK, "id": format!("{TIKTOK}:id/{}", node.id),
+                        "text": node.text, "description": node.description,
+                        "bounds": [left + 150, 820, left + 240, 880], "image": false
+                    }));
+                    cells.push(json!({
+                        "package": TIKTOK, "id": format!("{TIKTOK}:id/cell{index}"),
+                        "text": "", "description": "",
+                        "bounds": [left, 500, left + 250, 900], "image": true
+                    }));
+                }
+                return Ok(json!({"package": TIKTOK, "nodes": cells}).to_string());
+            }
             "select_recent_tiktok_video" => {
-                return super::super::select_tiktok_video(8.0, |command| self.handle(command));
+                let blocked = json!([{"package": TIKTOK, "text": "Опубликовать"}]);
+                return super::super::select_tiktok_video(8.0, blocked, |command| self.handle(command));
             }
             "hide_keyboard" => {
                 assert!(self.caption_entered);
@@ -151,6 +169,17 @@ impl Phone {
             assert!(self.nodes().iter().any(|node| node.matches(&selector)));
             assert_eq!(data["value"], CAPTION);
             self.caption_entered = true;
+            return Ok("OK".into());
+        }
+        if op == "cover_choose" {
+            let data: Value = serde_json::from_str(payload)?;
+            assert_eq!(self.screen, Screen::Gallery);
+            assert_eq!(data["package"], TIKTOK);
+            let bounds = data["bounds"].as_array().ok_or("Нет границ ячейки")?;
+            assert_eq!(bounds[0].as_i64(), Some(20 + 2 * 260));
+            assert!(data["blocked"].as_array().is_some_and(|list| !list.is_empty()));
+            self.clicks.push("dp3");
+            self.screen = Screen::Selected;
             return Ok("OK".into());
         }
         let selector: Selector = serde_json::from_str(payload)?;
@@ -221,13 +250,16 @@ fn tiktok_reaches_publish_from_home_camera_or_gallery_without_clicking_it() {
 }
 
 #[test]
-fn tiktok_stops_at_an_existing_editor_or_ambiguous_clip() {
+fn tiktok_stops_at_an_existing_editor_or_foreign_clip() {
     let mut phone = Phone::new(Screen::Details, false);
     assert!(dry_run(&mut phone).unwrap_err().to_string().contains("предыдущий черновик"));
     assert!(phone.clicks.is_empty() && !phone.caption_entered);
 
     let mut phone = Phone::new(Screen::Gallery, false);
-    phone.duplicate_duration = true;
-    assert!(dry_run(&mut phone).unwrap_err().to_string().contains("несколько совпадений"));
+    phone.foreign_newest = true;
+    assert!(dry_run(&mut phone)
+        .unwrap_err()
+        .to_string()
+        .contains("не совпал по длительности"));
     assert!(!phone.clicks.contains(&"dp3") && !phone.caption_entered);
 }

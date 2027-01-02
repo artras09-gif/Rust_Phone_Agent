@@ -39,13 +39,25 @@ class ScreenUi(private val service: Control) {
     private fun nodes(expectedPackage: String? = null): List<AccessibilityNodeInfo> {
         check(power().isInteractive) { "Экран выключен" }
         check(!keyguard().isKeyguardLocked) { "Телефон заблокирован" }
-        val root = service.rootInActiveWindow ?: return emptyList()
-        if (expectedPackage != null && root.packageName?.toString() != expectedPackage) {
+        val active = service.rootInActiveWindow ?: return emptyList()
+        val activePackage = active.packageName?.toString()
+        if (expectedPackage != null && activePackage != expectedPackage) {
             return emptyList()
+        }
+        val roots = ArrayList<AccessibilityNodeInfo>()
+        roots.add(active)
+        // Всплывающие меню и подсказки приложение рисует в отдельных нефокусируемых
+        // окнах: в корень активного окна они не попадают, и без обхода агент их не
+        // видит. Окна других приложений и системные панели не нужны.
+        for (window in service.windows.orEmpty().sortedByDescending { it.layer }) {
+            val root = window.root ?: continue
+            if (root.windowId != active.windowId && root.packageName?.toString() == activePackage) {
+                roots.add(root)
+            }
         }
         val result = ArrayList<AccessibilityNodeInfo>()
         val pending = ArrayDeque<AccessibilityNodeInfo>()
-        pending.add(root)
+        for (root in roots) pending.addLast(root)
         while (pending.isNotEmpty() && result.size < 1000) {
             val node = pending.removeFirst()
             result.add(node)
@@ -86,6 +98,27 @@ class ScreenUi(private val service: Control) {
 
     fun checkClick(request: JSONObject) {
         inspect(request.getJSONObject("selector"), true, blockedSelectors(request))
+    }
+
+    // Нажать по координатам центра элемента. Нужно там, где элемент есть, но
+    // нажать его действием доступности нельзя: у кнопки нет признака нажимаемости
+    // или нажимаемого предка. Кнопку публикации так нажимать нельзя.
+    fun tapNode(selector: JSONObject) {
+        val candidates = matches(selector)
+        check(candidates.size == 1) { if (candidates.isEmpty()) "Элемент не найден" else "Несколько подходящих элементов" }
+        val node = candidates.single()
+        val labels = listOf(node.text?.toString().orEmpty(), node.contentDescription?.toString().orEmpty())
+            .map { it.trim().lowercase(java.util.Locale.ROOT) }
+        check(labels.none { it in setOf("опубликовать", "publish", "post", "publicar") }) {
+            "Нажатие по координатам запрещено для кнопки публикации"
+        }
+        val bounds = boundsOf(node)
+        val screen = service.getSystemService(android.view.WindowManager::class.java).maximumWindowMetrics.bounds
+        check(bounds.width() > 0 && bounds.height() > 0 && bounds.left >= 0 && bounds.top >= 0 &&
+            bounds.right <= screen.width() && bounds.bottom <= screen.height()) { "Элемент за пределами экрана" }
+        val x = (bounds.centerX() * 10000 + screen.width() / 2) / screen.width()
+        val y = (bounds.centerY() * 10000 + screen.height() / 2) / screen.height()
+        service.gesture(listOf("tap", x.toString(), y.toString()))
     }
 
     private fun blockedSelectors(request: JSONObject): List<JSONObject> {
@@ -280,7 +313,11 @@ class ScreenUi(private val service: Control) {
 
     fun tree(): String {
         val output = JSONArray()
-        for (node in nodes()) {
+        // Всплывающее окно поверх приложения идёт первым: это то, что сейчас на
+        // экране. Сортировка устойчивая, порядок внутри окна не меняется.
+        val activeWindow = service.rootInActiveWindow?.windowId
+        val ordered = nodes().sortedBy { if (it.windowId == activeWindow) 1 else 0 }
+        for (node in ordered) {
             if (!node.isVisibleToUser || node.isPassword) continue
             val label = node.text?.toString().orEmpty().take(250)
             val desc = node.contentDescription?.toString().orEmpty().take(250)
@@ -293,6 +330,131 @@ class ScreenUi(private val service: Control) {
             if (output.length() >= 350) break
         }
         return output.toString()
+    }
+
+    private val FULL_TYPES = setOf(
+        android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION,
+        android.view.accessibility.AccessibilityWindowInfo.TYPE_SYSTEM,
+        android.view.accessibility.AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY
+    )
+
+    private fun typeName(type: Int): String = when (type) {
+        android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION -> "application"
+        android.view.accessibility.AccessibilityWindowInfo.TYPE_SYSTEM -> "system"
+        android.view.accessibility.AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> "accessibility_overlay"
+        else -> "other"
+    }
+
+    private fun fullWindows(): List<android.view.accessibility.AccessibilityWindowInfo> {
+        val screen = service.getSystemService(android.view.WindowManager::class.java).maximumWindowMetrics.bounds
+        return service.windows.orEmpty()
+            .filter { window ->
+                val frame = Rect().apply { window.getBoundsInScreen(this) }
+                // Строки состояния и навигации в полное дерево не входят: это шум.
+                val panel = frame.width() >= screen.width() * 9 / 10 &&
+                    frame.height() <= screen.height() / 15 &&
+                    (frame.top <= 0 || frame.bottom >= screen.height())
+                window.type in FULL_TYPES && window.root != null && !panel
+            }
+            .sortedByDescending { it.layer }
+    }
+
+    /// Полное дерево экрана: все окна приложений и системные окна с границами.
+    /// Нужно модели, чтобы видеть плашки и плавающие окна, которых нет в
+    /// дереве активного приложения.
+    fun fullTree(): String {
+        val screen = service.getSystemService(android.view.WindowManager::class.java).maximumWindowMetrics.bounds
+        val active = service.rootInActiveWindow?.windowId ?: -1
+        val windows = JSONArray()
+        val nodes = JSONArray()
+        for (window in fullWindows()) {
+            val root = window.root ?: continue
+            val frame = Rect().apply { window.getBoundsInScreen(this) }
+            windows.put(JSONObject()
+                .put("id", window.id)
+                .put("package", root.packageName?.toString().orEmpty())
+                .put("type", typeName(window.type))
+                .put("layer", window.layer)
+                .put("active", window.id == active)
+                .put("bounds", JSONArray(listOf(frame.left, frame.top, frame.right, frame.bottom))))
+            val pending = ArrayDeque<AccessibilityNodeInfo>()
+            pending.addLast(root)
+            var visited = 0
+            while (pending.isNotEmpty() && visited++ < 1000 && nodes.length() < 350) {
+                val node = pending.removeFirst()
+                if (!node.isVisibleToUser || node.isPassword) continue
+                val bounds = boundsOf(node)
+                val label = node.text?.toString().orEmpty().take(250)
+                val desc = node.contentDescription?.toString().orEmpty().take(250)
+                val id = node.viewIdResourceName.orEmpty()
+                if (label.isNotEmpty() || desc.isNotEmpty() || id.isNotEmpty() || node.isClickable) {
+                    nodes.put(JSONObject()
+                        .put("package", node.packageName?.toString().orEmpty())
+                        .put("id", id).put("text", label).put("description", desc)
+                        .put("clickable", node.isClickable).put("editable", node.isEditable)
+                        .put("selected", node.isSelected)
+                        .put("bounds", JSONArray(listOf(bounds.left, bounds.top, bounds.right, bounds.bottom)))
+                        .put("window", window.id))
+                }
+                for (i in 0 until node.childCount.coerceAtMost(100)) node.getChild(i)?.let(pending::addLast)
+            }
+        }
+        return JSONObject()
+            .put("screen", JSONArray(listOf(screen.width(), screen.height())))
+            .put("active", active)
+            .put("windows", windows)
+            .put("nodes", nodes)
+            .toString()
+    }
+
+    private val POINT_FORBIDDEN = listOf(
+        "опубликов", "publish", "post", "отправить", "поделиться", "share", "загрузить", "upload",
+        "далее", "next", "готово", "done", "сохранить", "save", "удалить", "delete",
+        "разрешить", "allow", "купить", "buy", "оплат", "pay", "войти", "sign in", "log in"
+    )
+
+    private fun hitNode(px: Int, py: Int): AccessibilityNodeInfo? {
+        for (window in fullWindows()) {
+            val root = window.root ?: continue
+            var best: AccessibilityNodeInfo? = null
+            var bestArea = Long.MAX_VALUE
+            val pending = ArrayDeque<AccessibilityNodeInfo>()
+            pending.addLast(root)
+            var visited = 0
+            while (pending.isNotEmpty() && visited++ < 1000) {
+                val node = pending.removeFirst()
+                val bounds = boundsOf(node)
+                if (node.isVisibleToUser && !node.isPassword && bounds.contains(px, py)) {
+                    val area = bounds.width().toLong() * bounds.height().toLong()
+                    if (area < bestArea) {
+                        best = node
+                        bestArea = area
+                    }
+                }
+                for (i in 0 until node.childCount.coerceAtMost(100)) node.getChild(i)?.let(pending::addLast)
+            }
+            if (best != null) return best
+        }
+        return null
+    }
+
+    /// Нажать по координатам экрана в единицах 0–10000. Кнопки публикации,
+    /// отправки, удаления, оплаты, входа и выдачи прав под точкой запрещены.
+    fun tapPoint(x: Int, y: Int) {
+        check(power().isInteractive) { "Экран выключен" }
+        check(!keyguard().isKeyguardLocked) { "Телефон заблокирован" }
+        val screen = service.getSystemService(android.view.WindowManager::class.java).maximumWindowMetrics.bounds
+        val px = x.coerceIn(0, 10000) * (screen.width() - 1) / 10000
+        val py = y.coerceIn(0, 10000) * (screen.height() - 1) / 10000
+        val hit = hitNode(px, py)
+        if (hit != null) {
+            val bad = generateSequence(hit) { it.parent }.take(4)
+                .flatMap { listOf(it.text?.toString().orEmpty(), it.contentDescription?.toString().orEmpty()) }
+                .map { it.trim().lowercase(java.util.Locale.ROOT) }
+                .firstOrNull { label -> POINT_FORBIDDEN.any { label.contains(it) } }
+            check(bad == null) { "Нажатие по координатам запрещено: под точкой «$bad»" }
+        }
+        service.gesture(listOf("tap", x.toString(), y.toString()))
     }
 }
 

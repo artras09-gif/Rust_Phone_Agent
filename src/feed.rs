@@ -650,29 +650,36 @@ pub fn frame_context(
         .then(|| caption_text(platform, &nodes)))
 }
 
+/// Сколько раз подряд модель может увидеть экран вне ленты, прежде чем
+/// сессия остановится.
+const VETO_LIMIT: u32 = 3;
+
+/// Вердикт по ответу модели и отметка «модель увидела экран вне ленты».
+/// Вето не завершает сессию: свайп пропускается, а экран проверяется заново.
 fn use_review(
     local: Verdict,
     response: Option<VisionReview>,
     report: &mut Report,
-) -> Result<Verdict, Error> {
+) -> (Verdict, bool) {
     match response {
         Some(review) if review.screen == VisionScreen::Other => {
             report.vision_vetoes += 1;
-            Err("Модель увидела экран вне ленты. Свайп остановлен".into())
+            (local, true)
         }
         Some(review) if review.screen == VisionScreen::Feed => {
             report.vision_checks += 1;
-            Ok(
+            (
                 if local == Verdict::Excluded || review.relevance == Verdict::Unknown {
                     local
                 } else {
                     review.relevance
                 },
+                false,
             )
         }
         _ => {
             report.vision_misses += 1;
-            Ok(local)
+            (local, false)
         }
     }
 }
@@ -1994,6 +2001,7 @@ fn run_seeded_rescue(
             session.pause_secs(read_pause(rng, behavior))?;
         }
         let mut interrupted = 0;
+        let mut veto_streak = 0;
         while !session.elapsed() {
             let Some((nodes, restored)) =
                 confirm_feed(&session, known, &mut report, &mut send, rescue)?
@@ -2008,13 +2016,27 @@ fn run_seeded_rescue(
             let caption = caption_text(platform, &nodes);
             let detailed = classify_detailed(&caption, &config.preferences);
             let local = detailed.verdict;
-            let verdict = if config.vision && !config.background {
-                let review = judge(config, &caption).unwrap_or_default();
-                session.guard()?;
-                use_review(local, review, &mut report)?
-            } else {
-                local
-            };
+            // Локально исключённый ролик модель изменить не может: кадр не снимается.
+            let (verdict, vetoed) =
+                if config.vision && !config.background && local != Verdict::Excluded {
+                    let review = judge(config, &caption).unwrap_or_default();
+                    session.guard()?;
+                    use_review(local, review, &mut report)
+                } else {
+                    (local, false)
+                };
+            if vetoed {
+                veto_streak += 1;
+                if veto_streak >= VETO_LIMIT {
+                    return Err(format!(
+                        "Модель {VETO_LIMIT} раза подряд увидела экран вне ленты. Сессия остановлена"
+                    )
+                    .into());
+                }
+                session.pause(Duration::from_millis(400))?;
+                continue;
+            }
+            veto_streak = 0;
 
             report.samples += 1;
             match verdict {
@@ -2521,7 +2543,7 @@ mod tests {
     }
 
     #[test]
-    fn model_veto_stops_a_locally_recognized_feed_before_swipe() {
+    fn repeated_model_veto_stops_the_session_without_a_swipe() {
         let config = Config {
             vision: true,
             ..recovering_config()
@@ -2549,7 +2571,102 @@ mod tests {
         );
         assert_eq!(report.swipes, 0);
         assert_eq!(report.samples, 0);
+        assert_eq!(report.vision_vetoes, 3);
+        assert!(report.outcome.contains("вне ленты"));
+    }
+
+    #[test]
+    fn single_model_veto_skips_the_swipe_but_keeps_the_session() {
+        use std::cell::Cell;
+        let stop = Cell::new(false);
+        let calls = Cell::new(0);
+        let config = Config {
+            vision: true,
+            preferences: Interests {
+                behavior: Behavior {
+                    human: true,
+                    watch_excluded: [0, 0],
+                    quick_pause_sec: [0.0, 0.0],
+                    read_pause_max_sec: 0.0,
+                    ..Behavior::default()
+                },
+                ..Interests::default()
+            },
+            ..recovering_config()
+        };
+        let report = run(
+            &config,
+            || stop.get(),
+            |_| {},
+            |command| match command {
+                "state" => Ok(STATE.into()),
+                "tree" => Ok(SCREEN_FEED.into()),
+                "features" => Ok(String::new()),
+                "home" | "lock" => Ok("ok".into()),
+                "feed_swipe com.google.android.youtube" => {
+                    stop.set(true);
+                    Ok("ok".into())
+                }
+                other => panic!("Неожиданная команда: {other}"),
+            },
+            &History::new(),
+            false,
+            |_, _| {
+                calls.set(calls.get() + 1);
+                Ok(Some(if calls.get() == 1 {
+                    VisionReview {
+                        screen: VisionScreen::Other,
+                        relevance: Verdict::Relevant,
+                    }
+                } else {
+                    VisionReview {
+                        screen: VisionScreen::Feed,
+                        relevance: Verdict::Excluded,
+                    }
+                }))
+            },
+            |_, _| Ok(false),
+        );
+        assert_eq!(calls.get(), 2);
         assert_eq!(report.vision_vetoes, 1);
+        assert_eq!(report.vision_checks, 1);
+        assert_eq!(report.samples, 1);
+        assert_eq!(report.swipes, 1);
+    }
+
+    #[test]
+    fn locally_excluded_video_is_not_sent_to_the_model() {
+        use std::cell::Cell;
+        let stop = Cell::new(false);
+        let config = Config {
+            vision: true,
+            preferences: Interests {
+                excluded: "Керамика".into(),
+                ..Interests::default()
+            },
+            ..recovering_config()
+        };
+        let tree = r#"[{"package":"com.google.android.youtube","description":"Pause video"},
+            {"package":"com.google.android.youtube","id":"video_title","text":"Керамика"}]"#;
+        let report = run(
+            &config,
+            || stop.get(),
+            |_| stop.set(true),
+            |command| match command {
+                "state" => Ok(STATE.into()),
+                "tree" => Ok(tree.into()),
+                "features" => Ok(String::new()),
+                "home" | "lock" => Ok("ok".into()),
+                _ => panic!("Свайп не ожидается"),
+            },
+            &History::new(),
+            false,
+            |_, _| panic!("Локально исключённый ролик не отправляется модели"),
+            |_, _| Ok(false),
+        );
+        assert_eq!(report.samples, 1);
+        assert_eq!(report.excluded, 1);
+        assert_eq!(report.swipes, 0);
     }
 
     #[test]

@@ -405,6 +405,22 @@ fn exists(
     }
 }
 
+/// Сколько дополнительно шаг ждёт, пока приложение грузит экран.
+pub const LOADING_EXTRA_MS: u64 = 60_000;
+
+/// Виден ли на экране индикатор загрузки. Нечитаемое дерево загрузкой не
+/// считается: шаг тогда завершается как обычно.
+fn loading_visible(
+    send: &mut impl FnMut(&str) -> Result<String, ScenarioError>,
+) -> Result<bool, ScenarioError> {
+    let raw = send("tree")?;
+    let nodes: Vec<crate::escape::Node> = serde_json::from_str(&raw).unwrap_or_default();
+    Ok(crate::escape::loading(&nodes))
+}
+
+/// Ждать появления любого из селекторов. Пока на экране виден индикатор
+/// загрузки, ожидание продлевается до жёсткого предела: медленная загрузка
+/// редактора после передачи ролика не должна ронять шаг.
 fn find<'a>(
     selectors: &'a [Selector],
     timeout_ms: u64,
@@ -412,7 +428,8 @@ fn find<'a>(
     pause: &impl Fn(Duration) -> Result<(), ScenarioError>,
     send: &mut impl FnMut(&str) -> Result<String, ScenarioError>,
 ) -> Result<Option<&'a Selector>, ScenarioError> {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let hard = Instant::now() + Duration::from_millis(timeout_ms + LOADING_EXTRA_MS);
     loop {
         for selector in selectors {
             stop()?;
@@ -420,6 +437,10 @@ fn find<'a>(
                 return Ok(Some(selector));
             }
             if Instant::now() >= deadline {
+                if Instant::now() < hard && loading_visible(send).unwrap_or(false) {
+                    deadline = (Instant::now() + Duration::from_millis(5000)).min(hard);
+                    continue;
+                }
                 return Ok(None);
             }
         }
@@ -427,8 +448,199 @@ fn find<'a>(
     }
 }
 
+/// Агент отказал нажать элемент: он найден, но нажать его пока нельзя —
+/// кнопка ещё не активна или под селектор подошло несколько элементов.
+fn not_clickable(error: &ScenarioError) -> bool {
+    let message = error.to_string();
+    [
+        "Элемент нельзя нажать",
+        "Нажатие отклонено",
+        "Несколько подходящих элементов",
+    ]
+    .iter()
+    .any(|mark| message.contains(mark))
+}
+
+/// Нажать элемент, дождавшись, пока он станет нажимаемым. Отказ агента
+/// «нажать нельзя» — не сбой шага, а задержка интерфейса: кнопка «Далее»
+/// активна только после выбора ролика. Если до конца ожидания нажать её
+/// действием доступности нельзя, нажимаем по координатам центра. Возвращает
+/// `None`, если элемент так и не появился.
+fn click_when_ready(
+    selectors: &[Selector],
+    timeout_ms: u64,
+    stop: &impl Fn() -> Result<(), ScenarioError>,
+    pause: &impl Fn(Duration) -> Result<(), ScenarioError>,
+    send: &mut impl FnMut(&str) -> Result<String, ScenarioError>,
+) -> Result<Option<Selector>, ScenarioError> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut refused = None;
+    loop {
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
+        let Some(selector) = find(selectors, left, stop, pause, send)? else {
+            return match refused {
+                Some((error, selector)) => tap_or_error(&selector, error, send),
+                None => Ok(None),
+            };
+        };
+        stop()?;
+        let command = format!("click {}", serde_json::to_string(selector)?);
+        match send(&command) {
+            Ok(_) => return Ok(Some(selector.clone())),
+            Err(error) if not_clickable(&error) => {
+                if Instant::now() >= deadline {
+                    return tap_or_error(selector, error, send);
+                }
+                refused = Some((error, selector.clone()));
+                pause(Duration::from_millis(400))?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Последняя попытка нажать кнопку, которую агент нажимать отказывается:
+/// нажатие по координатам её центра. Агент без такой команды вернёт ошибку,
+/// и шаг завершится исходным отказом.
+fn tap_or_error(
+    selector: &Selector,
+    error: ScenarioError,
+    send: &mut impl FnMut(&str) -> Result<String, ScenarioError>,
+) -> Result<Option<Selector>, ScenarioError> {
+    let command = format!("tap_node {}", serde_json::to_string(selector)?);
+    if send(&command).is_ok() {
+        return Ok(Some(selector.clone()));
+    }
+    Err(error)
+}
+
+/// Точный селектор элемента дерева: пакет, идентификатор, подписи и
+/// нажимаемость. Нужен, чтобы нажать конкретный элемент, когда под
+/// селектор маршрута подходит несколько.
+fn exact_selector(node: &crate::escape::Node) -> Selector {
+    Selector {
+        package: node.package.clone(),
+        id: (!node.id.trim().is_empty()).then(|| node.id.clone()),
+        text: (!node.text.trim().is_empty()).then(|| node.text.clone()),
+        contains: None,
+        description: (!node.description.trim().is_empty()).then(|| node.description.clone()),
+        description_contains: None,
+        class_contains: None,
+        clickable: Some(node.clickable),
+    }
+}
+
+/// Единственное поле ввода приложения на экране. Подпись поля меняется от версии
+/// и языка приложения («Опишите» → «Добавьте описание…»), и селекторы маршрута
+/// перестают находить его. Ровно одно поле — значит, это то самое поле; двух
+/// полей недостаточно, чтобы решить, какое из них наше.
+fn single_editable(
+    package: &str,
+    send: &mut impl FnMut(&str) -> Result<String, ScenarioError>,
+) -> Option<Selector> {
+    let tree = send("tree").ok()?;
+    let nodes: Vec<crate::escape::Node> = serde_json::from_str(&tree).ok()?;
+    let mut fields = nodes
+        .into_iter()
+        .filter(|node| node.package == package && node.editable);
+    let field = fields.next()?;
+    fields.next().is_none().then(|| exact_selector(&field))
+}
+
+/// Совпадает ли узел дерева с селектором по правилам агента: идентификатор
+/// можно задать коротко («ojk»), подпись сравнивается без учёта регистра и
+/// подходит и к тексту, и к описанию. По этим правилам агент отвечает на
+/// `exists`, по ним же шаг перебирает элементы. Поле `class_contains` агент
+/// проверяет по имени класса, которого в дереве нет, поэтому здесь оно не
+/// учитывается: в кнопках «Далее» оно запрещено проверкой маршрута.
+pub fn agent_matches(selector: &Selector, node: &crate::escape::Node) -> bool {
+    if selector.package != node.package {
+        return false;
+    }
+    if selector.clickable.is_some_and(|want| want != node.clickable) {
+        return false;
+    }
+    let wanted = |value: &Option<String>| {
+        value
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase()
+    };
+    let text = node.text.trim().to_lowercase();
+    let description = node.description.trim().to_lowercase();
+    let id = selector.id.as_deref().unwrap_or_default().trim();
+    let id_ok = id.is_empty()
+        || node.id == id
+        || (!id.contains('/') && node.id.rsplit('/').next() == Some(id));
+    let text_ok = {
+        let want = wanted(&selector.text);
+        want.is_empty() || text == want || description == want
+    };
+    let contains_ok = {
+        let want = wanted(&selector.contains);
+        want.is_empty() || text.contains(&want) || description.contains(&want)
+    };
+    let description_ok = {
+        let want = wanted(&selector.description);
+        want.is_empty() || description == want
+    };
+    let description_contains_ok = {
+        let want = wanted(&selector.description_contains);
+        want.is_empty() || description.contains(&want)
+    };
+    id_ok && text_ok && contains_ok && description_ok && description_contains_ok
+}
+
+/// Элементы дерева, подходящие под любой из селекторов, в порядке обхода.
+/// В дереве остаются элементы скрытых экранов (кнопка «Далее» скрытой
+/// галереи под редактором): нажатие по ним принимается, но ничего не меняет.
+fn candidates(selectors: &[Selector], tree: &str) -> Vec<Selector> {
+    let nodes: Vec<crate::escape::Node> = serde_json::from_str(tree).unwrap_or_default();
+    let mut found: Vec<Selector> = Vec::new();
+    for node in nodes
+        .iter()
+        .filter(|node| selectors.iter().any(|selector| agent_matches(selector, node)))
+    {
+        let exact = exact_selector(node);
+        if !found.contains(&exact) {
+            found.push(exact);
+        }
+    }
+    found
+}
+
 /// Сколько раз на одном шаге можно обойти неожиданный экран.
 pub const RECOVERY_ROUNDS: usize = 3;
+
+/// Сколько кнопок «Далее» перебирается за один переход редактора.
+const EDITOR_CANDIDATES: usize = 8;
+
+/// Сколько ждём, пока нажатая кнопка изменит экран. Переход бывает медленным:
+/// без ожидания живая кнопка выглядит нерабочей, и шаг нажимает следующую.
+const EDITOR_EFFECT_MS: u64 = 2_000;
+
+/// Изменился ли экран после нажатия.
+fn screen_changed(
+    before: &str,
+    stop: &impl Fn() -> Result<(), ScenarioError>,
+    pause: &impl Fn(Duration) -> Result<(), ScenarioError>,
+    send: &mut impl FnMut(&str) -> Result<String, ScenarioError>,
+) -> Result<bool, ScenarioError> {
+    let deadline = Instant::now() + Duration::from_millis(EDITOR_EFFECT_MS);
+    loop {
+        pause(Duration::from_millis(250))?;
+        stop()?;
+        if send("tree")? != before {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+    }
+}
 
 /// Шаг, после которого видео уже в приложении: до него обход ведёт к кнопке
 /// шага, после — только расчищает экран.
@@ -451,6 +663,28 @@ fn hands_off_media(step: &Step) -> bool {
 /// Цель, режим и слова для модели на упавшем шаге: по каким селекторам видно,
 /// что маршрут снова на месте, и как можно обойти помеху. Шаги без селекторов
 /// (ввод текста, жесты, открытие приложений, проверка черновика) обхода не имеют.
+/// Дождаться, пока цель шага появится на экране: исправленный маршрут должен
+/// приводить к тому, что ждёт следующий шаг.
+fn goal_visible(
+    goal: &crate::escape::Goal,
+    send: &mut impl FnMut(&str) -> Result<String, ScenarioError>,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(raw) = send("tree") {
+            let nodes: Vec<crate::escape::Node> = serde_json::from_str(&raw).unwrap_or_default();
+            if crate::escape::visible(&nodes, goal) {
+                return true;
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+}
+
 fn recovery_goal(
     step: &Step,
     handed_off: bool,
@@ -596,6 +830,19 @@ pub fn save_failure(
     save_failure_at(&root, platform, step, operation, error, tree, shot)
 }
 
+/// Сохранить улики подтверждения публикации, прочитанного со снимка: дерево
+/// экрана, кадр и слова модели. Папка создаётся в каталоге данных приложения.
+pub fn save_confirmation(
+    platform: &str,
+    step: usize,
+    evidence: &str,
+    tree: &str,
+    shot: &[u8],
+) -> std::result::Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    let root = crate::prefs::data_path("confirmations")?;
+    save_failure_at(&root, platform, step, "publish_result", evidence, tree, shot)
+}
+
 /// То же с явным каталогом улик (для проверок без рабочего профиля).
 pub fn save_failure_at(
     root: &Path,
@@ -732,7 +979,11 @@ impl Scenario {
                 } => {
                     package_valid(package)
                         && (100..=30_000).contains(timeout_ms)
-                        && (!duration_fallback || package == "com.zhiliaoapp.musically")
+                        && (!duration_fallback
+                            || matches!(
+                                package.as_str(),
+                                "com.zhiliaoapp.musically" | "com.instagram.android"
+                            ))
                 }
                 Step::SetAudience {
                     open,
@@ -1161,13 +1412,14 @@ let mut route = self.clone();
                             }
                             return Ok(());
                         }
-                        let found = find(selectors, *timeout_ms, &stop, &pause, &mut send)?;
-                        if let Some(selector) = found {
-                            if !matches!(action, FindAction::Wait) {
-                                stop()?;
-                                send(&format!("click {}", serde_json::to_string(selector)?))?;
-                            }
-                        } else if !matches!(action, FindAction::ClickIfPresent) {
+                        if matches!(action, FindAction::Wait) {
+                            find(selectors, *timeout_ms, &stop, &pause, &mut send)?
+                                .ok_or("Элемент не найден до истечения времени")?;
+                            return Ok(());
+                        }
+                        let clicked =
+                            click_when_ready(selectors, *timeout_ms, &stop, &pause, &mut send)?;
+                        if clicked.is_none() && !matches!(action, FindAction::ClickIfPresent) {
                             return Err("Элемент не найден до истечения времени".into());
                         }
                         return Ok(());
@@ -1181,10 +1433,24 @@ let mut route = self.clone();
                         progress(i + 1, route.steps.len(), "Редактор • переход к описанию");
                         let mut choices = ready.clone();
                         choices.extend_from_slice(next);
-                        let mut previous_screen = None;
                         for count in 0..=*max_steps {
-                            let found = find(&choices, *timeout_ms, &stop, &pause, &mut send)?
-                                .ok_or("Ни поле описания, ни кнопка «Далее» не найдены")?;
+                            let Some(found) =
+                                find(&choices, *timeout_ms, &stop, &pause, &mut send)?
+                            else {
+                                // Подпись поля описания меняется от версии и языка
+                                // приложения. Если на экране ровно одно поле ввода,
+                                // это страница описания, даже если селекторы маршрута
+                                // её не узнали.
+                                let package = ready
+                                    .first()
+                                    .map_or("", |selector| selector.package.as_str());
+                                if single_editable(package, &mut send).is_some() {
+                                    return Ok(());
+                                }
+                                return Err(
+                                    "Ни поле описания, ни кнопка «Далее» не найдены".into(),
+                                );
+                            };
                             if choices[..ready.len()]
                                 .iter()
                                 .any(|candidate| std::ptr::eq(candidate, found))
@@ -1196,12 +1462,44 @@ let mut route = self.clone();
                             }
                             stop()?;
                             let screen = send("tree")?;
-                            if previous_screen.as_deref() == Some(screen.as_str()) {
-                                return Err("После «Далее» экран не изменился. Повторное нажатие остановлено".into());
+                            // Кнопок «Далее» в дереве бывает несколько: одна
+                            // остаётся от скрытой галереи и нажатие по ней
+                            // ничего не меняет. Перебираем подходящие элементы,
+                            // пока экран не изменится. Если дерево не показывает
+                            // ни одной кнопки, нажимаем по селекторам маршрута.
+                            let mut targets = candidates(next, &screen);
+                            if targets.is_empty() {
+                                targets.extend(next.iter().cloned());
                             }
-                            previous_screen = Some(screen);
-                            send(&format!("click {}", serde_json::to_string(found)?))?;
-                            pause(Duration::from_millis(650))?;
+                            let mut advanced = false;
+                            let mut refusal = None;
+                            for target in targets.iter().take(EDITOR_CANDIDATES) {
+                                stop()?;
+                                match click_when_ready(
+                                    std::slice::from_ref(target),
+                                    (*timeout_ms).min(3000),
+                                    &stop,
+                                    &pause,
+                                    &mut send,
+                                ) {
+                                    Ok(Some(_)) => {}
+                                    Ok(None) => continue,
+                                    Err(error) if not_clickable(&error) => {
+                                        refusal = Some(error);
+                                        continue;
+                                    }
+                                    Err(error) => return Err(error),
+                                }
+                                if screen_changed(&screen, &stop, &pause, &mut send)? {
+                                    advanced = true;
+                                    break;
+                                }
+                            }
+                            if !advanced {
+                                return Err(refusal.unwrap_or_else(|| {
+                                    "После «Далее» экран не изменился. Повторное нажатие остановлено".into()
+                                }));
+                            }
                         }
                         return Err("Исчерпаны переходы редактора".into());
                     }
@@ -1212,8 +1510,17 @@ let mut route = self.clone();
                     } => {
                         progress(i + 1, route.steps.len(), "Проверка поля и ввод");
                         let value = field_text(caption, *field);
-                        let chosen = find(selectors, *timeout_ms, &stop, &pause, &mut send)?
-                            .ok_or("Поле редактора не найдено")?;
+                        let chosen =
+                            match find(selectors, *timeout_ms, &stop, &pause, &mut send)? {
+                                Some(selector) => selector.clone(),
+                                None => {
+                                    let package = selectors
+                                        .first()
+                                        .map_or("", |selector| selector.package.as_str());
+                                    single_editable(package, &mut send)
+                                        .ok_or("Поле редактора не найдено")?
+                                }
+                            };
                         stop()?;
                         format!(
                             "fill_field {}",
@@ -1244,7 +1551,11 @@ let mut route = self.clone();
                                     route.steps.len(),
                                     "Сверка длительности первого видео",
                                 );
-                                send("select_recent_tiktok_video")?;
+                                send(if package == "com.zhiliaoapp.musically" {
+                                    "select_recent_tiktok_video"
+                                } else {
+                                    "select_recent_instagram_video"
+                                })?;
                                 return Ok(());
                             }
                             return Err(
@@ -1538,6 +1849,26 @@ let sub = Scenario {
                                     ));
                                     break Err(error);
                                 }
+                                // Исправленные шаги должны привести к тому, что ждёт
+                                // следующий шаг: иначе модель «починила» маршрут впустую.
+                                if let Some(step) = fixed.steps.get(boundary) {
+                                    // Галерея сама проверит ролик по имени или длительности.
+                                    if !matches!(step, Step::SelectMedia { .. }) {
+                                        if let Some((goal, _, _)) =
+                                            recovery_goal(step, handed_off, media)
+                                        {
+                                            if !goal_visible(&goal, &mut send, Duration::from_secs(3))
+                                            {
+                                                progress(
+                                                    i + 1,
+                                                    total,
+                                                    "Пробный прогон исправленного маршрута не привёл к следующему шагу",
+                                                );
+                                                break Err(error);
+                                            }
+                                        }
+                                    }
+                                }
                                 stop()?;
                                 let name = commit(&fixed).map_err(|save| {
                                     format!("Пробный прогон прошёл, ревизия маршрута не сохранена · {save}")
@@ -1657,6 +1988,9 @@ mod tests {
                 || false,
                 |_, _, _| {},
                 |cmd| {
+                    if cmd == "tree" {
+                        return Ok("[]".into());
+                    }
                     assert!(cmd.starts_with("exists "));
                     Ok(if recovered.get() { "yes".into() } else { "no".into() })
                 },
@@ -1739,6 +2073,9 @@ mod tests {
                 || false,
                 |_, _, _| {},
                 |cmd| {
+                    if cmd == "tree" {
+                        return Ok("[]".into());
+                    }
                     assert!(cmd.starts_with("exists "));
                     Ok(if recoveries.get() >= 2 { "yes" } else { "no" }.into())
                 },
@@ -1803,6 +2140,9 @@ mod tests {
                 || false,
                 |_, _, _| {},
                 |cmd| {
+                    if cmd == "tree" {
+                        return Ok("[]".into());
+                    }
                     assert!(cmd.starts_with("exists "), "пробный прогон не нажимает");
                     Ok(if recovered.get() { "yes" } else { "no" }.into())
                 },
@@ -1837,6 +2177,9 @@ mod tests {
                 || false,
                 |_, _, _| {},
                 |cmd| {
+                    if cmd == "tree" {
+                        return Ok("[]".into());
+                    }
                     assert!(cmd.starts_with("exists "));
                     Ok("no".into())
                 },
@@ -2082,6 +2425,9 @@ mod tests {
                 || false,
                 |_, _, _| {},
                 |cmd| {
+                    if cmd == "tree" {
+                        return Ok("[]".into());
+                    }
                     if cmd.starts_with("click ") {
                         clicks.set(clicks.get() + 1);
                         return Ok("OK".into());
@@ -2139,6 +2485,9 @@ mod tests {
                 || false,
                 |_, _, _| {},
                 |cmd| {
+                    if cmd == "tree" {
+                        return Ok("[]".into());
+                    }
                     assert!(cmd.starts_with("exists "));
                     Ok("no".into())
                 },
@@ -2155,6 +2504,48 @@ mod tests {
         assert!(error.contains("Шаг 1"));
         assert!(error.contains("Элемент не найден"));
         assert_eq!(commits.get(), 0, "при неудаче маршрут не сохраняется");
+    }
+
+    #[test]
+    fn repair_that_does_not_reach_the_next_step_is_not_committed() {
+        let recipe: Scenario = serde_json::from_str(
+            r#"{"name":"Тест","steps":[{"op":"click","selector":{"package":"io.phonehub.usb","text":"Шаг 1"}},{"op":"wait_for","selector":{"package":"io.phonehub.usb","text":"Старый"},"timeout_ms":100},{"op":"fill_field","selectors":[{"package":"io.phonehub.usb","id":"title"}],"field":"title","timeout_ms":100}]}"#,
+        )
+        .unwrap();
+        let fixed: Scenario = serde_json::from_str(
+            r#"{"name":"Тест","steps":[{"op":"click","selector":{"package":"io.phonehub.usb","text":"Шаг 1"}},{"op":"click","selector":{"package":"io.phonehub.usb","text":"Новый"}},{"op":"fill_field","selectors":[{"package":"io.phonehub.usb","id":"title"}],"field":"title","timeout_ms":100}]}"#,
+        )
+        .unwrap();
+        let commits = std::cell::Cell::new(0);
+        let error = recipe
+            .run_with_recovery(
+                "",
+                None,
+                true,
+                || false,
+                |_, _, _| {},
+                |cmd| {
+                    if cmd == "tree" {
+                        return Ok("[]".into());
+                    }
+                    if cmd.starts_with("click ") {
+                        return Ok("OK".into());
+                    }
+                    assert!(cmd.starts_with("exists "));
+                    Ok("no".into())
+                },
+                |_| Ok(()),
+                &mut |_: &Failure<'_>| Ok(Recovery::Repaired(fixed.clone())),
+                &mut |_: &Failure<'_>| {},
+                &mut |_: &Scenario| {
+                    commits.set(commits.get() + 1);
+                    Ok("route-test-revision.json".to_owned())
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Шаг 2"));
+        assert_eq!(commits.get(), 0, "маршрут, не ведущий к следующему шагу, не сохраняется");
     }
 
     #[test]
@@ -2176,6 +2567,9 @@ mod tests {
                 || false,
                 |_, _, _| {},
                 |cmd| {
+                    if cmd == "tree" {
+                        return Ok("[]".into());
+                    }
                     if cmd.starts_with("exists ") {
                         return Ok(if cmd.contains("Новый") { "yes" } else { "no" }.into());
                     }
@@ -2200,4 +2594,441 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn loading_screen_extends_the_wait_instead_of_failing_the_step() {
+        let recipe: Scenario = serde_json::from_str(
+            r#"{"name":"Тест","steps":[{"op":"wait_for","selector":{"package":"io.phonehub.usb","text":"Готово"},"timeout_ms":100}]}"#,
+        )
+        .unwrap();
+        let probes = std::cell::Cell::new(0);
+        let result = recipe
+            .run_with_recovery(
+                "",
+                None,
+                true,
+                || false,
+                |_, _, _| {},
+                |cmd| {
+                    if cmd == "tree" {
+                        probes.set(probes.get() + 1);
+                        return Ok(serde_json::json!([{
+                            "package": "com.google.android.youtube",
+                            "id": "id/load_progress",
+                            "clickable": false
+                        }])
+                        .to_string());
+                    }
+                    assert!(cmd.starts_with("exists "));
+                    Ok(if probes.get() > 0 { "yes".into() } else { "no".into() })
+                },
+                |_| Ok(()),
+                &mut |_: &Failure<'_>| panic!("загрузка не должна запускать обход"),
+                &mut |_: &Failure<'_>| {},
+                &mut |_: &Scenario| panic!("ревизия не сохраняется"),
+            )
+            .unwrap();
+        assert_eq!(probes.get(), 1);
+        assert_eq!(result, (1, false));
+    }
+
+    #[test]
+    fn a_refused_click_waits_until_the_button_becomes_clickable() {
+        let recipe: Scenario = serde_json::from_str(
+            r#"{"name":"Тест","steps":[{"op":"find_any","selectors":[{"package":"io.phonehub.usb","text":"Далее"}],"action":"click","timeout_ms":2000}]}"#,
+        )
+        .unwrap();
+        let attempts = std::cell::Cell::new(0);
+        recipe
+            .run_mode(
+                "",
+                None,
+                false,
+                || false,
+                |_, _, _| {},
+                |cmd| {
+                    if cmd.starts_with("click ") {
+                        attempts.set(attempts.get() + 1);
+                        if attempts.get() < 3 {
+                            return Err(
+                                "java.lang.IllegalStateException: Элемент нельзя нажать".into(),
+                            );
+                        }
+                        return Ok("OK".into());
+                    }
+                    Ok(if cmd.starts_with("exists ") { "yes".into() } else { "[]".into() })
+                },
+            )
+            .unwrap();
+        assert_eq!(attempts.get(), 3);
+    }
+
+    #[test]
+    fn a_permanently_unclickable_element_fails_the_step() {
+        let recipe: Scenario = serde_json::from_str(
+            r#"{"name":"Тест","steps":[{"op":"find_any","selectors":[{"package":"io.phonehub.usb","text":"Далее"}],"action":"click","timeout_ms":100}]}"#,
+        )
+        .unwrap();
+        let error = recipe
+            .run_mode(
+                "",
+                None,
+                false,
+                || false,
+                |_, _, _| {},
+                |cmd| {
+                    if cmd.starts_with("click ") {
+                        return Err("Элемент нельзя нажать".into());
+                    }
+                    if cmd.starts_with("tap_node ") {
+                        return Err("Unknown command".into());
+                    }
+                    Ok(if cmd.starts_with("exists ") { "yes".into() } else { "[]".into() })
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("нельзя нажать"), "{error}");
+    }
+
+    #[test]
+    fn an_unclickable_button_is_tapped_by_coordinates_after_the_wait() {
+        let recipe: Scenario = serde_json::from_str(
+            r#"{"name":"Тест","steps":[{"op":"find_any","selectors":[{"package":"io.phonehub.usb","text":"Далее"}],"action":"click","timeout_ms":300}]}"#,
+        )
+        .unwrap();
+        let taps = std::cell::Cell::new(0);
+        recipe
+            .run_mode(
+                "",
+                None,
+                false,
+                || false,
+                |_, _, _| {},
+                |cmd| {
+                    if cmd.starts_with("click ") {
+                        return Err("Элемент нельзя нажать".into());
+                    }
+                    if cmd.starts_with("tap_node ") {
+                        taps.set(taps.get() + 1);
+                        return Ok("OK".into());
+                    }
+                    Ok(if cmd.starts_with("exists ") { "yes".into() } else { "[]".into() })
+                },
+            )
+            .unwrap();
+        assert_eq!(taps.get(), 1);
+    }
+
+    #[test]
+    fn editor_advance_tries_another_matching_button_when_the_first_has_no_effect() {
+        let recipe: Scenario = serde_json::from_str(
+            r#"{"name":"Тест","steps":[{"op":"advance_editor","ready":[{"package":"io.phonehub.usb","id":"caption_edit"}],"next":[{"package":"io.phonehub.usb","id":"ojk"},{"package":"io.phonehub.usb","text":"Далее"}],"timeout_ms":1000,"max_steps":3}]}"#,
+        )
+        .unwrap();
+        let editor = serde_json::json!([
+            {"package":"io.phonehub.usb","id":"io.phonehub.usb:id/ojk","text":"Далее","clickable":true},
+            {"package":"io.phonehub.usb","id":"io.phonehub.usb:id/jkd","text":"Далее","clickable":true}
+        ]);
+        let description = serde_json::json!([
+            {"package":"io.phonehub.usb","id":"io.phonehub.usb:id/caption_edit","text":"Описание"}
+        ]);
+        let clicks = std::cell::RefCell::new(Vec::<String>::new());
+        let screen = |clicks: &std::cell::RefCell<Vec<String>>| {
+            if clicks.borrow().len() >= 2 {
+                description.clone()
+            } else {
+                editor.clone()
+            }
+        };
+        recipe
+            .run_mode(
+                "",
+                None,
+                false,
+                || false,
+                |_, _, _| {},
+                |cmd| {
+                    if let Some(payload) = cmd.strip_prefix("click ") {
+                        let selector: serde_json::Value = serde_json::from_str(payload)?;
+                        clicks
+                            .borrow_mut()
+                            .push(selector["id"].as_str().unwrap_or_default().to_owned());
+                        return Ok("OK".into());
+                    }
+                    if cmd == "tree" {
+                        return Ok(screen(&clicks).to_string());
+                    }
+                    if let Some(payload) = cmd.strip_prefix("exists ") {
+                        let selector: serde_json::Value = serde_json::from_str(payload)?;
+                        let nodes = screen(&clicks);
+                        let hit = nodes.as_array().is_some_and(|nodes| {
+                            nodes.iter().any(|node| {
+                                selector["id"].as_str().is_none_or(|id| {
+                                    let node_id = node["id"].as_str().unwrap_or_default();
+                                    node_id == id || node_id.rsplit('/').next() == Some(id)
+                                }) && selector["text"]
+                                    .as_str()
+                                    .is_none_or(|text| node["text"].as_str() == Some(text))
+                                    && selector["contains"].as_str().is_none_or(|part| {
+                                        node["text"].as_str().unwrap_or_default().contains(part)
+                                    })
+                                    && selector["clickable"]
+                                        .as_bool()
+                                        .is_none_or(|want| node["clickable"].as_bool() == Some(want))
+                            })
+                        });
+                        return Ok(if hit { "yes".into() } else { "no".into() });
+                    }
+                    Ok("[]".into())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            *clicks.borrow(),
+            ["io.phonehub.usb:id/ojk", "io.phonehub.usb:id/jkd"]
+        );
+    }
+
+    #[test]
+    fn editor_advance_skips_a_button_the_agent_refuses() {
+        let recipe: Scenario = serde_json::from_str(
+            r#"{"name":"Тест","steps":[{"op":"advance_editor","ready":[{"package":"io.phonehub.usb","id":"caption_edit"}],"next":[{"package":"io.phonehub.usb","id":"ojk"},{"package":"io.phonehub.usb","text":"Далее"}],"timeout_ms":1000,"max_steps":3}]}"#,
+        )
+        .unwrap();
+        let editor = serde_json::json!([
+            {"package":"io.phonehub.usb","id":"io.phonehub.usb:id/ojk","text":"Далее","clickable":true},
+            {"package":"io.phonehub.usb","id":"io.phonehub.usb:id/jkd","text":"Далее","clickable":true}
+        ]);
+        let description = serde_json::json!([
+            {"package":"io.phonehub.usb","id":"io.phonehub.usb:id/caption_edit","text":"Описание"}
+        ]);
+        let clicks = std::cell::RefCell::new(Vec::<String>::new());
+        recipe
+            .run_mode(
+                "",
+                None,
+                false,
+                || false,
+                |_, _, _| {},
+                |cmd| {
+                    let nodes = if clicks.borrow().is_empty() {
+                        &editor
+                    } else {
+                        &description
+                    };
+                    if let Some(payload) = cmd.strip_prefix("click ") {
+                        let selector: serde_json::Value = serde_json::from_str(payload)?;
+                        let id = selector["id"].as_str().unwrap_or_default().to_owned();
+                        if id.ends_with("/ojk") {
+                            return Err(
+                                "java.lang.IllegalStateException: Элемент нельзя нажать".into(),
+                            );
+                        }
+                        clicks.borrow_mut().push(id);
+                        return Ok("OK".into());
+                    }
+                    if cmd == "tree" {
+                        return Ok(nodes.to_string());
+                    }
+                    if let Some(payload) = cmd.strip_prefix("exists ") {
+                        let selector: serde_json::Value = serde_json::from_str(payload)?;
+                        let hit = nodes.as_array().is_some_and(|nodes| {
+                            nodes.iter().any(|node| {
+                                selector["id"].as_str().is_none_or(|id| {
+                                    let node_id = node["id"].as_str().unwrap_or_default();
+                                    node_id == id || node_id.rsplit('/').next() == Some(id)
+                                }) && selector["text"]
+                                    .as_str()
+                                    .is_none_or(|text| node["text"].as_str() == Some(text))
+                                    && selector["clickable"]
+                                        .as_bool()
+                                        .is_none_or(|want| node["clickable"].as_bool() == Some(want))
+                            })
+                        });
+                        return Ok(if hit { "yes".into() } else { "no".into() });
+                    }
+                    Ok("[]".into())
+                },
+            )
+            .unwrap();
+        assert_eq!(*clicks.borrow(), ["io.phonehub.usb:id/jkd"]);
+    }
+
+    #[test]
+    fn editor_advance_waits_for_a_slow_transition_instead_of_trying_another_button() {
+        let recipe: Scenario = serde_json::from_str(
+            r#"{"name":"Тест","steps":[{"op":"advance_editor","ready":[{"package":"io.phonehub.usb","id":"caption_edit"}],"next":[{"package":"io.phonehub.usb","text":"Далее"}],"timeout_ms":1000,"max_steps":3}]}"#,
+        )
+        .unwrap();
+        let editor = serde_json::json!([
+            {"package":"io.phonehub.usb","id":"io.phonehub.usb:id/jkd","text":"Далее","clickable":true}
+        ]);
+        let description = serde_json::json!([
+            {"package":"io.phonehub.usb","id":"io.phonehub.usb:id/caption_edit","text":"Описание"}
+        ]);
+        let clicked_at = std::cell::Cell::new(None::<std::time::Instant>);
+        let clicks = std::cell::Cell::new(0usize);
+        recipe
+            .run_mode(
+                "",
+                None,
+                false,
+                || false,
+                |_, _, _| {},
+                |cmd| {
+                    if cmd.starts_with("click ") {
+                        clicks.set(clicks.get() + 1);
+                        clicked_at.set(Some(std::time::Instant::now()));
+                        return Ok("OK".into());
+                    }
+                    // Экран меняется только через 1,2 с после нажатия.
+                    let moved = clicked_at
+                        .get()
+                        .is_some_and(|at| at.elapsed() >= std::time::Duration::from_millis(1200));
+                    let nodes = if moved { &description } else { &editor };
+                    if cmd == "tree" {
+                        return Ok(nodes.to_string());
+                    }
+                    if let Some(payload) = cmd.strip_prefix("exists ") {
+                        let selector: serde_json::Value = serde_json::from_str(payload)?;
+                        let hit = nodes.as_array().is_some_and(|nodes| {
+                            nodes.iter().any(|node| {
+                                selector["id"].as_str().is_none_or(|id| {
+                                    let node_id = node["id"].as_str().unwrap_or_default();
+                                    node_id == id || node_id.rsplit('/').next() == Some(id)
+                                }) && selector["text"]
+                                    .as_str()
+                                    .is_none_or(|text| node["text"].as_str() == Some(text))
+                            })
+                        });
+                        return Ok(if hit { "yes".into() } else { "no".into() });
+                    }
+                    Ok("[]".into())
+                },
+            )
+            .unwrap();
+        assert_eq!(clicks.get(), 1);
+    }
+
+    #[test]
+    fn editor_advance_accepts_the_only_input_field_when_the_route_label_is_outdated() {
+        let recipe: Scenario = serde_json::from_str(
+            r#"{"name":"Тест","steps":[{"op":"advance_editor","ready":[{"package":"io.phonehub.usb","id":"caption_edit"}],"next":[{"package":"io.phonehub.usb","text":"Далее"}],"timeout_ms":500,"max_steps":3}]}"#,
+        )
+        .unwrap();
+        let editor = serde_json::json!([
+            {"package":"io.phonehub.usb","id":"io.phonehub.usb:id/jkd","text":"Далее","clickable":true}
+        ]);
+        let description = serde_json::json!([
+            {"package":"io.phonehub.usb","id":"io.phonehub.usb:id/dzp","text":"Добавьте описание...","clickable":true,"editable":true},
+            {"package":"io.phonehub.usb","id":"io.phonehub.usb:id/lj5","description":"Опубликовать","clickable":true}
+        ]);
+        let clicks = std::cell::Cell::new(0);
+        recipe
+            .run_mode(
+                "",
+                None,
+                false,
+                || false,
+                |_, _, _| {},
+                |cmd| {
+                    if cmd.starts_with("click ") {
+                        clicks.set(clicks.get() + 1);
+                        return Ok("OK".into());
+                    }
+                    let nodes = if clicks.get() == 0 { &editor } else { &description };
+                    if cmd == "tree" {
+                        return Ok(nodes.to_string());
+                    }
+                    if let Some(payload) = cmd.strip_prefix("exists ") {
+                        let selector: serde_json::Value = serde_json::from_str(payload)?;
+                        let hit = nodes.as_array().is_some_and(|nodes| {
+                            nodes.iter().any(|node| {
+                                selector["id"].as_str().is_none_or(|id| {
+                                    let node_id = node["id"].as_str().unwrap_or_default();
+                                    node_id == id || node_id.rsplit('/').next() == Some(id)
+                                }) && selector["text"]
+                                    .as_str()
+                                    .is_none_or(|text| node["text"].as_str() == Some(text))
+                                    && selector["clickable"]
+                                        .as_bool()
+                                        .is_none_or(|want| node["clickable"].as_bool() == Some(want))
+                            })
+                        });
+                        return Ok(if hit { "yes".into() } else { "no".into() });
+                    }
+                    Ok("[]".into())
+                },
+            )
+            .unwrap();
+        assert_eq!(clicks.get(), 1);
+    }
+
+    #[test]
+    fn editor_advance_fails_when_two_input_fields_appear_without_the_route_label() {
+        let recipe: Scenario = serde_json::from_str(
+            r#"{"name":"Тест","steps":[{"op":"advance_editor","ready":[{"package":"io.phonehub.usb","id":"caption_edit"}],"next":[{"package":"io.phonehub.usb","text":"Далее"}],"timeout_ms":300,"max_steps":3}]}"#,
+        )
+        .unwrap();
+        let description = serde_json::json!([
+            {"package":"io.phonehub.usb","id":"io.phonehub.usb:id/dzp","text":"Добавьте описание...","editable":true},
+            {"package":"io.phonehub.usb","id":"io.phonehub.usb:id/title","text":"Название","editable":true}
+        ]);
+        let error = recipe
+            .run_mode(
+                "",
+                None,
+                false,
+                || false,
+                |_, _, _| {},
+                |cmd| {
+                    if cmd == "tree" {
+                        return Ok(description.to_string());
+                    }
+                    Ok(if cmd.starts_with("exists ") { "no".into() } else { "[]".into() })
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("не найдены"), "{error}");
+    }
+
+    #[test]
+    fn fill_field_uses_the_only_input_field_when_the_route_label_is_outdated() {
+        let recipe: Scenario = serde_json::from_str(
+            r#"{"name":"Тест","steps":[{"op":"fill_field","selectors":[{"package":"io.phonehub.usb","id":"caption_edit"}],"field":"caption","timeout_ms":300}]}"#,
+        )
+        .unwrap();
+        let description = serde_json::json!([
+            {"package":"io.phonehub.usb","id":"io.phonehub.usb:id/dzp","text":"Добавьте описание...","clickable":true,"editable":true},
+            {"package":"io.phonehub.usb","id":"io.phonehub.usb:id/lj5","description":"Опубликовать","clickable":true}
+        ]);
+        let filled = std::cell::RefCell::new(String::new());
+        recipe
+            .run_mode(
+                "Подпись",
+                None,
+                false,
+                || false,
+                |_, _, _| {},
+                |cmd| {
+                    if let Some(payload) = cmd.strip_prefix("fill_field ") {
+                        *filled.borrow_mut() = payload.to_owned();
+                        return Ok("OK".into());
+                    }
+                    if cmd == "tree" {
+                        return Ok(description.to_string());
+                    }
+                    Ok(if cmd.starts_with("exists ") { "no".into() } else { "[]".into() })
+                },
+            )
+            .unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(filled.borrow().as_str()).unwrap();
+        assert_eq!(payload["value"], "Подпись");
+        assert_eq!(payload["selector"]["id"], "io.phonehub.usb:id/dzp");
+        assert_eq!(payload["selector"]["text"], "Добавьте описание...");
+    }
 }
+

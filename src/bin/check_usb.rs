@@ -40,6 +40,36 @@ mod usb {
     mod deepseek {
         include!("diagnostics/deepseek_pilot.rs");
     }
+    /// Живой прогон задания с моделью: события печатаются по мере поступления.
+    fn run_live(
+        link: &Link,
+        request: &crate::jobs::Run,
+        vision: &crate::api::VisionSlot,
+    ) -> Result<String> {
+        let (events, logs) = std::sync::mpsc::channel();
+        let printer = std::thread::spawn(move || {
+            for event in logs {
+                match event {
+                    Event::Progress(line) => println!("{line}"),
+                    Event::FeedReport(_, report) => println!(
+                        "Отчёт ленты: {}",
+                        serde_json::to_string(&report).unwrap_or_default()
+                    ),
+                    Event::Analytics(_, snapshot) => println!(
+                        "Снимок статистики: {}",
+                        serde_json::to_string(&snapshot).unwrap_or_default()
+                    ),
+                    Event::Diagnostic(kind, data) => println!("Диагностика {kind}: {data}"),
+                    _ => {}
+                }
+            }
+        });
+        let result = link.run_job(request, &events, vision, || false);
+        drop(events);
+        let _ = printer.join();
+        result
+    }
+
     pub fn test() -> Result<()> {
         if std::env::args().nth(1).as_deref() == Some("network-pilot") {
             let address = std::env::args()
@@ -150,8 +180,7 @@ mod usb {
                 let target = std::env::args()
                     .nth(2)
                     .ok_or("Pass a platform, for example shorts")?;
-                let platform: crate::posting::Platform =
-                    serde_json::from_value(serde_json::Value::String(target))?;
+                let platform = crate::posting_platform(&target)?;
                 let routes = std::env::args().nth(3).map_or_else(Default::default, |reference| {
                     std::collections::BTreeMap::from([(platform, reference)])
                 });
@@ -179,13 +208,163 @@ mod usb {
                         snapshot: None,
                     },
                 };
-                let (events, logs) = std::sync::mpsc::channel();
-                let result = link.run_job(&request, &events, &Default::default(), || false);
-                for event in logs.try_iter() {
-                    if let Event::Progress(progress) = event {
-                        println!("{progress}");
+                let vision = crate::model_slot();
+                let result = run_live(&link, &request, &vision);
+                println!("{}", result?);
+                return Ok(());
+            }
+            if mode == "feed" {
+                let target = std::env::args()
+                    .nth(2)
+                    .ok_or("Pass a platform: tiktok, shorts or reels")?;
+                let minutes: u32 = std::env::args()
+                    .nth(3)
+                    .ok_or("Pass minutes, 1..240")?
+                    .parse()?;
+                let human = std::env::args().nth(4).is_some_and(|value| value == "human");
+                let platform = crate::feed_platform(&target)?;
+                link.ping()?;
+                let vision = crate::model_slot();
+                let request = crate::jobs::Run {
+                    id: 0,
+                    generation: 0,
+                    feed_history: Default::default(),
+                    job: crate::jobs::Job {
+                        phone: link.identity().ok_or("APK did not return an identity")?,
+                        model: String::new(),
+                        path: String::new(),
+                        at: crate::jobs::now(),
+                        status: crate::jobs::Status::Running,
+                        scenario: None,
+                        caption: String::new(),
+                        repeat_minutes: 0,
+                        rule_id: None,
+                        feed: Some(crate::feed::Config {
+                            platform,
+                            minutes,
+                            preferences: crate::feed::Interests {
+                                behavior: crate::feed::Behavior {
+                                    human,
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                            lock_after: false,
+                            open_app: true,
+                            recover: true,
+                            vision: true,
+                            background: false,
+                        }),
+                        feed_report: None,
+                        publication: None,
+                        result: None,
+                        analytics: None,
+                        snapshot: None,
+                    },
+                };
+                let result = run_live(&link, &request, &vision);
+                println!("{}", result?);
+                return Ok(());
+            }
+            if mode == "stats" {
+                let target = std::env::args()
+                    .nth(2)
+                    .ok_or("Pass a platform, for example shorts")?;
+                let platform = crate::posting_platform(&target)?;
+                let period = std::env::args()
+                    .nth(3)
+                    .filter(|value| !value.trim().is_empty());
+                let account = std::env::args().nth(4).unwrap_or_default();
+                link.ping()?;
+                let vision = crate::model_slot();
+                let request = crate::jobs::Run {
+                    id: 0,
+                    generation: 0,
+                    feed_history: Default::default(),
+                    job: crate::jobs::Job {
+                        phone: link.identity().ok_or("APK did not return an identity")?,
+                        model: String::new(),
+                        path: String::new(),
+                        at: crate::jobs::now(),
+                        status: crate::jobs::Status::Running,
+                        scenario: None,
+                        caption: String::new(),
+                        repeat_minutes: 0,
+                        rule_id: None,
+                        feed: None,
+                        feed_report: None,
+                        publication: None,
+                        result: None,
+                        analytics: Some(crate::analytics::Config {
+                            platform,
+                            open_dashboard: true,
+                            expected_account: account,
+                            expected_post: None,
+                            period,
+                        }),
+                        snapshot: None,
+                    },
+                };
+                let result = run_live(&link, &request, &vision);
+                println!("{}", result?);
+                return Ok(());
+            }
+            if mode == "publish" {
+                let target = std::env::args()
+                    .nth(2)
+                    .ok_or("Pass a platform, for example shorts")?;
+                let platform = crate::posting_platform(&target)?;
+                let file = std::env::args().nth(3).ok_or("Pass a local video file")?;
+                let caption = std::env::args()
+                    .nth(4)
+                    .unwrap_or_else(|| "Тестовая публикация PhoneHub".into());
+                let reference = std::env::args()
+                    .nth(5)
+                    .unwrap_or_else(|| platform.default_route().to_owned());
+                let (fingerprint, size) =
+                    crate::posting::fingerprint(std::path::Path::new(&file), || false)?;
+                let mut route = crate::scenario::load_ref(&reference)?;
+                for step in &mut route.steps {
+                    if let crate::scenario::Step::SetAudience { choice, .. } = step {
+                        *choice = Some(false);
                     }
                 }
+                let plan = crate::posting::Plan {
+                    platform,
+                    mode: crate::posting::Mode::Publish,
+                    fingerprint,
+                    size,
+                    manual_start: false,
+                    telegram: None,
+                    telegram_request: None,
+                    cover: None,
+                };
+                crate::posting::validate_route(&route, platform, crate::posting::Mode::Publish)?;
+                link.ping()?;
+                let vision = crate::model_slot();
+                let request = crate::jobs::Run {
+                    id: 0,
+                    generation: 0,
+                    feed_history: Default::default(),
+                    job: crate::jobs::Job {
+                        phone: link.identity().ok_or("APK did not return an identity")?,
+                        model: String::new(),
+                        path: file,
+                        at: crate::jobs::now(),
+                        status: crate::jobs::Status::Running,
+                        scenario: Some(route),
+                        caption,
+                        repeat_minutes: 0,
+                        rule_id: None,
+                        feed: None,
+                        feed_report: None,
+                        publication: Some(plan),
+                        result: None,
+                        analytics: None,
+                        snapshot: None,
+                    },
+                };
+                let result = run_live(&link, &request, &vision);
                 println!("{}", result?);
                 return Ok(());
             }
@@ -236,6 +415,20 @@ mod usb {
                 let command = std::env::args().nth(2).ok_or("Pass a USB command")?;
                 println!("{}", link.read_tree_command(&command)?);
             }
+            if mode == "expand" {
+                link.ping()?;
+                let package = std::env::args().nth(2).ok_or("Pass a package")?;
+                let mut send = |cmd: &str| link.read_tree_command(cmd);
+                let state = crate::escape::expand_window(&package, &mut send)?;
+                println!(
+                    "{}",
+                    match state {
+                        None => "Приложения нет на экране",
+                        Some(true) => "Окно на весь экран",
+                        Some(false) => "Развернуть не удалось",
+                    }
+                );
+            }
             if mode == "verify-upload" {
                 use std::path::Path;
                 let file = std::env::args().nth(2).ok_or("Pass local test file")?;
@@ -283,9 +476,44 @@ mod usb {
                 link.ping()?;
                 let mut jpeg = Vec::new();
                 link.request("shot", &mut jpeg)?;
-                image::load_from_memory(&jpeg)?
-                    .thumbnail(270, 600)
-                    .save("target/test-preview.jpg")?;
+                let frame = image::load_from_memory(&jpeg)?;
+                // view x y w h [путь]: вырезка в полном разрешении для мелких надписей.
+                // view x y w h [путь]: вырезка в полном разрешении для мелких надписей.
+                let given: Vec<String> = std::env::args().skip(2).take(4).collect();
+                let crop: Option<[u32; 4]> = if given.is_empty() {
+                    None
+                } else {
+                    let parsed: Vec<u32> = given
+                        .iter()
+                        .map(|value| value.parse())
+                        .collect::<std::result::Result<Vec<u32>, _>>()
+                        .map_err(|_| "Вырезка: нужны четыре числа x y w h")?;
+                    let [x, y, width, height]: [u32; 4] = parsed
+                        .try_into()
+                        .map_err(|_| "Вырезка: нужны четыре числа x y w h")?;
+                    if width == 0
+                        || height == 0
+                        || x >= frame.width()
+                        || y >= frame.height()
+                    {
+                        return Err("Вырезка выходит за границы снимка".into());
+                    }
+                    Some([x, y, width, height])
+                };
+                match crop {
+                    Some([x, y, width, height]) => {
+                        let path = std::env::args()
+                            .nth(6)
+                            .unwrap_or_else(|| "target/test-crop.jpg".into());
+                        let width = width.min(frame.width() - x);
+                        let height = height.min(frame.height() - y);
+                        frame.crop_imm(x, y, width, height).save(&path)?;
+                        println!("Вырезка сохранена · {path}");
+                    }
+                    None => {
+                        frame.thumbnail(270, 600).save("target/test-preview.jpg")?;
+                    }
+                }
             }
             if mode == "gestures" {
                 link.ping()?;
@@ -362,7 +590,81 @@ mod usb {
 }
 #[path = "../winusb.rs"]
 mod winusb;
+
+/// Подключить модель из настроек приложения. Ключ берётся из переменной
+/// окружения или из защищённого хранилища Windows и в вывод не попадает.
+fn model_slot() -> api::VisionSlot {
+    let slot = api::VisionSlot::default();
+    if std::env::var_os("PHONEHUB_NO_MODEL").is_some() {
+        println!("Модель: выключена переменной PHONEHUB_NO_MODEL");
+        return slot;
+    }
+    match api::Settings::load() {
+        Ok(settings) => match settings.frames_client() {
+            Ok(client) => {
+                println!("Модель: {}", client.label());
+                if let Ok(mut guard) = slot.write() {
+                    *guard = Some(std::sync::Arc::new(client));
+                }
+            }
+            Err(error) => println!("Модель не подключена: {error}"),
+        },
+        Err(error) => println!("Настройки модели недоступны: {error}"),
+    }
+    slot
+}
+
+fn posting_platform(
+    value: &str,
+) -> Result<crate::posting::Platform, Box<dyn std::error::Error>> {
+    use crate::posting::Platform;
+    Ok(match value.trim().to_lowercase().as_str() {
+        "tiktok" | "tik_tok" => Platform::TikTok,
+        "reels" | "instagram" => Platform::Reels,
+        "shorts" | "youtube" => Platform::Shorts,
+        "facebook" => Platform::Facebook,
+        "threads" => Platform::Threads,
+        _ => return Err(format!("Неизвестная площадка: {value}").into()),
+    })
+}
+
+fn feed_platform(value: &str) -> Result<crate::feed::Platform, Box<dyn std::error::Error>> {
+    use crate::feed::Platform;
+    Ok(match value.trim().to_lowercase().as_str() {
+        "tiktok" | "tik_tok" => Platform::TikTok,
+        "reels" | "instagram" => Platform::Reels,
+        "shorts" | "youtube" => Platform::Shorts,
+        _ => return Err(format!("Лента поддерживает tiktok, shorts и reels, а не {value}").into()),
+    })
+}
+
 fn main() -> usb::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("deepseek-status") {
+        let settings = api::Settings::load()
+            .map_err(|error| format!("Настройки модели недоступны: {error}"))?;
+        println!("Адрес: {}", settings.address());
+        println!("Модель: {}", settings.effective_model());
+        println!(
+            "Ключ: {}",
+            if settings.has_key() {
+                "сохранён в защищённом виде"
+            } else {
+                "только из переменной окружения"
+            }
+        );
+        let key = settings.effective_key()?;
+        let started = std::time::Instant::now();
+        match api::check(
+            &settings.address(),
+            &settings.effective_model(),
+            &key,
+            "Проверка зрения PhoneHub",
+        ) {
+            Ok(message) => println!("{message} · {:?}", started.elapsed()),
+            Err(error) => return Err(format!("Модель не ответила: {error}").into()),
+        }
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("deepseek-check") {
         let token = api::configured_key(api::DEEPSEEK_URL);
         let result = api::check(

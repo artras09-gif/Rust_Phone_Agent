@@ -7,6 +7,8 @@ pub fn tracked(kind: &str) -> bool {
         "tap"
             | "swipe"
             | "click"
+            | "tap_node"
+            | "tap_point"
             | "check_click"
             | "cover_choose"
             | "studio_content"

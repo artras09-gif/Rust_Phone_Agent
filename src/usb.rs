@@ -13,6 +13,20 @@ use std::{
     time::{Duration, Instant},
 };
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Ответ агента с ошибкой: команда получена и отклонена, экран не изменён.
+/// Отказ «нажать нельзя» — обычный исход шага, а не неизвестное состояние
+/// телефона: канал после него продолжает работать.
+#[derive(Debug)]
+struct Rejected(String);
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Rejected {}
 type Handle = DeviceHandle<GlobalContext>;
 const TIME: Duration = Duration::from_secs(12);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -20,14 +34,14 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 #[derive(Clone, Copy)]
 enum CheckObstacle {
     Navigation,
-    AmbiguousMedia,
+    MissingMedia,
 }
 
 impl CheckObstacle {
     fn summary(self) -> &'static str {
         match self {
             Self::Navigation => "До передачи тестового файла не найден ожидаемый экран",
-            Self::AmbiguousMedia => "Галерея не позволяет однозначно определить тестовый ролик",
+            Self::MissingMedia => "Свежий ролик в галерее не совпал с тестовым",
         }
     }
 }
@@ -301,6 +315,7 @@ fn may_change_phone(tag: u8, data: &[u8]) -> bool {
             | b"features"
             | b"state"
             | b"tree"
+            | b"tree_full"
             | b"exists"
             | b"shot"
             | b"preview"
@@ -419,7 +434,11 @@ impl Link {
             let payload = &v[3..3 + len];
             match v[0] {
                 b'O' => return Ok(String::from_utf8_lossy(payload).into_owned()),
-                b'E' => return Err(String::from_utf8_lossy(payload).into_owned().into()),
+                b'E' => {
+                    return Err(Box::new(Rejected(
+                        String::from_utf8_lossy(payload).into_owned(),
+                    )))
+                }
                 b'D' => {
                     total += len;
                     if matches!(cmd, "ping" | "identity" | "features") {
@@ -427,7 +446,7 @@ impl Link {
                     }
                     if matches!(
                         cmd,
-                        "shot" | "tree" | "preview" | "files" | "links" | "cover_tree"
+                        "shot" | "tree" | "tree_full" | "preview" | "files" | "links" | "cover_tree"
                     ) && total > 32000000
                     {
                         return Err("Image too large".into());
@@ -448,9 +467,16 @@ impl Link {
             let id = store.record(phone, kind)?;
             let wire = format!("run_once {id} {cmd}");
             let previous = self.unconfirmed_change.replace(true);
-            let response = self
-                .request(&wire, &mut std::io::sink())
-                .map_err(|error| format!("Проверьте телефон · команда {id} · {error}"))?;
+            let response = match self.request(&wire, &mut std::io::sink()) {
+                Ok(response) => response,
+                Err(error) if error.downcast_ref::<Rejected>().is_some() => {
+                    self.unconfirmed_change.set(previous);
+                    return Err(error);
+                }
+                Err(error) => {
+                    return Err(format!("Проверьте телефон · команда {id} · {error}").into())
+                }
+            };
             let result = response
                 .strip_prefix(id.as_str())
                 .and_then(|value| value.strip_prefix(' '))
@@ -462,7 +488,11 @@ impl Link {
             return Ok(result.to_owned());
         }
         let result = self.request(cmd, &mut std::io::sink());
-        if result.is_err() && may_change_phone(b'C', cmd.as_bytes()) {
+        let rejected = result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.downcast_ref::<Rejected>().is_some());
+        if result.is_err() && !rejected && may_change_phone(b'C', cmd.as_bytes()) {
             self.unconfirmed_change.set(true);
         }
         result
@@ -583,6 +613,10 @@ impl Link {
                 "cover_v1" => result.cover = true,
                 "studio_cover_v1" => result.studio_cover = true,
                 "close" => result.close = true,
+                "tap_node_v1" => result.tap_node = true,
+                "tree_full_v1" => result.tree_full = true,
+                "tap_point_v1" => result.tap_point = true,
+                "gesture_ms_v1" => result.gesture_ms = true,
                 _ => {}
             }
         }
@@ -718,7 +752,7 @@ impl Link {
             self.wait_for_share_target(target)?;
             return Ok(response);
         }
-        if matches!(command, "tree" | "cover_tree") {
+        if matches!(command, "tree" | "cover_tree" | "tree_full" | "files") {
             let mut content = Vec::new();
             self.request(command, &mut content)?;
             Ok(String::from_utf8(content)?)
@@ -782,7 +816,7 @@ impl Link {
             "com.google.android.youtube" => "YouTube",
             "com.instagram.android" => "Instagram",
             PHONEHUB => "PhoneHub USB",
-            _ => return self.command(&command),
+            _ => return self.open_other_app(package),
         };
         self.unlock_by_swipe()?;
         if self.display_state()?.package == package {
@@ -855,6 +889,48 @@ impl Link {
         )
     }
 
+    /// Приложение, которого нет в списке площадок: MIUI отклоняет фоновый
+    /// запуск, пока сам агент не на переднем плане. Сначала выводим агента,
+    /// потом открываем цель и ждём её на экране.
+    fn open_other_app(&self, package: &str) -> Result<String> {
+        const PHONEHUB: &str = "io.phonehub.usb";
+        const LAUNCHER: &str = "com.miui.home";
+        let command = format!("open {package}");
+        self.unlock_by_swipe()?;
+        if self.display_state()?.package == package {
+            return Ok("Приложение уже открыто".into());
+        }
+        self.command(&command)?;
+        if self.wait_for_package(package, Duration::from_secs(3))? {
+            return Ok("Приложение открыто".into());
+        }
+        // Сам агент тоже может быть запущен только из недавних или с рабочего
+        // стола — поэтому он выходит на передний план через open_app.
+        self.open_app(PHONEHUB)?;
+        self.command(&command)?;
+        if self.wait_for_package(package, Duration::from_secs(10))? {
+            return Ok("Приложение открыто из PhoneHub".into());
+        }
+        for title in other_app_titles(package) {
+            self.command("recent")?;
+            if !self.wait_for_package(LAUNCHER, Duration::from_secs(2))? {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(550));
+            let tree = self.read_tree_command("tree")?;
+            if let Some(selector) = recent_card(&tree, title)? {
+                self.command(&format!("click {selector}"))?;
+                if self.wait_for_package(package, Duration::from_secs(5))? {
+                    return Ok("Приложение открыто из недавних".into());
+                }
+            }
+        }
+        Err(format!(
+            "Android не открыл {package}. Откройте приложение на телефоне и повторите"
+        )
+        .into())
+    }
+
     fn review_feed_frame(
         &self,
         config: &crate::feed::Config,
@@ -866,20 +942,25 @@ impl Link {
         let Some(client) = client.filter(|client| client.active()) else {
             return Ok(None);
         };
-        let current_caption =
-            || crate::feed::frame_context(config.platform, |cmd| self.read_tree_command(cmd));
-        if cancelled() || current_caption()?.as_deref() != Some(caption) {
+        if cancelled() {
             return Ok(None);
         }
-        let Some(request) = client.wait_for_frame(client.queue_wait(), cancelled) else {
+        let started = Instant::now();
+        let deadline = started + FRAME_BUDGET;
+        let mut stages: Vec<(&str, u128)> = Vec::new();
+        // Слот без ожидания: занятая модель не держит кадр.
+        let Some(request) = client.wait_for_frame(Duration::ZERO, cancelled) else {
             return Ok(None);
         };
-        if current_caption()?.as_deref() != Some(caption) {
-            return Ok(None);
-        }
+        stages.push(("slot", started.elapsed().as_millis()));
         let mut frame = Vec::new();
         self.request("shot", &mut frame)?;
-        if cancelled() || !client.active() || current_caption()?.as_deref() != Some(caption) {
+        let bytes = frame.len();
+        stages.push(("shot", started.elapsed().as_millis()));
+        // Снимок уже занял бюджет — модель не спрашивается.
+        if cancelled() || !client.active() || started.elapsed() >= FRAME_BUDGET {
+            stages.push(("no_answer", started.elapsed().as_millis()));
+            trace_feed_frame(&stages, bytes, false);
             return Ok(None);
         }
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -887,26 +968,30 @@ impl Link {
         let platform = config.platform;
         let owned_caption = caption.to_owned();
         std::thread::spawn(move || {
-            let _ = sender.send(request.review(&frame, platform, &preferences, &owned_caption));
+            let _ = sender.send(request.review_once(
+                &frame,
+                platform,
+                &preferences,
+                &owned_caption,
+            ));
         });
-        loop {
-            if cancelled() || !client.active() {
-                return Ok(None);
-            }
-            match receiver.recv_timeout(Duration::from_millis(100)) {
-                Ok(result) => {
-                    if cancelled()
-                        || !client.active()
-                        || current_caption()?.as_deref() != Some(caption)
-                    {
-                        return Ok(None);
-                    }
-                    return result.map(Some).map_err(Into::into);
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            }
+        let Some(result) =
+            wait_within(&receiver, deadline, &|| cancelled() || !client.active())
+        else {
+            stages.push(("no_answer", started.elapsed().as_millis()));
+            trace_feed_frame(&stages, bytes, false);
+            return Ok(None);
+        };
+        stages.push(("model", started.elapsed().as_millis()));
+        // Пока модель думала, ролик мог смениться: ответ относится к другому кадру.
+        let current_caption =
+            || crate::feed::frame_context(config.platform, |cmd| self.read_tree_command(cmd));
+        if cancelled() || !client.active() || current_caption()?.as_deref() != Some(caption) {
+            return Ok(None);
         }
+        stages.push(("caption_after", started.elapsed().as_millis()));
+        trace_feed_frame(&stages, bytes, result.is_ok());
+        result.map(Some).map_err(Into::into)
     }
 
     fn record_feed_frame(
@@ -969,6 +1054,8 @@ crate::content::Store::profile()?.enqueue(phone, config.platform, caption, &jpeg
             mode: crate::escape::Mode::Dismiss,
             package: platform.package(),
             target: "лента роликов: вкладка ленты выбрана, ролик на весь экран",
+            error: "",
+            full: false,
             blocked: &blocked,
             visible: &|nodes: &[crate::escape::Node]| crate::feed::feed_visible(platform, nodes),
         };
@@ -1091,15 +1178,9 @@ crate::content::Store::profile()?.enqueue(phone, config.platform, caption, &jpeg
                 "{} • Сбор статистики",
                 config.platform.detail().0
             )));
-            let send = |cmd: &str| -> Result<String> {
-                if cmd == "tree" {
-                    let mut bytes = Vec::new();
-                    self.request(cmd, &mut bytes)?;
-                    Ok(String::from_utf8(bytes)?)
-                } else {
-                    Ok(self.command(cmd)?)
-                }
-            };
+            // Команды идут через общий обработчик: «открыть» и «разблокировать»
+            // он доводит до конца, а не просто отправляет агенту.
+            let send = |cmd: &str| -> Result<String> { Ok(self.read_tree_command(cmd)?) };
             let shot = || -> Result<Vec<u8>> {
                 let mut jpeg = Vec::new();
                 self.request("shot", &mut jpeg)?;
@@ -1118,15 +1199,23 @@ crate::content::Store::profile()?.enqueue(phone, config.platform, caption, &jpeg
                 .as_deref()
                 .and_then(crate::analytics::StatsPeriod::parse)
             {
-                Some(period) => crate::analytics::collect_period(
+                Some(period) => crate::analytics::collect_period_with_vision(
                     config,
                     period,
                     &cancelled,
                     send,
                     shot,
                     destination,
+                    vision,
                 )?,
-                None => crate::analytics::collect(config, &cancelled, send, shot, destination)?,
+                None => crate::analytics::collect_with_vision(
+                    config,
+                    &cancelled,
+                    send,
+                    shot,
+                    destination,
+                    vision,
+                )?,
             };
             let shown = snapshot.count();
             let _ = tx.send(Event::Analytics(job_id, snapshot));
@@ -1239,7 +1328,10 @@ crate::content::Store::profile()?.enqueue(phone, config.platform, caption, &jpeg
             let media_handed_off = Cell::new(false);
             let obstacle = Cell::new(None);
             let current_step = Cell::new(0);
+            let opened = Cell::new(false);
             let final_pressed = Cell::new(false);
+            let press_frames: PressFrames = std::cell::RefCell::new(Vec::new());
+            let press_at = Cell::new(None::<Instant>);
             let final_targets = scenario.blocked_targets();
             let latest_route = std::cell::RefCell::new(None::<crate::scenario::Scenario>);
             let blocked = if check_plan.is_some() || cover_asset.is_some() {
@@ -1341,51 +1433,116 @@ crate::content::Store::profile()?.enqueue(phone, config.platform, caption, &jpeg
                         Some(jpeg) => client.suggest_with_image(instructions, question, jpeg),
                         None => client.suggest(instructions, question),
                     };
-                let plan = crate::escape::Guide {
-                    mode: failure.mode,
-                    package: &goal.package,
-                    target: failure.target,
-                    blocked: failure.blocked,
-                    visible: &|nodes: &[crate::escape::Node]| crate::escape::visible(nodes, goal),
-                };
-                let outcome = crate::escape::guide(
-                    &plan,
-                    &mut send,
-                    &mut shot,
-                    &mut ask,
-                    &cancelled,
-                    |line| {
-                        let _ = tx.send(Event::Progress(line.to_owned()));
-                    },
-                )?;
-                if outcome.escaped {
-                    return Ok(crate::scenario::Recovery::Escaped);
-                }
-                let _ = tx.send(Event::Progress(format!(
-                    "Обход не выполнен · {}",
-                    outcome.reason
-                )));
-                if !failure
+                let editable = failure
                     .route
                     .steps
                     .get(failure.step - 1)
-                    .is_some_and(crate::escape::editable)
-                {
+                    .is_some_and(crate::escape::editable);
+                // Приложение на экране, а цель не видна: модель решает, помеха это
+                // или приложение обновилось. Помеху убирает обход, устаревший шаг
+                // исправляет починка маршрута.
+                let state: serde_json::Value = serde_json::from_str(&guarded("state")?)?;
+                let on_app = state["screen"] != false
+                    && state["locked"] != true
+                    && state["package"].as_str() == Some(goal.package.as_str());
+                let mut changed = false;
+                if editable && on_app {
+                    let tree = guarded("tree")?;
+                    let nodes: Vec<crate::escape::Node> =
+                        serde_json::from_str(&tree).unwrap_or_default();
+                    if !crate::escape::loading(&nodes) {
+                        let entries = crate::escape::menu(&nodes, goal, failure.blocked);
+                        let mut frame = Vec::new();
+                        if self.request("shot", &mut frame).is_err() {
+                            frame.clear();
+                        }
+                        let answer = ask(
+                            crate::escape::VERDICT_INSTRUCTIONS,
+                            &crate::escape::verdict_prompt(goal, failure.error, &entries),
+                            if frame.is_empty() {
+                                None
+                            } else {
+                                Some(frame.as_slice())
+                            },
+                        );
+                        changed = matches!(
+                            answer
+                                .ok()
+                                .and_then(|text| crate::escape::parse_verdict(&text).ok()),
+                            Some(crate::escape::Verdict::Changed)
+                        );
+                        let _ = tx.send(Event::Progress(format!(
+                            "DeepSeek • {}",
+                            if changed {
+                                "шаг маршрута устарел, исправляю"
+                            } else {
+                                "на экране помеха, обхожу"
+                            }
+                        )));
+                    }
+                }
+                if !changed {
+                    let plan = crate::escape::Guide {
+                        mode: failure.mode,
+                        package: &goal.package,
+                        target: failure.target,
+                        error: failure.error,
+                        full: self.capabilities().tree_full,
+                        blocked: failure.blocked,
+                        visible: &|nodes: &[crate::escape::Node]| crate::escape::visible(nodes, goal),
+                    };
+                    let outcome = crate::escape::guide(
+                        &plan,
+                        &mut send,
+                        &mut shot,
+                        &mut ask,
+                        &cancelled,
+                        |line| {
+                            let _ = tx.send(Event::Progress(line.to_owned()));
+                        },
+                    )?;
+                    if outcome.escaped {
+                        return Ok(crate::scenario::Recovery::Escaped);
+                    }
+                    let _ = tx.send(Event::Progress(format!(
+                        "Обход не выполнен · {}",
+                        outcome.reason
+                    )));
+                }
+                if !editable {
+                    return Ok(crate::scenario::Recovery::Unrecovered);
+                }
+                // Починка маршрута возможна только на экране самого приложения:
+                // если на экране чужая программа, дело не в маршруте.
+                let state: serde_json::Value = serde_json::from_str(&guarded("state")?)?;
+                if state["package"].as_str() != Some(goal.package.as_str()) {
                     return Ok(crate::scenario::Recovery::Unrecovered);
                 }
                 let tree = guarded("tree")?;
                 let nodes: Vec<crate::escape::Node> =
                     serde_json::from_str(&tree).unwrap_or_default();
-                let entries = crate::escape::menu(&nodes, goal, failure.blocked);
+                let entries = crate::escape::repair_menu(&nodes, goal, failure.blocked);
                 let route_json = serde_json::to_string(failure.route)?;
+                let mut frame = Vec::new();
+                if self.request("shot", &mut frame).is_err() {
+                    frame.clear();
+                }
                 let mut ask_repair =
-                    |instructions: &str, question: &str| client.suggest(instructions, question);
+                    |instructions: &str, question: &str, image: Option<&[u8]>| match image {
+                        Some(jpeg) => client.suggest_with_image(instructions, question, jpeg),
+                        None => client.suggest(instructions, question),
+                    };
                 match crate::escape::repair(
                     &route_json,
                     failure.step,
                     failure.error,
                     goal,
                     &entries,
+                    if frame.is_empty() {
+                        None
+                    } else {
+                        Some(frame.as_slice())
+                    },
                     &mut ask_repair,
                 ) {
                     Ok(fixed) => {
@@ -1489,7 +1646,30 @@ let mut cover_run = |flow: &crate::cover::Flow| -> Result<()> {
                 Ok(())
             };
             let mut file = file;
+            // Проверка маршрута: в редакторе мог остаться наш тестовый ролик
+            // (прерванный прогон или старая версия). Выходим из редактора,
+            // иначе маршрут упрётся в защиту от чужого черновика.
+            if let (Some(_), Some(package)) = (check_plan, used) {
+                let ready = self
+                    .display_state()
+                    .is_ok_and(|state| state.screen && !state.locked);
+                if ready && !cancelled() && !task.caption.is_empty() {
+                    let _ = guarded(&format!("open {package}"));
+                    std::thread::sleep(Duration::from_millis(1500));
+                    let tree = guarded("tree").unwrap_or_default();
+                    let nodes: Vec<crate::escape::Node> =
+                        serde_json::from_str(&tree).unwrap_or_default();
+                    let ours = draft_is_ours(&nodes, &task.caption);
+                    if ours {
+                        let _ = tx.send(Event::Progress(
+                            "В редакторе остался тестовый ролик • выхожу из редактора".into(),
+                        ));
+                        leave_editor(package, |cmd| guarded(cmd));
+                    }
+                }
+            }
             let mut attempt = 0;
+            let mut model_confirmed: Option<(String, bool)> = None;
             let (count, stopped_before_publish) = loop {
                 attempt += 1;
                 let current: crate::scenario::Scenario = latest_route
@@ -1511,18 +1691,66 @@ let mut cover_run = |flow: &crate::cover::Flow| -> Result<()> {
                                 .is_ok_and(|selector| final_targets.contains(&selector))
                             {
                                 final_pressed.set(true);
+                                // Кадры сразу после нажатия: подтверждение может
+                                // появиться на несколько секунд и исчезнуть. Первый
+                                // кадр снимется на первом же опросе экрана после
+                                // нажатия; если нажатие отклонено, кадров не будет.
+                                press_frames.borrow_mut().clear();
+                                press_at.set(Instant::now().checked_sub(PRESS_FRAME_GAP));
                             }
+                        }
+                        if final_pressed.get()
+                            && (cmd.starts_with("exists ") || cmd == "tree")
+                            && press_frames.borrow().len() < PRESS_FRAMES
+                            && press_at
+                                .get()
+                                .is_some_and(|at| at.elapsed() >= PRESS_FRAME_GAP)
+                        {
+                            press_at.set(Some(Instant::now()));
+                            capture_press_frame(self, &press_frames);
                         }
                         if may_try_backup {
                         if cmd == "select_recent_tiktok_video" {
-                            let Some(selector) = tiktok_first_video(&send("tree")?, crate::posting::CHECK_SECONDS)? else {
+                            let Some(cell) = tiktok_first_video(
+                                &send("cover_tree")?,
+                                crate::posting::CHECK_SECONDS,
+                            )?
+                            else {
                                 if !media_handed_off.get() {
-                                    obstacle.set(Some(CheckObstacle::AmbiguousMedia));
+                                    obstacle.set(Some(CheckObstacle::MissingMedia));
                                 }
-                                return Err("Тестовый ролик в галерее не определён однозначно".into());
+                                return Err("Свежий ролик в галерее не совпал с тестовым".into());
                             };
                             media_handed_off.set(true);
-                            return send(&format!("click {selector}"));
+                            return send(&format!(
+                                "cover_choose {}",
+                                serde_json::json!({
+                                    "package": "com.zhiliaoapp.musically",
+                                    "bounds": cell,
+                                    "blocked": blocked
+                                })
+                            ));
+                        }
+                        if cmd == "select_recent_instagram_video" {
+                            let Some(cell) = instagram_first_video(
+                                &send("cover_tree")?,
+                                crate::posting::CHECK_SECONDS,
+                            )?
+                            else {
+                                if !media_handed_off.get() {
+                                    obstacle.set(Some(CheckObstacle::MissingMedia));
+                                }
+                                return Err("Свежий ролик в галерее не совпал с тестовым".into());
+                            };
+                            media_handed_off.set(true);
+                            return send(&format!(
+                                "cover_choose {}",
+                                serde_json::json!({
+                                    "package": "com.instagram.android",
+                                    "bounds": cell,
+                                    "blocked": blocked
+                                })
+                            ));
                         }
                         if cmd.starts_with("share_to ")
                             || (cmd.starts_with("click ") && matches!(scenario.steps.get(current_step.get()), Some(Step::SelectMedia { .. })))
@@ -1538,7 +1766,78 @@ let mut cover_run = |flow: &crate::cover::Flow| -> Result<()> {
                             crate::media::duration_seconds(Path::new(&task.path))
                                 .ok_or("Не удалось прочитать длительность переданного ролика")?
                         };
-                        select_tiktok_video(duration, send)
+                        let guard = if blocked.is_empty() {
+                            serde_json::to_value(&final_targets)?
+                        } else {
+                            serde_json::to_value(&blocked)?
+                        };
+                        select_tiktok_video(duration, guard, send)
+                    } else if cmd == "select_recent_instagram_video" {
+                        let duration = if check_plan.is_some() {
+                            crate::posting::CHECK_SECONDS
+                        } else {
+                            crate::media::duration_seconds(Path::new(&task.path))
+                                .ok_or("Не удалось прочитать длительность переданного ролика")?
+                        };
+                        let guard = if blocked.is_empty() {
+                            serde_json::to_value(&final_targets)?
+                        } else {
+                            serde_json::to_value(&blocked)?
+                        };
+                        select_instagram_video(duration, guard, send)
+                    } else if cmd.starts_with("open ") && !opened.get() {
+                        // Маршрут начинается с открытия приложения: редактор,
+                        // оставшийся от прошлой работы, закрываем без удаления
+                        // чужого черновика.
+                        opened.set(true);
+                        let answer = send(cmd)?;
+                        if let Some(package) = cmd.strip_prefix("open ") {
+                            let nodes: Vec<crate::escape::Node> =
+                                serde_json::from_str(&guarded("tree").unwrap_or_default())
+                                    .unwrap_or_default();
+                            let ours = draft_is_ours(&nodes, &task.caption);
+                            if !restore_fullscreen(package, Duration::from_millis(6000), &guarded, &tx) {
+                                return Err(MINI_WINDOW.into());
+                            }
+                            if package != "io.phonehub.usb"
+                                && !leave_editor_before_route(
+                                    package,
+                                    ours,
+                                    |cmd| guarded(cmd),
+                                    |line| {
+                                        let _ = tx.send(Event::Progress(line.to_owned()));
+                                    },
+                                )
+                            {
+                                // В редакторе остался черновик, который нельзя закрыть, не
+                                // удаляя: чужое не трогаем и останавливаемся с понятной причиной.
+                                return Err(
+                                    "В редакторе приложения остался черновик: программа чужие черновики не удаляет. Закройте редактор вручную и повторите задание"
+                                        .into(),
+                                );
+                            }
+                        }
+                        Ok(answer)
+                    } else if cmd.starts_with("open ") {
+                        let answer = send(cmd)?;
+                        if let Some(package) = cmd.strip_prefix("open ") {
+                            if !restore_fullscreen(package, Duration::from_millis(6000), &guarded, &tx) {
+                                return Err(MINI_WINDOW.into());
+                            }
+                        }
+                        Ok(answer)
+                    } else if cmd.starts_with("share_to ") {
+                        let answer = send(cmd)?;
+                        // Приложение могло открыться в мини-окне MIUI.
+                        let payload: serde_json::Value =
+                            serde_json::from_str(cmd.trim_start_matches("share_to "))
+                                .unwrap_or(serde_json::Value::Null);
+                        if let Some(package) = payload["package"].as_str() {
+                            if !restore_fullscreen(package, Duration::from_millis(6000), &guarded, &tx) {
+                                return Err(MINI_WINDOW.into());
+                            }
+                        }
+                        Ok(answer)
                     } else {
                         send(cmd)
                     }
@@ -1551,6 +1850,59 @@ let mut cover_run = |flow: &crate::cover::Flow| -> Result<()> {
                 match result {
                     Ok(result) => break result,
                     Err(original) => {
+                        // Кнопка публикации нажата, а дерево не показало подтверждения:
+                        // результат читает модель по снимку, нажимать она не может.
+                        if final_pressed.get()
+                            && live
+                            && !cancelled()
+                            && !self.unconfirmed_change.get()
+                        {
+                            if let Some(plan) = &task.publication {
+                                let editor_fields: Vec<crate::scenario::Selector> = current
+                                    .steps
+                                    .iter()
+                                    .filter_map(|step| match step {
+                                        Step::FillField { selectors, .. } => Some(selectors.clone()),
+                                        _ => None,
+                                    })
+                                    .flatten()
+                                    .collect();
+                                let gate: Vec<crate::scenario::Selector> = match current.steps.last() {
+                                    Some(Step::PublishAny { confirm_gate, .. }) => confirm_gate.clone(),
+                                    _ => Vec::new(),
+                                };
+                                let _ = tx.send(Event::Progress(
+                                    "Подтверждения в дереве нет · проверяю результат публикации".into(),
+                                ));
+                                match self.confirm_published(
+                                    plan.platform.detail().0,
+                                    plan.platform.detail().1,
+                                    current.steps.len(),
+                                    &task.caption,
+                                    &editor_fields,
+                                    &gate,
+                                    &press_frames.borrow(),
+                                    vision,
+                                    tx,
+                                    cancelled,
+                                ) {
+                                    Ok(Some((evidence, by_model))) => {
+                                        let _ = tx.send(Event::Progress(format!(
+                                            "{} • публикация подтверждена: {evidence}",
+                                            if by_model { "DeepSeek" } else { "Дерево экрана" }
+                                        )));
+                                        model_confirmed = Some((evidence, by_model));
+                                        break (current.steps.len(), false);
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        let _ = tx.send(Event::Progress(format!(
+                                            "Проверка результата не выполнена · {error}"
+                                        )));
+                                    }
+                                }
+                            }
+                        }
                         if self.unconfirmed_change.get() || final_pressed.get() || cancelled() {
                             return Err(original);
                         }
@@ -1574,6 +1926,25 @@ let mut cover_run = |flow: &crate::cover::Flow| -> Result<()> {
                             attempt + 1
                         )));
                         if let Some(package) = task.publication.as_ref().map(|plan| plan.platform.detail().1) {
+                            if check_plan.is_some() && media_handed_off.get() {
+                                // В редакторе наш тестовый ролик: бросаем его.
+                                leave_editor(package, |cmd| guarded(cmd));
+                            } else if !media_handed_off.get() {
+                                // Редактор мог остаться от прошлой работы: чужой
+                                // черновик сохраняем, свой тестовый ролик удаляем.
+                                let nodes: Vec<crate::escape::Node> =
+                                    serde_json::from_str(&guarded("tree").unwrap_or_default())
+                                        .unwrap_or_default();
+                                let ours = draft_is_ours(&nodes, &task.caption);
+                                leave_editor_before_route(
+                                    package,
+                                    ours,
+                                    |cmd| guarded(cmd),
+                                    |line| {
+                                        let _ = tx.send(Event::Progress(line.to_owned()));
+                                    },
+                                );
+                            }
                             let _ = if self.capabilities().close {
                                 self.command(&format!("close {package}"))
                             } else {
@@ -1639,6 +2010,13 @@ let mut cover_run = |flow: &crate::cover::Flow| -> Result<()> {
             };
             if stopped_before_publish {
                 if check_plan.is_some() && !cancelled() {
+                    if let Some(package) = used.filter(|_| media_handed_off.get()) {
+                        if !leave_editor(package, |cmd| guarded(cmd)) {
+                            let _ = tx.send(Event::Progress(
+                                "Редактор остался открытым".into(),
+                            ));
+                        }
+                    }
                     self.command("home")?;
                     self.command("clear_route_check")?;
                 }
@@ -1654,7 +2032,15 @@ let mut cover_run = |flow: &crate::cover::Flow| -> Result<()> {
                     }
                 }
                 return Ok(add_cover_result(if live {
-                    format!("{title} • подтверждение публикации получено")
+                    match &model_confirmed {
+                        Some((evidence, true)) => {
+                            format!("{title} • публикация подтверждена моделью по снимку: {evidence}")
+                        }
+                        Some((evidence, false)) => {
+                            format!("{title} • публикация подтверждена: {evidence}")
+                        }
+                        None => format!("{title} • подтверждение публикации получено"),
+                    }
                 } else {
                     format!("{title} • видео передано в редактор")
                 }));
@@ -1667,6 +2053,226 @@ let mut cover_run = |flow: &crate::cover::Flow| -> Result<()> {
             return Ok(format!("Сценарий выполнен • {count} шагов"));
         }
         Ok(format!("Передано • {}", file.ok_or("Нужен файл")?))
+    }
+    /// Приложение ушло в ленту, а ролик попадает в профиль (так у TikTok):
+    /// открываем профиль и первый ролик, подпись задания должна быть видна.
+    /// Возвращает дерево и снимок экрана с роликом, если подпись совпала.
+    fn profile_caption(
+        &self,
+        package: &str,
+        caption: &str,
+        editor_fields: &[crate::scenario::Selector],
+        gate: &[crate::scenario::Selector],
+    ) -> Option<(String, Vec<u8>)> {
+        let tree = self.read_tree_command("tree").ok()?;
+        let nodes: Vec<crate::escape::Node> = serde_json::from_str(&tree).ok()?;
+        let tab = nodes.iter().find(|node| {
+            node.package == package
+                && node.clickable
+                && matches!(
+                    node.description.trim().to_lowercase().as_str(),
+                    "профиль" | "profile" | "perfil"
+                )
+        })?;
+        let selector: crate::scenario::Selector = serde_json::from_value(serde_json::json!({
+            "package": package,
+            "description": tab.description.trim(),
+            "clickable": true
+        }))
+        .ok()?;
+        let payload = serde_json::to_string(&selector).ok()?;
+        self.command(&format!("click {payload}")).ok()?;
+        std::thread::sleep(Duration::from_millis(2500));
+        let full: crate::escape::FullTree =
+            serde_json::from_str(&self.read_tree_command("tree_full").ok()?).ok()?;
+        // Первая ячейка сетки роликов профиля — самая верхняя левая.
+        let cell = full
+            .nodes
+            .iter()
+            .filter(|node| node.package == package && node.id.ends_with(":id/cow"))
+            .filter_map(|node| node.bounds)
+            .filter(|bounds| bounds[2] > bounds[0] && bounds[3] > bounds[1])
+            .min_by_key(|bounds| (bounds[1], bounds[0]))?;
+        let x = i64::from(cell[0] + cell[2]) * 10000 / i64::from(full.screen[0].max(1)) / 2;
+        let y = i64::from(cell[1] + cell[3]) * 10000 / i64::from(full.screen[1].max(1)) / 2;
+        self.command(&format!("tap_point {x} {y}")).ok()?;
+        std::thread::sleep(Duration::from_millis(3000));
+        let after = self.read_tree_command("tree").ok()?;
+        let found =
+            crate::posting::published_on_screen(&after, caption, editor_fields, gate);
+        let mut shot = Vec::new();
+        let _ = self.request("shot", &mut shot);
+        if found {
+            Some((after, shot))
+        } else {
+            // Ролика с подписью нет: возвращаемся к сетке профиля.
+            let _ = self.command("back");
+            None
+        }
+    }
+    /// Кнопка публикации нажата, но дерево доступности не показало подтверждения.
+    /// Сначала программа проверяет сама: редактор закрыт, диалога подтверждения
+    /// нет, а подпись задания видна на экране — это и есть опубликованный ролик.
+    /// Загрузка может идти минутами, поэтому подписи ждём. Если её так и нет,
+    /// спрашиваем модель: она читает снимок и отвечает, опубликован ли ролик;
+    /// нажать модель ничего не может. Ответ — подтверждение с доказательством и
+    /// признаком, прочитала ли его модель.
+    #[allow(clippy::too_many_arguments)]
+    fn confirm_published(
+        &self,
+        platform: &str,
+        package: &str,
+        step: usize,
+        caption: &str,
+        editor_fields: &[crate::scenario::Selector],
+        gate: &[crate::scenario::Selector],
+        frames: &[(Vec<u8>, String)],
+        vision: &crate::api::VisionSlot,
+        tx: &Sender<Event>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<(String, bool)>> {
+        // Проверки подтверждения живут в posting: редактор закрыт, диалога
+        // подтверждения нет, загрузка не идёт, подпись задания видна на экране.
+        let closed = |tree: &str| crate::posting::editor_closed(tree, editor_fields, gate);
+        let signed =
+            |tree: &str| crate::posting::published_on_screen(tree, caption, editor_fields, gate);
+        // Кадры сразу после нажатия: подпись уже может быть на экране.
+        for (shot, tree) in frames.iter().rev() {
+            if closed(tree) && signed(tree) {
+                let evidence = "подпись задания видна на экране сразу после публикации";
+                let _ = crate::scenario::save_confirmation(platform, step, evidence, tree, shot);
+                return Ok(Some((evidence.to_owned(), false)));
+            }
+        }
+        // Текущий экран: загрузка может идти минутами, ждём подпись.
+        let _ = tx.send(Event::Progress(
+            "Жду завершения загрузки · подпись задания должна появиться на экране".into(),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(240);
+        let mut editor_open_since = Instant::now();
+        let mut profile_checked = Instant::now()
+            .checked_sub(Duration::from_secs(20))
+            .unwrap_or_else(Instant::now);
+        let mut current = String::new();
+        let on_app = 'wait: {
+            loop {
+                if cancelled() {
+                    return Ok(None);
+                }
+                let state: serde_json::Value = serde_json::from_str(&self.command("state")?)?;
+                if state["screen"] != true
+                    || state["locked"] == true
+                    || state["package"].as_str() != Some(package)
+                {
+                    break 'wait false;
+                }
+                current = self.read_tree_command("tree").unwrap_or_default();
+                if closed(&current) {
+                    editor_open_since = Instant::now();
+                    if signed(&current) {
+                        let mut shot = Vec::new();
+                        let _ = self.request("shot", &mut shot);
+                        let evidence = "подпись задания видна на экране";
+                        let _ = crate::scenario::save_confirmation(
+                            platform, step, evidence, &current, &shot,
+                        );
+                        return Ok(Some((evidence.to_owned(), false)));
+                    }
+                    // Приложение могло уйти в ленту, а ролик попасть в профиль.
+                    if profile_checked.elapsed() >= Duration::from_secs(20) {
+                        profile_checked = Instant::now();
+                        if let Some((tree, shot)) =
+                            self.profile_caption(package, caption, editor_fields, gate)
+                        {
+                            let evidence = "подпись задания видна в профиле";
+                            let _ = crate::scenario::save_confirmation(
+                                platform, step, evidence, &tree, &shot,
+                            );
+                            return Ok(Some((evidence.to_owned(), false)));
+                        }
+                    }
+                } else if !crate::posting::uploading(&current)
+                    && editor_open_since.elapsed() > Duration::from_secs(20)
+                {
+                    // Кнопка нажата, а редактор остался открытым: публикации не было.
+                    break 'wait true;
+                }
+                if Instant::now() >= deadline {
+                    break 'wait true;
+                }
+                std::thread::sleep(Duration::from_millis(4000));
+            }
+        };
+        if !on_app {
+            return Ok(None);
+        }
+        let Some(client) = vision
+            .read()
+            .ok()
+            .and_then(|value| value.clone())
+            .filter(|client| client.active())
+        else {
+            return Ok(None);
+        };
+        let mut shots: Vec<(&[u8], &str)> = frames
+            .iter()
+            .filter(|(_, tree)| closed(tree))
+            .map(|(shot, tree)| (shot.as_slice(), tree.as_str()))
+            .collect();
+        shots.reverse();
+        shots.truncate(3);
+        let mut now = Vec::new();
+        if closed(&current) && self.request("shot", &mut now).is_ok() && !now.is_empty() {
+            shots.push((now.as_slice(), current.as_str()));
+        }
+        let total = shots.len();
+        for (index, (shot, tree)) in shots.into_iter().enumerate() {
+            if cancelled() {
+                return Ok(None);
+            }
+            let _ = tx.send(Event::Progress(format!(
+                "Проверка результата по снимку {}/{total}",
+                index + 1
+            )));
+            let answer = match client.suggest_with_image(
+                crate::posting::RESULT_INSTRUCTIONS,
+                &crate::posting::result_question(caption),
+                shot,
+            ) {
+                Ok(answer) => answer,
+                Err(error) => {
+                    let _ = tx.send(Event::Progress(format!("Модель не ответила · {error}")));
+                    return Ok(None);
+                }
+            };
+            let reply = match crate::posting::parse_result_reply(&answer) {
+                Ok(reply) => reply,
+                Err(reason) => {
+                    let _ = tx.send(Event::Progress(format!("Ответ модели отклонён · {reason}")));
+                    return Ok(None);
+                }
+            };
+            let _ = tx.send(Event::Progress(format!(
+                "Снимок {}/{total}: {}",
+                index + 1,
+                reply.evidence
+            )));
+            let note = match crate::posting::parse_result(&answer, caption) {
+                Ok(Some(evidence)) => {
+                    let _ = crate::scenario::save_confirmation(platform, step, &evidence, tree, shot);
+                    return Ok(Some((evidence, true)));
+                }
+                Ok(None) => format!("не подтверждено · {}", reply.evidence),
+                Err(reason) => {
+                    let _ = tx.send(Event::Progress(format!("Ответ модели отклонён · {reason}")));
+                    format!("отклонено · {reason} · {}", reply.evidence)
+                }
+            };
+            // Снимок и слова модели остаются в уликах: по ним видно, почему
+            // подтверждения нет. Отказ на одном кадре не отменяет остальные.
+            let _ = crate::scenario::save_confirmation(platform, step, &note, tree, shot);
+        }
+        Ok(None)
     }
     fn execute(&self, cmd: &str, events: &Sender<Event>) -> Result<String> {
         if cmd == "wake" {
@@ -1745,6 +2351,15 @@ impl crate::cover::Screen for Link {
         Ok(bytes)
     }
 }
+/// Подписи карточки в недавних у приложений вне списка площадок.
+fn other_app_titles(package: &str) -> &'static [&'static str] {
+    match package {
+        "com.google.android.apps.youtube.creator" => &["Studio", "YouTube Studio", "Творческая студия"],
+        "com.facebook.pages.app" => &["Meta Business Suite", "Business Suite", "Страницы"],
+        _ => &[],
+    }
+}
+
 fn recent_card(tree: &str, title: &str) -> Result<Option<serde_json::Value>> {
     let nodes: Vec<serde_json::Value> = serde_json::from_str(tree)?;
     let mut matching = nodes.iter().filter_map(|node| {
@@ -1777,6 +2392,57 @@ pub fn destination(ext: &str) -> std::path::PathBuf {
             .replace(['/', ':'], "_")
     ))
 }
+/// Бюджет решения по кадру ленты: снимок и ответ модели. Ответа нет в
+/// бюджете — кадр идёт по локальному вердикту.
+const FRAME_BUDGET: Duration = Duration::from_millis(2000);
+
+/// Ждать значение до конца бюджета, без опроса с шагом.
+fn wait_within<T>(
+    receiver: &std::sync::mpsc::Receiver<T>,
+    deadline: Instant,
+    cancelled: &impl Fn() -> bool,
+) -> Option<T> {
+    loop {
+        if cancelled() {
+            return None;
+        }
+        let left = deadline.checked_duration_since(Instant::now())?;
+        match receiver.recv_timeout(left) {
+            Ok(value) => return Some(value),
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Этапы оценки кадра ленты: только при PHONEHUB_TRACE, без ключа и снимка.
+fn trace_feed_frame(stages: &[(&str, u128)], bytes: usize, answered: bool) {
+    let Some(path) = std::env::var_os("PHONEHUB_TRACE") else {
+        return;
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |value| value.as_millis());
+    let stages: Vec<serde_json::Value> = stages
+        .iter()
+        .map(|(name, ms)| serde_json::json!([name, ms]))
+        .collect();
+    let entry = serde_json::json!({
+        "at": stamp,
+        "kind": "feed_frame",
+        "stages": stages,
+        "bytes": bytes,
+        "answered": answered
+    });
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{entry}");
+    }
+}
+
 fn tx_diagnostic(events: &Sender<Event>, kind: &str, data: String) {
     events.send(Event::Diagnostic(kind.to_owned(), data)).ok();
 }
@@ -1798,6 +2464,13 @@ pub struct Capabilities {
     pub cover: bool,
     pub studio_cover: bool,
     pub close: bool,
+    pub tap_node: bool,
+    /// Полное дерево всех окон с границами.
+    pub tree_full: bool,
+    /// Нажатие по координатам с проверкой под точкой.
+    pub tap_point: bool,
+    /// Длительность жеста в команде свайпа.
+    pub gesture_ms: bool,
 }
 
 impl Capabilities {
@@ -1836,29 +2509,501 @@ fn check_backup_screen(
         })
 }
 
-fn tiktok_first_video(tree: &str, duration: f64) -> Result<Option<serde_json::Value>> {
+/// Вкладка «Главная» площадки: с этого экрана маршрут стартует чисто.
+fn home_tab(nodes: &[crate::escape::Node]) -> bool {
+    nodes.iter().any(|node| {
+        ["главная", "дом", "home", "inicio", "startseite"]
+            .iter()
+            .any(|word| {
+                node.text.trim().to_lowercase() == *word
+                    || node.description.trim().to_lowercase() == *word
+            })
+    })
+}
+
+/// Подпись узла: текст, а если его нет — описание.
+fn node_label(node: &crate::escape::Node) -> &str {
+    let text = node.text.trim();
+    if text.is_empty() {
+        node.description.trim()
+    } else {
+        text
+    }
+}
+
+/// Селектор по подписи узла: по тексту, а без текста — по описанию.
+fn node_selector(
+    node: &crate::escape::Node,
+    package: &str,
+) -> Option<crate::scenario::Selector> {
+    let selector = if node.text.trim().is_empty() {
+        serde_json::json!({"package": package, "description": node.description.trim()})
+    } else {
+        serde_json::json!({"package": package, "text": node.text.trim()})
+    };
+    serde_json::from_value(selector).ok()
+}
+
+/// Нажать выбранный узел. Нажимаемый узел жмём действием доступности, а пункт
+/// меню без признака нажимаемости (так бывает у TikTok) — по координатам его
+/// центра: действие доступности на таком пункте только закрывает меню.
+fn press_node(
+    nodes: &[crate::escape::Node],
+    selector: &crate::scenario::Selector,
+    send: &mut impl FnMut(&str) -> Result<String>,
+) -> bool {
+    let Ok(payload) = serde_json::to_string(selector) else {
+        return false;
+    };
+    let label = selector
+        .text
+        .as_deref()
+        .or(selector.description.as_deref())
+        .unwrap_or_default()
+        .trim();
+    let clickable = nodes
+        .iter()
+        .find(|node| node.package == selector.package && node_label(node) == label)
+        .map_or(true, |node| node.clickable);
+    let (first, second) = if clickable {
+        ("click", "tap_node")
+    } else {
+        ("tap_node", "click")
+    };
+    send(&format!("{first} {payload}")).is_ok() || send(&format!("{second} {payload}")).is_ok()
+}
+
+/// Кнопка приложения с точной подписью: селектор по тексту или описанию узла.
+fn button_with_label(
+    nodes: &[crate::escape::Node],
+    package: &str,
+    wanted: impl Fn(&str) -> bool,
+) -> Option<crate::scenario::Selector> {
+    nodes.iter().find_map(|node| {
+        if node.package != package || !wanted(&node_label(node).to_lowercase()) {
+            return None;
+        }
+        node_selector(node, package)
+    })
+}
+
+/// Есть ли на экране приложения подпись, подходящая под правило.
+fn has_label(
+    nodes: &[crate::escape::Node],
+    package: &str,
+    wanted: impl Fn(&str) -> bool,
+) -> bool {
+    nodes
+        .iter()
+        .any(|node| node.package == package && wanted(&node_label(node).to_lowercase()))
+}
+
+/// Меню «назад» редактора: на странице ролика «назад» не выходит, а открывает
+/// выбор — удалить черновик или сохранить его. Пара «удалить» + «черновик» и
+/// означает это меню; кнопка «Удалить звук» в редакторе под него не подходит.
+/// У Instagram тот же лист называется «Сохранить черновик?» и вместо удаления
+/// предлагает «Начать сначала»: наш тестовый ролик бросаем и там.
+fn discard_draft(
+    nodes: &[crate::escape::Node],
+    package: &str,
+) -> Option<crate::scenario::Selector> {
+    let menu = nodes.iter().any(|node| {
+        node.package == package
+            && [node.text.trim(), node.description.trim()].iter().any(|label| {
+                ["черновик", "draft", "borrador"]
+                    .iter()
+                    .any(|word| label.to_lowercase().contains(word))
+            })
+    });
+    if !menu {
+        return None;
+    }
+    button_with_label(nodes, package, |label| {
+        [
+            "удалить",
+            "delete",
+            "eliminar",
+            "начать сначала",
+            "start over",
+            "empezar de nuevo",
+            "не сохранять",
+            "don't save",
+            "descartar",
+            "отменить черновик",
+            "discard draft",
+        ]
+        .contains(&label)
+    })
+}
+
+/// Кнопка «Закрыть» на экране камеры: возвращает на вкладку «Главная». «Назад»
+/// с камеры закрывает приложение, а не камеру.
+fn close_button(
+    nodes: &[crate::escape::Node],
+    package: &str,
+) -> Option<crate::scenario::Selector> {
+    button_with_label(nodes, package, |label| {
+        ["закрыть", "close", "cerrar"].contains(&label)
+    })
+}
+
+/// Кнопка возврата с экрана выбора медиа: у Instagram на галерее Reels она
+/// подписана «Вернуться на главный экран», а не «Закрыть». Назначение видно по
+/// идентификатору; подписи «сохранить», «удалить», «опубликовать» и
+/// «подписаться» на выходе из редактора не нажимаются никогда.
+fn leave_button(
+    nodes: &[crate::escape::Node],
+    package: &str,
+) -> Option<crate::scenario::Selector> {
+    nodes.iter().find_map(|node| {
+        if node.package != package || !node.clickable {
+            return None;
+        }
+        let id = node.id.rsplit('/').next().unwrap_or_default().to_lowercase();
+        if !["cancel", "close", "dismiss", "exit", "quit"]
+            .iter()
+            .any(|word| id.contains(word))
+        {
+            return None;
+        }
+        let label = node_label(node).to_lowercase();
+        if ["сохран", "удалить", "опублик", "подписат", "поделит", "отправит"]
+            .iter()
+            .any(|word| label.contains(word))
+        {
+            return None;
+        }
+        serde_json::from_value(serde_json::json!({
+            "package": package,
+            "id": node.id,
+            "clickable": true
+        }))
+        .ok()
+    })
+}
+
+/// Диалог «Прервать загрузку?»: «назад» его только закрывает, и редактор
+/// остаётся открытым. Наш тестовый ролик бросаем — чужой черновик сюда не
+/// попадает, выход вызывается только для своей проверки. Заголовок диалога
+/// начинается с того же слова, поэтому сначала берём нажимаемую кнопку.
+fn abort_upload(
+    nodes: &[crate::escape::Node],
+    package: &str,
+) -> Option<crate::scenario::Selector> {
+    let about_upload = has_label(nodes, package, |label| {
+        ["загрузк", "upload"].iter().any(|word| label.contains(word))
+    });
+    if !about_upload {
+        return None;
+    }
+    let pressable = nodes.iter().find_map(|node| {
+        if node.package != package || !node.clickable {
+            return None;
+        }
+        let label = node_label(node).to_lowercase();
+        if !["прервать", "прекратить", "abort"]
+            .iter()
+            .any(|word| label.starts_with(word))
+        {
+            return None;
+        }
+        node_selector(node, package)
+    });
+    pressable.or_else(|| {
+        button_with_label(nodes, package, |label| {
+            ["прервать", "прекратить", "abort"].contains(&label)
+        })
+    })
+}
+
+/// Диалог «Не удалось загрузить последнюю версию»: одна кнопка «ОК», и без неё
+/// «назад» упирается в то же окно. «ОК» нажимается только на окне про загрузку.
+fn upload_error(
+    nodes: &[crate::escape::Node],
+    package: &str,
+) -> Option<crate::scenario::Selector> {
+    let failed = has_label(nodes, package, |label| {
+        ["не удалось", "failed", "ошибка"]
+            .iter()
+            .any(|word| label.contains(word))
+            && ["загруз", "upload", "верси", "version"]
+                .iter()
+                .any(|word| label.contains(word))
+    });
+    if !failed {
+        return None;
+    }
+    button_with_label(nodes, package, |label| {
+        ["ок", "ok", "okay", "понятно", "got it"].contains(&label)
+    })
+}
+
+/// Сколько шагов даётся на выход из редактора: страница ролика, диалог
+/// «Прервать загрузку?», диалог ошибки, снова страница ролика, галерея и камера
+/// с разрешениями — это уже восемь переходов.
+const EDITOR_LEAVE_ATTEMPTS: usize = 14;
+/// Одинаковый экран подряд: действие не сработало. Три таких подряд — выход
+/// останавливается, чтобы не жать «назад» до конца лимита.
+const EDITOR_LEAVE_STUCK: usize = 3;
+
+/// Что сейчас на экране приложения: для сравнения соседних шагов выхода.
+fn editor_signature(nodes: &[crate::escape::Node], package: &str) -> String {
+    nodes
+        .iter()
+        .filter(|node| node.package == package)
+        .map(|node| format!("{}|{}|{}", node.id, node.text, node.description))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Кадры сразу после нажатия кнопки публикации: снимок и дерево экрана.
+type PressFrames = std::cell::RefCell<Vec<(Vec<u8>, String)>>;
+const PRESS_FRAMES: usize = 8;
+const PRESS_FRAME_GAP: Duration = Duration::from_millis(1500);
+const MINI_WINDOW: &str = "Приложение открыто в мини-окне MIUI: развернуть не удалось. Закройте мини-окно вручную и повторите задание";
+
+fn capture_press_frame(link: &Link, frames: &PressFrames) {
+    let mut shot = Vec::new();
+    if link.request("shot", &mut shot).is_err() || shot.is_empty() {
+        return;
+    }
+    let tree = link.read_tree_command("tree").unwrap_or_default();
+    frames.borrow_mut().push((shot, tree));
+}
+
+/// Приложение открылось не на весь экран: MIUI держит его в мини-окне.
+/// Ждём окно приложения и возвращаем его на весь экран. Закрывать мини-окно
+/// программа не берётся: в нём может быть черновик владельца. Ответ `false` —
+/// мини-окно развернуть не удалось.
+fn restore_fullscreen(
+    package: &str,
+    wait: Duration,
+    send: &impl Fn(&str) -> Result<String>,
+    tx: &Sender<Event>,
+) -> bool {
+    if package == "io.phonehub.usb" {
+        return true;
+    }
+    let deadline = Instant::now() + wait;
+    loop {
+        match crate::escape::expand_window(package, &mut |cmd| send(cmd)) {
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            Ok(Some(false)) => {
+                let _ = tx.send(Event::Progress(
+                    "Приложение открыто в мини-окне · развернуть не удалось".into(),
+                ));
+                return false;
+            }
+            _ => return true,
+        }
+    }
+}
+/// Чей черновик открыт в редакторе: наш тестовый ролик (подпись задания или
+/// подпись проверки маршрута) удаляется, любой другой черновик сохраняется.
+fn draft_is_ours(nodes: &[crate::escape::Node], caption: &str) -> bool {
+    let caption = caption.trim();
+    !caption.is_empty()
+        && nodes.iter().any(|node| {
+            [node.text.as_str(), node.description.as_str()].iter().any(|label| {
+                label.contains(caption) || label.contains(crate::posting::CHECK_CAPTION)
+            })
+        })
+}
+
+/// Выйти из редактора площадки: «назад», пока не покажется вкладка «Главная»
+/// или приложение не уйдёт с экрана. После проверки в редакторе остаётся
+/// тестовый ролик, и следующий запуск блокирует защита от чужого черновика;
+/// закрытие приложения не помогает — редактор восстанавливается. На странице
+/// ролика «назад» открывает меню: наш черновик из него удаляем. Диалоги
+/// «Прервать загрузку?» и «Не удалось загрузить последнюю версию» «назад»
+/// только закрывают, поэтому их кнопки нажимаем сами.
+fn leave_editor(package: &str, mut send: impl FnMut(&str) -> Result<String>) -> bool {
+    let mut previous = String::new();
+    let mut stuck = 0;
+    for _ in 0..EDITOR_LEAVE_ATTEMPTS {
+        let nodes: Vec<crate::escape::Node> =
+            serde_json::from_str(&send("tree").unwrap_or_default()).unwrap_or_default();
+        if !nodes.iter().any(|node| node.package == package) || home_tab(&nodes) {
+            return true;
+        }
+        let current = editor_signature(&nodes, package);
+        stuck = if current == previous { stuck + 1 } else { 0 };
+        if stuck >= EDITOR_LEAVE_STUCK {
+            return false;
+        }
+        previous = current;
+        let choice = discard_draft(&nodes, package)
+            .or_else(|| discard_dialog(&nodes, package))
+            .or_else(|| abort_upload(&nodes, package))
+            .or_else(|| upload_error(&nodes, package))
+            .or_else(|| close_button(&nodes, package))
+            .or_else(|| leave_button(&nodes, package));
+        if let Some(selector) = choice {
+            if !press_node(&nodes, &selector, &mut send) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(900));
+            continue;
+        }
+        if send("back").is_err() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(700));
+    }
+    false
+}
+
+/// Диалог «Сохранить черновик?»: сохраняем черновик и выходим из редактора.
+fn save_draft(
+    nodes: &[crate::escape::Node],
+    package: &str,
+) -> Option<crate::scenario::Selector> {
+    const SAVE: &[&str] = &[
+        "сохранить черновик",
+        "сохранить в черновики",
+        "save draft",
+        "save to drafts",
+        "guardar borrador",
+        "guardar en borradores",
+    ];
+    let dialog = has_label(nodes, package, |label| SAVE.iter().any(|word| label.contains(word)));
+    if !dialog {
+        return None;
+    }
+    button_with_label(nodes, package, |label| SAVE.contains(&label))
+}
+
+/// Диалог «Сохранить черновик?»: «Да» — не сохранять и выйти из редактора.
+/// Так удаляется только свой тестовый ролик.
+fn discard_dialog(
+    nodes: &[crate::escape::Node],
+    package: &str,
+) -> Option<crate::scenario::Selector> {
+    let dialog = has_label(nodes, package, |label| {
+        ["сохранить черновик", "save draft", "guardar borrador"]
+            .iter()
+            .any(|word| label.contains(word))
+    });
+    if !dialog {
+        return None;
+    }
+    button_with_label(nodes, package, |label| {
+        ["да", "yes", "sí", "si"].contains(&label)
+    })
+}
+
+/// Перед маршрутом, который начинается с открытия приложения, редактор должен
+/// быть закрыт. Чужой черновик не удаляется: его сохраняют и выходят. Свой
+/// тестовый ролик удаляет leave_editor, когда он опознан по подписи.
+pub(crate) fn leave_editor_before_route(
+    package: &str,
+    ours: bool,
+    mut send: impl FnMut(&str) -> Result<String>,
+    mut log: impl FnMut(&str),
+) -> bool {
+    let mut previous = String::new();
+    let mut stuck = 0;
+    let mut announced = false;
+    for _ in 0..EDITOR_LEAVE_ATTEMPTS {
+        let nodes: Vec<crate::escape::Node> =
+            serde_json::from_str(&send("tree").unwrap_or_default()).unwrap_or_default();
+        if !nodes.iter().any(|node| node.package == package) || home_tab(&nodes) {
+            return true;
+        }
+        if !announced {
+            announced = true;
+            log(if ours {
+                "В приложении остался тестовый ролик • выхожу из редактора"
+            } else {
+                "В приложении открыт редактор с прошлой работы • выхожу, не удаляя черновик"
+            });
+        }
+        let current = editor_signature(&nodes, package);
+        stuck = if current == previous { stuck + 1 } else { 0 };
+        if stuck >= EDITOR_LEAVE_STUCK {
+            return false;
+        }
+        previous = current;
+        let choice = upload_error(&nodes, package)
+            .or_else(|| {
+                if ours {
+                    discard_draft(&nodes, package).or_else(|| discard_dialog(&nodes, package))
+                } else {
+                    save_draft(&nodes, package)
+                }
+            })
+            .or_else(|| if ours { abort_upload(&nodes, package) } else { None })
+            .or_else(|| close_button(&nodes, package))
+            .or_else(|| leave_button(&nodes, package));
+        if let Some(selector) = choice {
+            if !press_node(&nodes, &selector, &mut send) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(900));
+            continue;
+        }
+        if send("back").is_err() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(700));
+    }
+    false
+}
+/// Самый свежий ролик галереи TikTok: переданный на телефон ролик встаёт
+/// первым в сетку. Старые ролики похожей длительности не мешают выбору —
+/// иначе после нескольких публикаций галерея перестаёт проходить проверку.
+/// Возвращает границы ячейки: одинаковые подписи длительности у разных
+/// роликов делают выбор по селектору неоднозначным.
+fn tiktok_first_video(cover: &str, duration: f64) -> Result<Option<[i64; 4]>> {
     const TIKTOK: &str = "com.zhiliaoapp.musically";
-    let nodes: Vec<serde_json::Value> = serde_json::from_str(tree)?;
-    let mut badges = nodes.iter().filter_map(|node| {
+    let tree: serde_json::Value = serde_json::from_str(cover)?;
+    if tree["package"] != TIKTOK {
+        return Ok(None);
+    }
+    let nodes = tree["nodes"].as_array().cloned().unwrap_or_default();
+    let bounds = |node: &serde_json::Value| -> Option<[i64; 4]> {
+        let list = node["bounds"].as_array()?;
+        if list.len() != 4 {
+            return None;
+        }
+        Some([
+            list[0].as_i64()?,
+            list[1].as_i64()?,
+            list[2].as_i64()?,
+            list[3].as_i64()?,
+        ])
+    };
+    let newest = nodes.iter().find_map(|node| {
         let id = node["id"].as_str()?;
         let label = node["text"].as_str()?;
-        if node["package"] != TIKTOK || !matches!(id.rsplit('/').next()?, "gtc" | "dp3" | "gs5") {
+        if !matches!(id.rsplit('/').next()?, "gtc" | "dp3" | "gs5") {
             return None;
         }
         let (minutes, seconds) = label.split_once(':')?;
-        let minutes = u32::from_str_radix(minutes, 10).ok()?;
-        let seconds = u32::from_str_radix(seconds, 10).ok()?;
-        (seconds < 60).then_some((id, label, f64::from(minutes) * 60. + f64::from(seconds)))
+        let minutes = minutes.parse::<u32>().ok()?;
+        let seconds = seconds.parse::<u32>().ok()?;
+        if seconds >= 60 {
+            return None;
+        }
+        Some((bounds(node)?, f64::from(minutes) * 60. + f64::from(seconds)))
     });
-    let Some((id, label, first)) = badges.next() else {
+    let Some((badge, seconds)) = newest else {
         return Ok(None);
     };
-    if (first - duration).abs() >= 1. || badges.any(|(_, _, time)| (time - duration).abs() < 1.) {
+    if (seconds - duration).abs() >= 1. {
         return Ok(None);
     }
-    Ok(Some(
-        serde_json::json!({"package":TIKTOK, "id":id, "text":label}),
-    ))
+    let center = [(badge[0] + badge[2]) / 2, (badge[1] + badge[3]) / 2];
+    Ok(nodes
+        .iter()
+        .filter(|node| node["image"] == true)
+        .filter_map(|node| bounds(node))
+        .filter(|cell| {
+            cell[0] <= center[0] && cell[2] >= center[0] && cell[1] <= center[1] && cell[3] >= center[1]
+        })
+        .min_by_key(|cell| (cell[2] - cell[0]) * (cell[3] - cell[1])))
 }
 #[derive(Default)]
 pub struct SessionHealth {
@@ -1872,11 +3017,94 @@ pub struct SessionHealth {
 
 fn select_tiktok_video(
     duration: f64,
+    blocked: serde_json::Value,
     mut send: impl FnMut(&str) -> Result<String>,
 ) -> Result<String> {
-    let selector = tiktok_first_video(&send("tree")?, duration)?
-        .ok_or("Первый ролик TikTok не совпал по длительности или найдено несколько совпадений")?;
-    send(&format!("click {selector}"))
+    let cell = tiktok_first_video(&send("cover_tree")?, duration)?
+        .ok_or("Свежий ролик TikTok не совпал по длительности")?;
+    send(&format!(
+        "cover_choose {}",
+        serde_json::json!({"package":"com.zhiliaoapp.musically","bounds":cell,"blocked":blocked})
+    ))
+}
+
+/// Самый свежий ролик галереи Instagram: имя файла в дереве не видно, поэтому
+/// берём первую ячейку видео и сверяем её длительность с переданным роликом.
+fn instagram_first_video(cover: &str, duration: f64) -> Result<Option<[i64; 4]>> {
+    const INSTAGRAM: &str = "com.instagram.android";
+    let tree: serde_json::Value = serde_json::from_str(cover)?;
+    if tree["package"] != INSTAGRAM {
+        return Ok(None);
+    }
+    let nodes = tree["nodes"].as_array().cloned().unwrap_or_default();
+    let bounds = |node: &serde_json::Value| -> Option<[i64; 4]> {
+        let list = node["bounds"].as_array()?;
+        if list.len() != 4 {
+            return None;
+        }
+        Some([
+            list[0].as_i64()?,
+            list[1].as_i64()?,
+            list[2].as_i64()?,
+            list[3].as_i64()?,
+        ])
+    };
+    let id_of = |node: &serde_json::Value| {
+        node["id"]
+            .as_str()
+            .and_then(|id| id.rsplit('/').next())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut cells: Vec<[i64; 4]> = nodes
+        .iter()
+        .filter(|node| id_of(node) == "gallery_grid_item_thumbnail")
+        .filter(|node| {
+            node["description"].as_str().is_some_and(|text| {
+                let low = text.to_lowercase();
+                low.contains("видео") || low.contains("video")
+            })
+        })
+        .filter_map(|node| bounds(node))
+        .collect();
+    cells.sort_by_key(|cell| (cell[1], cell[0]));
+    for cell in cells {
+        let label = nodes
+            .iter()
+            .filter(|node| id_of(node) == "gallery_grid_item_label")
+            .filter_map(|node| Some((bounds(node)?, node["text"].as_str()?.to_owned())))
+            .find(|(b, _)| b[0] >= cell[0] && b[2] <= cell[2] && b[1] >= cell[1] && b[3] <= cell[3]);
+        let Some((_, text)) = label else {
+            continue;
+        };
+        let Some((minutes, seconds)) = text.split_once(':') else {
+            continue;
+        };
+        let (Ok(minutes), Ok(seconds)) = (minutes.parse::<u32>(), seconds.parse::<u32>()) else {
+            continue;
+        };
+        if seconds >= 60 {
+            continue;
+        }
+        let total = f64::from(minutes) * 60. + f64::from(seconds);
+        if (total - duration).abs() < 1. {
+            return Ok(Some(cell));
+        }
+    }
+    Ok(None)
+}
+
+fn select_instagram_video(
+    duration: f64,
+    blocked: serde_json::Value,
+    mut send: impl FnMut(&str) -> Result<String>,
+) -> Result<String> {
+    let cell = instagram_first_video(&send("cover_tree")?, duration)?
+        .ok_or("Свежий ролик Instagram не совпал по длительности")?;
+    send(&format!(
+        "cover_choose {}",
+        serde_json::json!({"package":"com.instagram.android","bounds":cell,"blocked":blocked})
+    ))
 }
 
 impl SessionHealth {
@@ -2345,6 +3573,24 @@ fn run_worker(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn frame_wait_ends_with_the_budget() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        let started = Instant::now();
+        let (_sender, receiver) = mpsc::channel::<u8>();
+        assert!(super::wait_within(&receiver, started + Duration::from_millis(60), &|| false).is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let (sender, receiver) = mpsc::channel::<u8>();
+        sender.send(7).unwrap();
+        assert_eq!(
+            super::wait_within(&receiver, started + Duration::from_secs(5), &|| false),
+            Some(7)
+        );
+        let (_sender, receiver) = mpsc::channel::<u8>();
+        assert!(super::wait_within(&receiver, started + Duration::from_secs(5), &|| true).is_none());
+    }
+
+    #[test]
     fn backup_check_requires_the_target_app_and_rejects_an_existing_editor() {
         const PACKAGE: &str = "com.zhiliaoapp.musically";
         let nodes: Vec<crate::escape::Node> = serde_json::from_value(serde_json::json!([
@@ -2356,31 +3602,6 @@ mod tests {
             {"package":PACKAGE,"id":"com.zhiliaoapp.musically:id/dzp","clickable":true}
         ])).unwrap();
         assert!(!super::check_backup_screen(PACKAGE, &editor, &[]));
-    }
-
-    #[test]
-    fn a_failed_winusb_probe_releases_the_link_before_trying_libusb() {
-        use std::cell::Cell;
-
-        struct TestLink<'a>(&'a Cell<bool>);
-        impl Drop for TestLink<'_> {
-            fn drop(&mut self) {
-                self.0.set(true);
-            }
-        }
-
-        let closed = Cell::new(false);
-        let model = super::try_usb_paths(
-            || {
-                let _link = TestLink(&closed);
-                Err("агент не ответил на ping".into())
-            },
-            || {
-                assert!(closed.get());
-                Ok("Redmi")
-            },
-        ).unwrap();
-        assert_eq!(model, "Redmi");
     }
 
     #[test]
@@ -2398,33 +3619,308 @@ mod tests {
     }
 
     #[test]
-    fn tiktok_uses_first_duration_only_when_unique() {
-        let badge = |text| {
-            serde_json::json!({
-                "package":"com.zhiliaoapp.musically",
-                "id":"com.zhiliaoapp.musically:id/dp3",
-                "text":text
-            })
+    fn tiktok_takes_the_newest_clip_when_its_duration_matches() {
+        let cover = |badges: &[&str]| {
+            let mut nodes = Vec::new();
+            for (index, text) in badges.iter().enumerate() {
+                let left = 40 + index as i64 * 360;
+                nodes.push(serde_json::json!({
+                    "package": "com.zhiliaoapp.musically",
+                    "id": "com.zhiliaoapp.musically:id/dp3",
+                    "text": text,
+                    "bounds": [left + 200, 800, left + 320, 860],
+                    "image": false
+                }));
+                nodes.push(serde_json::json!({
+                    "package": "com.zhiliaoapp.musically",
+                    "id": "com.zhiliaoapp.musically:id/thumb",
+                    "text": "",
+                    "bounds": [left, 500, left + 340, 900],
+                    "image": true
+                }));
+            }
+            serde_json::json!({"package": "com.zhiliaoapp.musically", "nodes": nodes}).to_string()
         };
-        let unique = [badge("00:08"), badge("00:05")];
-        let chosen = super::tiktok_first_video(&serde_json::to_string(&unique).unwrap(), 8.0)
+        let chosen = super::tiktok_first_video(&cover(&["00:08", "00:05"]), 8.0)
             .unwrap()
             .unwrap();
-        assert_eq!(chosen["text"], "00:08");
+        assert_eq!(chosen, [40, 500, 380, 900]);
         assert!(
-            super::tiktok_first_video(&serde_json::to_string(&unique).unwrap(), 5.0)
+            super::tiktok_first_video(&cover(&["00:08", "00:05"]), 5.0)
                 .unwrap()
-                .is_none()
+                .is_none(),
+            "чужой ролик не подходит, даже если он один такой в галерее"
         );
-        let duplicate = [badge("00:08"), badge("00:08")];
+        let chosen = super::tiktok_first_video(&cover(&["00:07", "00:08", "00:08"]), 7.24)
+            .unwrap()
+            .unwrap();
+        assert_eq!(chosen, [40, 500, 380, 900]);
         assert!(
-            super::tiktok_first_video(&serde_json::to_string(&duplicate).unwrap(), 8.0)
+            super::tiktok_first_video(&cover(&["00:05", "00:07"]), 7.24)
                 .unwrap()
-                .is_none()
+                .is_none(),
+            "свежий ролик не совпал — более старый брать нельзя"
         );
     }
 
     #[test]
+    fn leave_editor_before_route_saves_a_foreign_draft() {
+        let package = "com.google.android.youtube";
+        let dialog = serde_json::json!([
+            {"package": package, "text": "Сохранить черновик?", "clickable": false},
+            {"package": package, "text": "Да", "clickable": true},
+            {"package": package, "text": "Сохранить черновик", "clickable": true}
+        ])
+        .to_string();
+        let home = serde_json::json!([
+            {"package": package, "text": "Главная", "clickable": true}
+        ])
+        .to_string();
+        let stage = std::cell::Cell::new(0);
+        let clicks = std::cell::RefCell::new(Vec::new());
+        let send = |cmd: &str| -> super::Result<String> {
+            if cmd == "tree" {
+                return Ok(if stage.get() == 0 {
+                    dialog.clone()
+                } else {
+                    home.clone()
+                });
+            }
+            if let Some(payload) = cmd.strip_prefix("click ") {
+                clicks.borrow_mut().push(payload.to_owned());
+                stage.set(1);
+                return Ok("OK".into());
+            }
+            Err(format!("unexpected {cmd}").into())
+        };
+        assert!(super::leave_editor_before_route(package, false, send, |_| {}));
+        assert_eq!(clicks.borrow().len(), 1);
+        assert!(clicks.borrow()[0].contains("Сохранить черновик"));
+        assert!(!clicks.borrow()[0].contains("\"Да\""));
+    }
+    #[test]
+    fn leave_editor_before_route_discards_our_own_draft() {
+        let package = "com.google.android.youtube";
+        let dialog = serde_json::json!([
+            {"package": package, "text": "Сохранить черновик?", "clickable": false},
+            {"package": package, "text": "Да", "clickable": true},
+            {"package": package, "text": "Сохранить черновик", "clickable": true}
+        ])
+        .to_string();
+        let home = serde_json::json!([
+            {"package": package, "text": "Главная", "clickable": true}
+        ])
+        .to_string();
+        let stage = std::cell::Cell::new(0);
+        let clicks = std::cell::RefCell::new(Vec::new());
+        let send = |cmd: &str| -> super::Result<String> {
+            if cmd == "tree" {
+                return Ok(if stage.get() == 0 {
+                    dialog.clone()
+                } else {
+                    home.clone()
+                });
+            }
+            if let Some(payload) = cmd.strip_prefix("click ") {
+                clicks.borrow_mut().push(payload.to_owned());
+                stage.set(1);
+                return Ok("OK".into());
+            }
+            Err(format!("unexpected {cmd}").into())
+        };
+        assert!(super::leave_editor_before_route(package, true, send, |_| {}));
+        assert_eq!(clicks.borrow().len(), 1);
+        assert!(clicks.borrow()[0].contains("\"Да\""));
+    }
+    #[test]
+    fn leave_editor_presses_back_until_the_home_tab_or_another_app() {
+        let screens = std::cell::RefCell::new(vec![
+            serde_json::json!([{"package":"com.zhiliaoapp.musically","id":"com.zhiliaoapp.musically:id/caption_edit","text":"Описание"}]),
+            serde_json::json!([{"package":"com.zhiliaoapp.musically","id":"com.zhiliaoapp.musically:id/jkn","text":"Далее"}]),
+            serde_json::json!([{"package":"com.zhiliaoapp.musically","id":"com.zhiliaoapp.musically:id/ipy","description":"Главная","clickable":true}]),
+        ]);
+        let backs = std::cell::Cell::new(0);
+        let closed = super::leave_editor("com.zhiliaoapp.musically", |cmd| {
+            if cmd == "back" {
+                backs.set(backs.get() + 1);
+                return Ok("OK".into());
+            }
+            Ok(screens.borrow_mut().remove(0).to_string())
+        });
+        assert!(closed);
+        assert_eq!(backs.get(), 2);
+        assert!(super::leave_editor("com.zhiliaoapp.musically", |_| {
+            Ok(serde_json::json!([{"package":"com.miui.home","id":"","text":""}]).to_string())
+        }));
+    }
+
+    #[test]
+    fn leave_editor_discards_the_draft_from_the_back_menu() {
+        let screens = std::cell::RefCell::new(vec![
+            serde_json::json!([
+                {"package":"com.zhiliaoapp.musically","text":"Удалить"},
+                {"package":"com.zhiliaoapp.musically","text":"Сохранить в черновики"},
+                {"package":"com.zhiliaoapp.musically","description":"Назад","clickable":true}
+            ]),
+            serde_json::json!([
+                {"package":"com.zhiliaoapp.musically","text":"Далее (1)","clickable":true},
+                {"package":"com.zhiliaoapp.musically","text":"Закрыть","clickable":true}
+            ]),
+            serde_json::json!([{"package":"com.zhiliaoapp.musically","description":"Главная","clickable":true}]),
+        ]);
+        let commands = std::cell::RefCell::new(Vec::<String>::new());
+        let closed = super::leave_editor("com.zhiliaoapp.musically", |cmd| {
+            if cmd == "tree" {
+                return Ok(screens.borrow_mut().remove(0).to_string());
+            }
+            commands.borrow_mut().push(cmd.to_owned());
+            Ok("OK".into())
+        });
+        assert!(closed);
+        // Пункт меню без признака нажимаемости жмём по координатам: действие
+        // доступности на нём только закрывает меню.
+        assert_eq!(
+            *commands.borrow(),
+            [
+                "tap_node {\"package\":\"com.zhiliaoapp.musically\",\"text\":\"Удалить\"}",
+                "click {\"package\":\"com.zhiliaoapp.musically\",\"text\":\"Закрыть\"}"
+            ]
+        );
+        // Кнопка «Удалить звук» без меню черновика черновиком не считается.
+        let sound = serde_json::json!([
+            {"package":"com.zhiliaoapp.musically","description":"Удалить звук","clickable":true}
+        ]);
+        assert!(super::discard_draft(
+            &serde_json::from_str::<Vec<crate::escape::Node>>(&sound.to_string()).unwrap(),
+            "com.zhiliaoapp.musically"
+        )
+        .is_none());
+    }
+
+#[test]
+    fn leave_editor_aborts_the_upload_dialogs_and_closes_the_gallery() {
+        let page = serde_json::json!([
+            {"package":"com.google.android.youtube","text":"Добавьте информацию"},
+            {"package":"com.google.android.youtube","id":"com.google.android.youtube:id/shorts_post_bottom_button","text":"Далее","clickable":true}
+        ]);
+        let abort = serde_json::json!([
+            {"package":"com.google.android.youtube","text":"Прервать загрузку?"},
+            {"package":"com.google.android.youtube","text":"Отмена","clickable":true},
+            {"package":"com.google.android.youtube","text":"Прервать","clickable":true}
+        ]);
+        let failed = serde_json::json!([
+            {"package":"com.google.android.youtube","text":"Не удалось загрузить последнюю версию"},
+            {"package":"com.google.android.youtube","text":"ОК","clickable":true}
+        ]);
+        let editor = serde_json::json!([
+            {"package":"com.google.android.youtube","id":"com.google.android.youtube:id/shorts_edit_back","description":"Выйти из редактора","clickable":true},
+            {"package":"com.google.android.youtube","id":"com.google.android.youtube:id/shorts_post_bottom_button","text":"Далее","clickable":true}
+        ]);
+        let gallery = serde_json::json!([
+            {"package":"com.google.android.youtube","text":"Загрузить из галереи"},
+            {"package":"com.google.android.youtube","id":"com.google.android.youtube:id/gallery_header_close_button","description":"Закрыть","clickable":true}
+        ]);
+        let camera = serde_json::json!([
+            {"package":"com.google.android.youtube","id":"com.google.android.youtube:id/unified_permissions_close_button","description":"Закрыть","clickable":true}
+        ]);
+        let screens = std::cell::RefCell::new(vec![
+            page,
+            abort.clone(),
+            failed.clone(),
+            editor,
+            abort,
+            failed,
+            gallery,
+            camera,
+            serde_json::json!([{"package":"com.miui.home","id":"","text":""}]),
+        ]);
+        let commands = std::cell::RefCell::new(Vec::<String>::new());
+        let closed = super::leave_editor("com.google.android.youtube", |cmd| {
+            if cmd == "tree" {
+                return Ok(screens.borrow_mut().remove(0).to_string());
+            }
+            commands.borrow_mut().push(cmd.to_owned());
+            Ok("OK".into())
+        });
+        assert!(closed);
+        assert_eq!(
+            *commands.borrow(),
+            [
+                "back",
+                "click {\"package\":\"com.google.android.youtube\",\"text\":\"Прервать\"}",
+                "click {\"package\":\"com.google.android.youtube\",\"text\":\"ОК\"}",
+                "back",
+                "click {\"package\":\"com.google.android.youtube\",\"text\":\"Прервать\"}",
+                "click {\"package\":\"com.google.android.youtube\",\"text\":\"ОК\"}",
+                "click {\"package\":\"com.google.android.youtube\",\"description\":\"Закрыть\"}",
+                "click {\"package\":\"com.google.android.youtube\",\"description\":\"Закрыть\"}"
+            ]
+        );
+        // Заголовок диалога начинается с того же слова, что и кнопка: нажимается
+        // кнопка, а не заголовок.
+        let title_only = serde_json::json!([
+            {"package":"com.google.android.youtube","text":"Прервать загрузку?"},
+            {"package":"com.google.android.youtube","text":"Отмена","clickable":true}
+        ]);
+        let nodes: Vec<crate::escape::Node> = serde_json::from_str(&title_only.to_string()).unwrap();
+        assert!(super::abort_upload(&nodes, "com.google.android.youtube").is_none());
+        // Окно без слов про загрузку «ОК» не нажимается.
+        let other = serde_json::json!([
+            {"package":"com.google.android.youtube","text":"Не удалось сохранить изменения"},
+            {"package":"com.google.android.youtube","text":"ОК","clickable":true}
+        ]);
+        let nodes: Vec<crate::escape::Node> = serde_json::from_str(&other.to_string()).unwrap();
+        assert!(super::upload_error(&nodes, "com.google.android.youtube").is_none());
+    }
+
+#[test]
+    fn leave_editor_starts_over_from_the_instagram_draft_sheet() {
+        let editor = serde_json::json!([
+            {"package":"com.instagram.android","text":"Reels","clickable":true},
+            {"package":"com.instagram.android","id":"com.instagram.android:id/next_button","text":"Далее","clickable":true}
+        ]);
+        let sheet = serde_json::json!([
+            {"package":"com.instagram.android","id":"com.instagram.android:id/action_sheet_header_text_view","text":"Сохранить черновик?"},
+            {"package":"com.instagram.android","id":"com.instagram.android:id/action_sheet_subheader_text_view","text":"Если вы выйдете сейчас, этот черновик будет потерян."},
+            {"package":"com.instagram.android","id":"com.instagram.android:id/action_sheet_row_text_view","text":"Начать сначала","clickable":true},
+            {"package":"com.instagram.android","id":"com.instagram.android:id/action_sheet_row_text_view","text":"Сохранить черновик","clickable":true},
+            {"package":"com.instagram.android","id":"com.instagram.android:id/action_sheet_row_text_view","text":"Продолжить редактирование","clickable":true}
+        ]);
+        let gallery = serde_json::json!([
+            {"package":"com.instagram.android","id":"com.instagram.android:id/gallery_title_text","text":"Новое видео Reels"},
+            {"package":"com.instagram.android","id":"com.instagram.android:id/gallery_cancel_button","description":"Вернуться на главный экран","clickable":true},
+            {"package":"com.instagram.android","id":"com.instagram.android:id/button_name","text":"Черновики · 8"}
+        ]);
+        let feed = serde_json::json!([
+            {"package":"com.instagram.android","id":"com.instagram.android:id/feed_tab","description":"Дом","clickable":true},
+            {"package":"com.instagram.android","id":"com.instagram.android:id/title_logo","description":"Главная лента Instagram"}
+        ]);
+        let screens = std::cell::RefCell::new(vec![editor, sheet, gallery, feed]);
+        let commands = std::cell::RefCell::new(Vec::<String>::new());
+        let closed = super::leave_editor("com.instagram.android", |cmd| {
+            if cmd == "tree" {
+                return Ok(screens.borrow_mut().remove(0).to_string());
+            }
+            commands.borrow_mut().push(cmd.to_owned());
+            Ok("OK".into())
+        });
+        assert!(closed);
+        assert_eq!(
+            *commands.borrow(),
+            [
+                "back",
+                "click {\"package\":\"com.instagram.android\",\"text\":\"Начать сначала\"}",
+                "click {\"package\":\"com.instagram.android\",\"id\":\"com.instagram.android:id/gallery_cancel_button\",\"clickable\":true}"
+            ]
+        );
+        // Кнопка с понятным идентификатором, но с подписью «Сохранить черновик»
+        // на выходе не нажимается.
+        let saving = serde_json::json!([
+            {"package":"com.instagram.android","id":"com.instagram.android:id/save_cancel_button","text":"Сохранить черновик","clickable":true}
+        ]);
+        let nodes: Vec<crate::escape::Node> = serde_json::from_str(&saving.to_string()).unwrap();
+        assert!(super::leave_button(&nodes, "com.instagram.android").is_none());
+    }    #[test]
     fn recent_card_uses_unique_task_label_and_ignores_app_info() {
         let tree = serde_json::json!([
             {"package":"com.miui.home","id":"","description":"TikTok Lite,Откреплено","clickable":true},

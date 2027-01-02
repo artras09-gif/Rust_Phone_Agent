@@ -124,7 +124,8 @@
     {
       "op": "select_media",
       "package": "com.instagram.android",
-      "timeout_ms": 20000
+      "timeout_ms": 20000,
+      "duration_fallback": true
     },
     {
       "op": "advance_editor",

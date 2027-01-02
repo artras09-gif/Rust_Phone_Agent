@@ -14,6 +14,10 @@ import kotlin.concurrent.thread
 internal class AccessorySession(private val service: TransportService) {
     companion object {
         const val PERMISSION_CHANGED = "io.phonehub.usb.USB_PERMISSION_CHANGED"
+        @Volatile var silentSessions = 0
+            private set
+        @Volatile var lastSilentAtMs: Long? = null
+            private set
     }
 
     private val usb: UsbManager get() = service.getSystemService(UsbManager::class.java)
@@ -24,7 +28,9 @@ internal class AccessorySession(private val service: TransportService) {
     private var current: Channel? = null
     private var retryAt = 0L
     private var failures = 0
+    private var accessoryInactive = false
     private var monitorError: Class<out Exception>? = null
+    private var usbNoticeFor: UsbAccessory? = null
     var status = "Ожидаю подключение ПК по USB"
         private set
 
@@ -33,14 +39,16 @@ internal class AccessorySession(private val service: TransportService) {
         @Volatile var cancelled = false
             private set
         private var descriptor: ParcelFileDescriptor? = null
+        private var openedAt = 0L
         private val watchdog = UsbIoWatchdog()
 
-        @Synchronized fun attach(fd: ParcelFileDescriptor): Boolean {
+        @Synchronized fun attach(fd: ParcelFileDescriptor, now: Long): Boolean {
             if (cancelled) {
                 fd.close()
                 return false
             }
             descriptor = fd
+            openedAt = now
             return true
         }
 
@@ -64,6 +72,9 @@ internal class AccessorySession(private val service: TransportService) {
             close()
             return true
         }
+
+        @Synchronized fun silent(now: Long): Boolean =
+            UsbSessionPolicy.isSilent(openedAt, lastTraffic, now)
     }
 
     private val tick = Runnable { monitor() }
@@ -80,7 +91,20 @@ internal class AccessorySession(private val service: TransportService) {
     fun stop() {
         running = false
         handler.removeCallbacks(tick)
+        usbNotice(null, false)
         detached()
+    }
+
+    private fun usbNotice(accessory: UsbAccessory?, needed: Boolean) {
+        if (needed) {
+            if (usbNoticeFor == accessory) return
+            usbNoticeFor = accessory
+            KeepAlive.usbAccessNeeded(service, true)
+        } else {
+            if (usbNoticeFor == null) return
+            usbNoticeFor = null
+            KeepAlive.usbAccessNeeded(service, false)
+        }
     }
 
     private fun detached() {
@@ -88,6 +112,7 @@ internal class AccessorySession(private val service: TransportService) {
         prompted = null
         retryAt = 0
         failures = 0
+        accessoryInactive = false
         closeCurrent()
         status = "Ожидаю подключение ПК по USB"
     }
@@ -129,6 +154,14 @@ internal class AccessorySession(private val service: TransportService) {
         refresh()
     }
 
+    fun accessoryAttached() {
+        // A new accessory request from the PC is a reason to retry without the silent-session delay.
+        accessoryInactive = false
+        retryAt = 0
+        failures = 0
+        refresh()
+    }
+
     private fun monitor() {
         if (!running) return
         try {
@@ -155,12 +188,32 @@ internal class AccessorySession(private val service: TransportService) {
         }
 
         when {
-            candidate == null -> status = "Ожидаю подключение ПК по USB"
+            candidate == null -> {
+                status = "Ожидаю подключение ПК по USB"
+                usbNotice(null, false)
+            }
             !usb.hasPermission(candidate) -> {
                 closeCurrent()
                 status = "Подтвердите доступ к USB в Android"
+                usbNotice(candidate, true)
             }
-            else -> supervise(candidate, SystemClock.elapsedRealtime())
+            else -> {
+                usbNotice(null, false)
+                if (UsbState.accessoryActive(service) == false) {
+                    // Android keeps the last accessory in the list after the phone leaves accessory
+                    // mode. Holding its node would block the next accessory request from the PC.
+                    accessoryInactive = true
+                    closeCurrent()
+                    status = "Телефон не в режиме аксессуара. Ожидаю запрос ПК."
+                    return
+                }
+                if (accessoryInactive) {
+                    accessoryInactive = false
+                    retryAt = 0
+                    failures = 0
+                }
+                supervise(candidate, SystemClock.elapsedRealtime())
+            }
         }
     }
 
@@ -173,6 +226,17 @@ internal class AccessorySession(private val service: TransportService) {
         if (active.cancelled) return
         if (active.closeIfStalled(now)) {
             finished(active, accessory)
+            return
+        }
+        if (active.silent(now)) {
+            // A session without a single packet cannot be told apart from a stale accessory.
+            // Release the node so Android can serve the next accessory request.
+            silentSessions++
+            lastSilentAtMs = System.currentTimeMillis()
+            Log.w("PhoneHub", "USB session received no packet from the PC. Releasing the accessory.")
+            closeCurrent()
+            retryAt = UsbSessionPolicy.retryAt(now)
+            status = "ПК не отвечает по USB. Повторю через минуту."
             return
         }
         val last = active.lastTraffic
@@ -193,7 +257,7 @@ internal class AccessorySession(private val service: TransportService) {
             try {
                 check(!channel.cancelled && usb.hasPermission(accessory))
                 val fd = usb.openAccessory(accessory) ?: error("Не удалось открыть интерфейс AOA")
-                if (channel.attach(fd)) {
+                if (channel.attach(fd, SystemClock.elapsedRealtime())) {
                     handler.post {
                         if (current === channel && !channel.cancelled) status = "USB-сеанс открыт. Ожидаю ПК."
                     }

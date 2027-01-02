@@ -18,7 +18,15 @@
         },
         {
           "package": "com.zhiliaoapp.musically",
+          "id": "dzp"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
           "id": "caption_edit"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "contains": "Добавьте описание"
         },
         {
           "package": "com.zhiliaoapp.musically",
@@ -72,7 +80,15 @@
         },
         {
           "package": "com.zhiliaoapp.musically",
+          "id": "dzp"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
           "id": "caption_edit"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "contains": "Добавьте описание"
         },
         {
           "package": "com.zhiliaoapp.musically",

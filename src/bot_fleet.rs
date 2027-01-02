@@ -156,6 +156,8 @@ pub struct Session {
     pub last_notice: Option<Instant>,
     pub daystats_slot: Option<u64>,
     pub daystats_check: Option<Instant>,
+    /// Токен для перезапуска приёма после смены настроек.
+    pub restart: Option<String>,
 }
 
 impl Session {

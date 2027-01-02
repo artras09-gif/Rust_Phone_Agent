@@ -15,6 +15,32 @@ pub struct Preferences {
     pub paused_phones: std::collections::BTreeSet<String>,
     pub routes: BTreeMap<crate::posting::Platform, String>,
     pub interests: BTreeMap<String, crate::feed::Interests>,
+    pub feed: FeedOptions,
+}
+
+/// Параметры сессии ленты, заданные в окне: сохраняются между запусками.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FeedOptions {
+    pub platform: crate::feed::Platform,
+    pub minutes: u32,
+    pub open_app: bool,
+    pub recover: bool,
+    pub vision: bool,
+    pub background: bool,
+}
+
+impl Default for FeedOptions {
+    fn default() -> Self {
+        Self {
+            platform: crate::feed::Platform::TikTok,
+            minutes: 10,
+            open_app: true,
+            recover: true,
+            vision: false,
+            background: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

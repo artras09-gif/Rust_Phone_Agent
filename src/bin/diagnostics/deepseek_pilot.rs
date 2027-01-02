@@ -199,7 +199,11 @@ fn run_repair(fixture: &Fixture<'_>, model: &api::VisionClient) -> Result<()> {
                 "Старая кнопка исчезла. Замени текущий шаг на нажатие видимой кнопки проверки, чтобы появилось значение результата.",
                 &goal,
                 &entries,
-                &mut |instructions, request| model.suggest(instructions, request),
+                None,
+                &mut |instructions, request, image: Option<&[u8]>| match image {
+                    Some(jpeg) => model.suggest_with_image(instructions, request, jpeg),
+                    None => model.suggest(instructions, request),
+                },
             )?;
             Ok(scenario::Recovery::Repaired(repair))
         },

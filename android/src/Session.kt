@@ -98,7 +98,7 @@ internal class Session(
         const val COVER_DIRECTORY = "Pictures/PhoneHub/Covers/"
         val coverName = Regex("phonehub-cover-[0-9a-f]{64}\\.jpg")
         val availableWithoutControl = setOf("identity", "agent_version", "features", "command_results", "health")
-        val tracked = setOf("tap", "swipe", "click", "check_click", "cover_choose", "studio_content", "studio_refresh", "feed_swipe", "feed_guarded", "lock", "close",
+        val tracked = setOf("tap", "swipe", "click", "tap_node", "tap_point", "check_click", "cover_choose", "studio_content", "studio_refresh", "feed_swipe", "feed_guarded", "lock", "close",
             "share_to", "fill_field", "text_in", "hide_keyboard", "text", "open", "home",
             "back", "recent", "share", "end")
     }
@@ -199,6 +199,7 @@ internal class Session(
                 if (stopped()) return
                 if(n<0) return
                 require(n>=3)
+                traffic()
                 val size=(buf[1].toInt() and 255)*256+(buf[2].toInt() and 255)
                 require(size<=16000 && n==3+size+size%2)
                 val command = if (buf[0] == 'C'.code.toByte()) {
@@ -243,7 +244,7 @@ internal class Session(
         when(operation) {
             "identity" -> ok(service.identity())
             "agent_version" -> ok(service.packageManager.getPackageInfo(service.packageName, 0).versionName.orEmpty())
-            "features" -> ok("scenario,screen_state,share_to,media_name,projection,selectors_v2,feed_v1,link_inbox,health_v1,editor_v1,feed_guard_v2,usb_watch_v1,usb_background_v1,wss_v1,receipts_v1,route_check_v1,cover_v1,studio_cover_v1,close,control_lifecycle_v1")
+            "features" -> ok("scenario,screen_state,share_to,media_name,projection,selectors_v2,feed_v1,link_inbox,health_v1,editor_v1,feed_guard_v2,usb_watch_v1,usb_background_v1,wss_v1,receipts_v1,route_check_v1,cover_v1,studio_cover_v1,close,control_lifecycle_v1,usb_stale_guard_v1,tap_node_v1,tree_full_v1,tap_point_v1,gesture_ms_v1")
             "run_once" -> runOnce(command.substringAfter(' ', ""))
             "command_results" -> {
                 val ids = command.substringAfter(' ', "").split(',')
@@ -294,6 +295,13 @@ internal class Session(
             "wake" -> { ui.wake(); ok() }
             "lock" -> { check(control.performGlobalAction(8)); ok() }
             "tree" -> stream(ui.tree().byteInputStream())
+            "tree_full" -> stream(ui.fullTree().byteInputStream())
+            "tap_point" -> {
+                val parts = command.split(' ')
+                require(parts.size == 3) { "Нужны координаты точки" }
+                ui.tapPoint(parts[1].toInt(), parts[2].toInt())
+                ok()
+            }
             "cover_tree" -> stream(ui.coverTree().byteInputStream())
             "cover_choose" -> { ui.coverChoose(org.json.JSONObject(command.substringAfter(" "))); ok() }
             "studio_content" -> { ui.studioContent(org.json.JSONObject(command.substringAfter(" "))); ok() }
@@ -302,6 +310,7 @@ internal class Session(
             "drop_cover" -> { dropCover(command.substringAfter(" ")); ok() }
             "exists" -> ok(if(ui.inspect(command.substringAfter(" "),false)) "yes" else "no")
             "click" -> { check(ui.inspect(command.substringAfter(" "),true)); ok() }
+            "tap_node" -> { ui.tapNode(org.json.JSONObject(command.substringAfter(" "))); ok() }
             "check_click" -> { ui.checkClick(org.json.JSONObject(command.substringAfter(" "))); ok() }
             "fixture" -> {
                 control.startActivity(android.content.Intent(service,UsbFixture::class.java)
@@ -354,6 +363,11 @@ internal class Session(
                 require(name.isNotBlank() && name!="." && name!=".." && '/' !in name && '\\' !in name)
                 if(command.startsWith("put ")) {
                     cleanup()
+                    // MediaStore подбирает уникальное имя только для 32 копий и
+                    // переименовывает новый файл: старые копии с тем же именем
+                    // удаляем, чтобы загрузка сохранила имя и не падала.
+                    resolver.delete(downloads,"relative_path=? AND _display_name=? AND owner_package_name=?",
+                        arrayOf("Download/PhoneHub/",name,service.packageName))
                     val values=ContentValues().apply {
                         put("_display_name",name)
                         put("relative_path","Download/PhoneHub/")

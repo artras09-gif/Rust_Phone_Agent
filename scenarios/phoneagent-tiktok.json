@@ -326,7 +326,15 @@
       "ready": [
         {
           "package": "com.zhiliaoapp.musically",
+          "id": "dzp"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
           "id": "caption_edit"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "contains": "Добавьте описание"
         },
         {
           "package": "com.zhiliaoapp.musically",
@@ -375,7 +383,15 @@
       "selectors": [
         {
           "package": "com.zhiliaoapp.musically",
+          "id": "dzp"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
           "id": "caption_edit"
+        },
+        {
+          "package": "com.zhiliaoapp.musically",
+          "contains": "Добавьте описание"
         },
         {
           "package": "com.zhiliaoapp.musically",

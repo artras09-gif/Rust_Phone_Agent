@@ -1,12 +1,15 @@
 package io.phonehub.usb
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.app.*
 import android.content.*
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.hardware.usb.UsbManager
+import android.net.Uri
 import android.os.*
 import android.provider.Settings
 import android.view.View
@@ -20,6 +23,10 @@ class Main : Activity() {
     private lateinit var connectionStatus: TextView
     private lateinit var setup: Button
     private lateinit var connectionButton: Button
+    private lateinit var batteryButton: Button
+    private lateinit var exactAlarmButton: Button
+    private lateinit var autostartButton: Button
+    private lateinit var hints: TextView
     private val authorization by lazy { TransportAuthorization(this) }
     private var requestUsbOnResume = false
     private val refreshStatus = object : Runnable {
@@ -27,22 +34,35 @@ class Main : Activity() {
             val service = TransportService.active
             val state = Control.state(this@Main)
             val recovery = authorization.state()
+            val batteryFree = KeepAlive.ignoringBatteryOptimizations(this@Main)
+            val exactAlarms = KeepAlive.canScheduleExactAlarms(this@Main)
+            val xiaomi = KeepAlive.isXiaomi()
             setup.visibility = if (state == Control.State.READY) View.GONE else View.VISIBLE
-            connectionButton.visibility = if (recovery == RecoveryState.PERMISSION_REQUIRED) View.GONE else View.VISIBLE
             connectionButton.text = if (recovery == RecoveryState.ENABLED) "Остановить связь" else "Возобновить связь"
-            if (recovery == RecoveryState.ENABLED && service == null) TransportService.ensureStarted(this@Main)
-            if (recovery == RecoveryState.ENABLED && requestUsbOnResume && service?.requestUsbFromForeground() == true) {
-                requestUsbOnResume = false
+            batteryButton.visibility = if (batteryFree) View.GONE else View.VISIBLE
+            exactAlarmButton.visibility = if (exactAlarms) View.GONE else View.VISIBLE
+            autostartButton.visibility = if (xiaomi) View.VISIBLE else View.GONE
+            if (recovery == RecoveryState.ENABLED) {
+                if (service == null) {
+                    TransportService.ensureStarted(this@Main)
+                } else if (requestUsbOnResume && service.requestUsbFromForeground()) {
+                    requestUsbOnResume = false
+                }
             }
             connectionStatus.text = listOfNotNull(
                 when (recovery) {
                     RecoveryState.PAUSED -> "Связь с ПК остановлена."
-                    RecoveryState.STOPPED_BY_ANDROID -> "Android сообщил об остановке PhoneHub."
-                    RecoveryState.PERMISSION_REQUIRED -> null
                     RecoveryState.ENABLED -> service?.connectionStatus()
                         ?: TransportService.startupMessage ?: "Запускаю связь с ПК…"
                 },
                 state.message,
+            ).joinToString("\n")
+            hints.text = listOfNotNull(
+                if (batteryFree) null else "Android может останавливать связь. Снимите ограничения батареи.",
+                if (exactAlarms) null else "Без точных будильников Android 12+ не перезапустит связь в фоне.",
+                if (xiaomi) "На Xiaomi включите «Автозапуск» и режим «Без ограничений»." else null,
+                if (state == Control.State.READY || service?.accepting != true) null
+                else "Управление экраном недоступно, но связь с ПК работает.",
             ).joinToString("\n")
             connectionStatus.postDelayed(this, 2000)
         }
@@ -50,6 +70,10 @@ class Main : Activity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        KeepAlive.installCrashGuard(applicationContext)
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 96, 48, 48)
@@ -63,6 +87,11 @@ class Main : Activity() {
             setPadding(0, 20, 0, 20)
         }
         box.addView(connectionStatus)
+        hints = TextView(this).apply {
+            textSize = 15f
+            setPadding(0, 0, 0, 20)
+        }
+        box.addView(hints)
         setup = Button(this).apply {
             text = "Настройки службы"
             setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
@@ -83,7 +112,55 @@ class Main : Activity() {
             }
         }
         box.addView(connectionButton)
+        batteryButton = Button(this).apply {
+            text = "Снять ограничения батареи"
+            setOnClickListener { openFirst(batteryIntents()) }
+        }
+        box.addView(batteryButton)
+        exactAlarmButton = Button(this).apply {
+            text = "Разрешить точные будильники"
+            setOnClickListener { openFirst(exactAlarmIntents()) }
+        }
+        box.addView(exactAlarmButton)
+        autostartButton = Button(this).apply {
+            text = "Автозапуск (Xiaomi)"
+            setOnClickListener { openFirst(autostartIntents()) }
+        }
+        box.addView(autostartButton)
         setContentView(box)
+    }
+
+    private fun batteryIntents() = listOf(
+        Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")),
+        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")),
+    )
+
+    private fun exactAlarmIntents() = listOf(
+        Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:$packageName")),
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")),
+    )
+
+    private fun autostartIntents() = listOf(
+        Intent("miui.intent.action.OP_AUTO_START"),
+        Intent("miui.intent.action.APP_PERM_EDITOR")
+            .putExtra("extra_pkgname", packageName)
+            .putExtra("extra_package_name", packageName),
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")),
+    )
+
+    private fun openFirst(intents: List<Intent>) {
+        for (intent in intents) {
+            try {
+                startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                return
+            } catch (_: ActivityNotFoundException) {
+                // Try the next known settings screen.
+            } catch (_: SecurityException) {
+                // Some vendor screens refuse to open; try the next one.
+            }
+        }
+        Toast.makeText(this, "Откройте настройки приложения вручную", Toast.LENGTH_SHORT).show()
     }
 
     override fun onResume() {
@@ -104,6 +181,7 @@ class AccessoryAttached : Activity() {
         super.onCreate(state)
         if (intent.action == UsbManager.ACTION_USB_ACCESSORY_ATTACHED) {
             TransportService.ensureStarted(this)
+            TransportService.active?.accessoryAttached()
         }
         finish()
     }
@@ -223,13 +301,19 @@ class Control : AccessibilityService() {
         val bounds=getSystemService(android.view.WindowManager::class.java).maximumWindowMetrics.bounds
         fun x(i:Int)=p[i].coerceIn(0,10000)*(bounds.width()-1)/10000f
         fun y(i:Int)=p[i].coerceIn(0,10000)*(bounds.height()-1)/10000f
-        val path=Path().apply { moveTo(x(0),y(1)); if(p.size==4) lineTo(x(2),y(3)) }
-        val stroke=GestureDescription.StrokeDescription(path,0,if(p.size==4) 320L else 60L)
+        val swipe = p.size >= 4
+        val path=Path().apply { moveTo(x(0),y(1)); if(swipe) lineTo(x(2),y(3)) }
+        val duration = when {
+            !swipe -> 60L
+            p.size >= 5 -> p[4].coerceIn(100, 5000).toLong()
+            else -> 320L
+        }
+        val stroke=GestureDescription.StrokeDescription(path,0,duration)
         val done=CompletableFuture<Boolean>()
         check(dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(),object:GestureResultCallback(){
             override fun onCompleted(g:GestureDescription) { done.complete(true) }
             override fun onCancelled(g:GestureDescription) { done.complete(false) }
         },null))
-        check(done.get(3,TimeUnit.SECONDS)) { "Gesture cancelled" }
+        check(done.get(3 + duration / 1000,TimeUnit.SECONDS)) { "Gesture cancelled" }
     }
 }

@@ -6,6 +6,8 @@ mod backup;
 mod bot;
 mod bot_fleet;
 mod bot_post;
+mod bot_more;
+mod bot_ops;
 mod calendar;
 mod content;
 mod cover;
@@ -43,6 +45,58 @@ use std::time::{Duration, Instant};
 use ui::Page;
 use usb::{Capabilities, Event, Phone};
 
+/// Справка бота: команды, которые повторяют возможности программы.
+const BOT_HELP: &str = "Телефон
+/status · /phones · /state · /health · /shot · /tree · /harvest
+/wake · /lock · /unlock · /home · /back · /open <пакет> · /text <текст> · /swipe <вверх|вниз|влево|вправо>
+/files · /get <имя> · /put <путь> · /share <имя> · /record <start|stop|status>
+
+Очередь
+/queue · /recent [N] · /cancel N · /retry N · /first
+/stop [all] · /resume [all]
+
+Лента
+/feed <площадка> <минуты> [человек] [фон] [безмодели] [безоткрытия] [безвосстановления]
+/feed topics|exclude|langs <текст> · /feed interests|tuning|report
+
+Публикации и статистика
+/post — ответ на видео · /check <площадка> [маршрут] · /measure <площадка> [период]
+/stats [период] · /stats каждый день ЧЧ:ММ · /stats export <путь.csv> [дней]
+
+Маршруты
+/routes · /route <площадка> · /rollback <площадка> да
+/route <площадка> export <путь> · import <путь> да · use <ссылка> да
+/route <площадка> add [N] <операция> · move N M · del N да
+/recipes <файл> · /route <площадка> recipe <файл> <ключ> да
+Шаги для add: wait <мс>, open, wait_for_app, back, home, wake, lock, hide_keyboard, text <значение>, click id|text <значение>, wait_for id|text <значение> [мс], tap x y [мс], swipe x1 y1 x2 y2
+
+Расписание
+/rules · /rule <feed|measure|check> <площадка> [минуты] <время> <дни> [название] · /rule on|off N · /rule delete N да
+/plans · /plan <площадка> <окно> <минуты> <дни> [название] · /plan on|off N · /plan delete N да
+
+Копии и профили
+/backup [папка] · /backups [папка] · /restore N да · /profiles · /profile next N да
+
+Настройки
+/settings · /name <имя> · /group <группа> · /network [start <адрес>|stop|pair|forget]
+/set <очередь|автозапуск|переподключение|анализ|уведомления|публикации|команды> <вкл|выкл>
+
+Папка с видео, разбор ленты, ссылки
+/watch · /watch set <папка> [площадки] [авто|проба] [дети|недети] · /watch on|off
+/summary [дней] · /analyze · /links [N] · /saved [N] · /link <адрес> [заметка]
+
+Журнал и темы
+/journal [N] · /here [дело] · /everywhere [дело]";
+
+/// Путь без служебного префикса Windows: «\\?\C:\…» → «C:\…».
+fn plain_path(path: &std::path::Path) -> String {
+    let text = path.display().to_string();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
+}
+
 /// Общий вход для `usb.rs`/`main.rs`: умеет ли агент закрывать приложение
 /// командой `close <package>` (см. `feed::agent_has_close`).
 #[allow(dead_code)]
@@ -79,6 +133,9 @@ struct Row {
     shot_pending: bool,
     retry_at: Option<Instant>,
     pipe: Option<(SyncSender<String>, Receiver<Event>)>,
+    probe: Option<bot_more::Probe>,
+    /// Команды бота, ждущие ответа телефона: подпись, вид ответа и команда.
+    probe_queue: std::collections::VecDeque<(String, Option<String>, String)>,
     frame: Option<(egui::TextureHandle, Vec<u8>)>,
 }
 impl Row {
@@ -108,6 +165,8 @@ impl Row {
             shot_pending: false,
             retry_at: None,
             pipe: None,
+            probe: None,
+            probe_queue: std::collections::VecDeque::new(),
             frame: None,
         }
     }
@@ -173,6 +232,13 @@ impl Row {
                         }
                     }
                     Ok(Event::Diagnostic(kind, data)) => {
+                        if let Some(probe) = &mut self.probe {
+                            if probe.answer.is_none() && probe.kind.as_deref() == Some(kind.as_str())
+                            {
+                                probe.answer =
+                                    Some(bot_more::ProbeAnswer::Text(data.clone()));
+                            }
+                        }
                         if kind == "capture_status" {
                             self.projection_active =
                                 serde_json::from_str::<serde_json::Value>(&data)
@@ -191,6 +257,14 @@ impl Row {
                         self.status = text;
                     }
                     Ok(Event::Message(s)) => {
+                        if let Some(probe) = &mut self.probe {
+                            if probe.answer.is_none()
+                                && (probe.kind.is_none() || s.starts_with("Ошибка"))
+                            {
+                                probe.answer =
+                                    Some(bot_more::ProbeAnswer::Text(s.clone()));
+                            }
+                        }
                         self.status = s;
                         self.shot_pending = false;
                     }
@@ -222,6 +296,13 @@ impl Row {
                         changed |= jobs::complete(jobs, id, outcome, time);
                     }
                     Ok(Event::Screen(img, bytes, projected)) => {
+                        if let Some(probe) = &mut self.probe {
+                            if probe.answer.is_none() && probe.kind.as_deref() == Some("shot")
+                            {
+                                probe.answer =
+                                    Some(bot_more::ProbeAnswer::Shot(bytes.clone()));
+                            }
+                        }
                         self.projected_frame = projected;
                         self.frame = Some((
                             ctx.load_texture(&self.phone.key, img, Default::default()),
@@ -234,6 +315,12 @@ impl Row {
                         self.pipe = None;
                         self.ready = false;
                         self.shot_pending = false;
+                        self.probe_queue.clear();
+                        if let Some(probe) = &mut self.probe {
+                            probe.answer = Some(bot_more::ProbeAnswer::Text(
+                                "Связь с телефоном прервалась".into(),
+                            ));
+                        }
                         break;
                     }
                 }
@@ -244,6 +331,9 @@ impl Row {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum CalendarKind {
+    /// Правила «файл или сценарий» из прежних версий продолжают выполняться,
+    /// но новые больше не создаются.
+    #[allow(dead_code)]
     Queue,
     #[default]
     Feed,
@@ -311,6 +401,7 @@ struct Hub {
     api_models: Vec<String>,
     api_models_missing: bool,
     api_models_receiver: Option<Receiver<Result<Vec<String>, String>>>,
+    analysis_pending: Option<Receiver<Result<String, String>>>,
     inboxes: std::collections::BTreeMap<String, bot_fleet::Session>,
     bot_book: Option<bot_fleet::Book>,
     inbox_selected: Option<String>,
@@ -349,19 +440,18 @@ struct Hub {
     plan_notice: String,
     rename_target: Option<String>,
     rename_text: String,
-    alias_edit: String,
     group_edit: String,
-    editing_identity: Option<String>,
+    /// Площадки, которые проверяет правило «Проверка маршрута».
+    check_targets: [bool; 5],
+    /// Взведённая кнопка подтверждения: действие, номер строки и время.
+    confirm_armed: Option<(&'static str, usize, Instant)>,
+    /// Путь к файлу для страницы «Файлы»: на ПК или имя в Download/PhoneHub.
+    device_file: String,
     rules: Vec<calendar::Rule>,
     calendar_available: bool,
     plan_days: [bool; 7],
     plan_time: String,
     plan_name: String,
-    session_name: String,
-    session_window: String,
-    session_minutes: String,
-    session_days: String,
-    session_notice: String,
     plan_rules: Vec<calendar::PlanRule>,
     last_plan_check: Option<Instant>,
     path: String,
@@ -383,7 +473,6 @@ struct Hub {
     import_report: String,
     export_path: String,
     caption: String,
-    path_caption: String,
     date_time: String,
     delay_minutes: u32,
     repeat_minutes: u32,
@@ -1012,10 +1101,15 @@ impl Hub {
     }
 
     fn run_backup(&mut self, restore: bool) {
+        let folder = std::path::PathBuf::from(self.backup_folder.trim().trim_matches('"'));
+        self.run_backup_in(folder, restore);
+    }
+
+    /// Создать копию или подготовить профиль из копии в указанной папке.
+    fn run_backup_in(&mut self, folder: std::path::PathBuf, restore: bool) {
         if self.backup_pending.is_some() {
             return;
         }
-        let folder = std::path::PathBuf::from(self.backup_folder.trim().trim_matches('"'));
         if !folder.is_absolute() || !folder.is_dir() {
             self.backup_notice = "Укажите полный путь к существующей папке".into();
             return;
@@ -1065,8 +1159,8 @@ impl Hub {
         self.backup_notice = match result {
             Ok(backup::Output::Created(info)) => {
                 format!(
-                    "Копия сохранена • {} · файлов {}, отсутствовало {}",
-                    info.folder.display(),
+                    "Копия сохранена • {} · вложенных файлов {}, отсутствовало {}",
+                    plain_path(&info.folder),
                     info.files,
                     info.missing
                 )
@@ -1074,10 +1168,164 @@ impl Hub {
             Ok(backup::Output::Restored(profile, info)) => {
                 self.refresh_profiles();
                 self.profile_selected = profile.id;
-                format!("Профиль подготовлен • файлов {}, отсутствовало {}. Выберите его для следующего запуска.", info.files, info.missing)
+                format!("Профиль подготовлен • вложенных файлов {}, отсутствовало {}. Выберите его для следующего запуска.", info.files, info.missing)
             }
             Err(error) => format!("Операция не завершена • {error}"),
         };
+        self.notify_backup();
+    }
+
+    /// Сообщить ботам об итоге резервного копирования.
+    fn notify_backup(&mut self) {
+        let text = format!("Резервная копия\n{}", self.backup_notice);
+        self.notify_bots(&text);
+    }
+
+    /// Сообщить всем ботам с включёнными уведомлениями.
+    fn notify_bots(&mut self, text: &str) {
+        for session in self.inboxes.values_mut() {
+            if session.settings.notifications {
+                let thread = session.settings.notices_topic;
+                session.send(bot::Outbound::Reply(bot::Reply {
+                    text: text.to_owned(),
+                    thread,
+                    buttons: Vec::new(),
+                }));
+            }
+        }
+    }
+
+    /// Ответы телефонов на команды бота: отправляем, когда пришли.
+    fn deliver_probes(&mut self) {
+        let mut ready: Vec<(String, String, Option<String>, bot_more::ProbeAnswer)> = Vec::new();
+        for row in &mut self.rows {
+            let Some(mut probe) = row.probe.take() else {
+                continue;
+            };
+            let phone = row.identity.clone().unwrap_or_default();
+            if let Some(answer) = probe.answer.take() {
+                ready.push((phone.clone(), probe.label, probe.kind, answer));
+            } else if probe.started.elapsed() > Duration::from_secs(25) {
+                ready.push((
+                    phone.clone(),
+                    probe.label,
+                    None,
+                    bot_more::ProbeAnswer::Text("Телефон не ответил".into()),
+                ));
+            } else {
+                row.probe = Some(probe);
+                continue;
+            }
+            // Телефон выполняет команды бота по одной: следующая отправляется
+            // только после ответа на предыдущую, иначе ответы перепутаются.
+            while let Some((label, kind, command)) = row.probe_queue.pop_front() {
+                let sent = row
+                    .pipe
+                    .as_ref()
+                    .is_some_and(|(tx, _)| tx.try_send(command).is_ok());
+                if sent {
+                    row.probe = Some(bot_more::Probe {
+                        label,
+                        kind,
+                        started: Instant::now(),
+                        answer: None,
+                    });
+                    break;
+                }
+                ready.push((
+                    phone.clone(),
+                    label,
+                    None,
+                    bot_more::ProbeAnswer::Text("Очередь устройства занята".into()),
+                ));
+            }
+        }
+        for (phone, label, kind, answer) in ready {
+            for session in self.inboxes.values_mut() {
+                if session.settings.phone.as_deref() != Some(phone.as_str())
+                    || session.writer().is_none()
+                {
+                    continue;
+                }
+                let thread = session.settings.commands_topic;
+                let outbound = match &answer {
+                    bot_more::ProbeAnswer::Shot(bytes) => bot::Outbound::Photo(
+                        bot::Reply {
+                            text: format!("{label} · {}", jobs::display_time(jobs::now())),
+                            thread,
+                            buttons: Vec::new(),
+                        },
+                        bytes.clone(),
+                    ),
+                    bot_more::ProbeAnswer::Text(text) => bot::Outbound::Reply(bot::Reply {
+                        text: bot_more::probe_text(&label, kind.as_deref(), text),
+                        thread,
+                        buttons: Vec::new(),
+                    }),
+                };
+                session.send(outbound);
+            }
+        }
+    }
+
+    /// «/set уведомления|публикации|команды …»: настройки самого бота.
+    fn apply_bot_toggle(
+        &mut self,
+        id: &str,
+        session: &mut bot_fleet::Session,
+        name: &str,
+        value: bool,
+    ) -> String {
+        let mut settings = session.settings.clone();
+        let (title, restart) = match name {
+            "уведомления" | "notifications" => {
+                settings.notifications = value;
+                ("Уведомления", false)
+            }
+            "публикации" | "posting" => {
+                settings.posting = value;
+                ("Публикации из бота", true)
+            }
+            "команды" | "commands" => {
+                settings.commands = value;
+                ("Команды владельца", true)
+            }
+            _ => return "Настройка не найдена".into(),
+        };
+        if let Err(error) = settings.validate() {
+            return format!("Настройка не изменена • {error}");
+        }
+        let Some(mut book) = self.bot_book.clone() else {
+            return "Привязки Telegram недоступны — настройка не сохранена".into();
+        };
+        let Some(binding) = book.0.get_mut(id) else {
+            return "Привязка не найдена — настройка не сохранена".into();
+        };
+        binding.settings = settings.clone();
+        let token = if restart {
+            binding.token(id).ok()
+        } else {
+            None
+        };
+        if let Err(error) = book.save() {
+            return format!("Настройка не сохранена • {error}");
+        }
+        self.bot_book = Some(book);
+        session.settings = settings.clone();
+        if self.inbox_selected.as_deref() == Some(id) {
+            self.set_bot_data(settings);
+        }
+        // Приём перезапускается после ответа, чтобы новая настройка вступила в силу.
+        session.restart = token;
+        format!(
+            "{title}: {}{}",
+            if value { "включено" } else { "выключено" },
+            if restart {
+                " · приём бота перезапускается"
+            } else {
+                ""
+            }
+        )
     }
 
     fn set_next_profile(&mut self) {
@@ -1251,7 +1499,6 @@ impl Hub {
                         })
                     {
                         self.path.clear();
-                        self.path_caption.clear();
                         self.cover_path = None;
                         self.date_time.clear();
                         self.delay_minutes = 0;
@@ -1458,7 +1705,7 @@ impl Hub {
     fn route_check_templates(&self) -> Result<Vec<Job>, String> {
         let mut tasks = Vec::new();
         for (index, platform) in posting::PLATFORMS.iter().copied().enumerate() {
-            if !self.posting_targets[index] {
+            if !self.check_targets[index] {
                 continue;
             }
             let name = platform.detail().0;
@@ -1540,22 +1787,6 @@ impl Hub {
             );
         }
         total
-    }
-
-    fn add_session_plan(&mut self) {
-        let name = self.session_name.clone();
-        let window = self.session_window.clone();
-        let minutes = self.session_minutes.clone();
-        let days = self.session_days.clone();
-        let platform = self.feed_platform;
-        let result = self.create_session_plan(&name, &window, &minutes, &days, platform, &[]);
-        match result {
-            Ok(()) => {
-                self.session_notice = "План добавлен".into();
-                self.save_session_plan();
-            }
-            Err(text) => self.session_notice = text,
-        }
     }
 
     /// Правило плана сессий ленты из готовых полей: форма «Расписания»
@@ -1641,14 +1872,6 @@ impl Hub {
             });
         }
         Ok(())
-    }
-
-    fn save_session_plan(&mut self) {
-        if let Err(error) = calendar::plan_save(&self.plan_rules) {
-            let notice = format!("План не сохранён • {error}");
-            self.plan_notice = notice.clone();
-            self.session_notice = notice;
-        }
     }
 
     /// Повторить задание, завершившееся ошибкой. «Проверьте телефон» не
@@ -1913,6 +2136,14 @@ impl Hub {
                     }
                     session.connection = None;
                     session.digest_pending = false;
+                    if let Some(token) = session.restart.take() {
+                        // Итог дня за уже отправленный слот повторно не уходит.
+                        let slot = session.daystats_slot;
+                        if let Err(error) = session.start(token, &self.jobs) {
+                            session.status = error;
+                        }
+                        session.daystats_slot = slot;
+                    }
                     break;
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -1934,6 +2165,21 @@ impl Hub {
                     }
                     "Подборка недоступна или уже готовится".to_owned()
                 }
+                bot::Command::Saved(limit) => {
+                    if !self.library_available {
+                        "Подборка ссылок недоступна".to_owned()
+                    } else if session.digest_pending || session.writer().is_none() {
+                        "Подборка недоступна или уже готовится".to_owned()
+                    } else {
+                        let request = crate::digest::Request {
+                            mode: crate::digest::Mode::History(limit),
+                            thread,
+                            links: self.library.clone(),
+                        };
+                        session.digest_pending = session.send(bot::Outbound::Digest(request));
+                        continue;
+                    }
+                }
                 bot::Command::StatsSchedule(argument) => {
                     self.apply_stats_schedule(id, session, argument)
                 }
@@ -1943,13 +2189,22 @@ impl Hub {
                 bot::Command::Everywhere(role) => {
                     self.apply_topic_command(id, session, thread, role, false)
                 }
-                other => self.bot_reply(&session.settings, other),
+                bot::Command::Unknown(verb) => {
+                    if matches!(verb.as_str(), "post" | "пост") {
+                        "Ответьте командой /post на видео в теме публикаций".to_owned()
+                    } else {
+                        format!("Команда «/{verb}» не понята. Список команд: /help")
+                    }
+                }
+                other => self.bot_reply(id, session, other),
             };
-            session.send(bot::Outbound::Reply(bot::Reply {
-                text,
-                thread,
-                buttons: Vec::new(),
-            }));
+            if !text.trim().is_empty() {
+                session.send(bot::Outbound::Reply(bot::Reply {
+                    text,
+                    thread,
+                    buttons: Vec::new(),
+                }));
+            }
         }
         for draft in posts {
             if session.writer().is_none() {
@@ -1957,6 +2212,11 @@ impl Hub {
             }
             let result = self.queue_bot_post(&session.settings, id, &draft);
             session.send(bot::Outbound::PostResult(draft.key, result));
+        }
+        // Перезапуск приёма — после всего пакета: остальные команды и посты
+        // из того же пакета не теряются.
+        if session.restart.is_some() {
+            session.stop();
         }
         self.notify_bot(session);
         session.archive_ready(id, &self.jobs);
@@ -2063,6 +2323,12 @@ impl Hub {
         if self.inbox_selected.as_deref() == Some(id) {
             self.set_bot_data(settings);
         }
+        // Поток опроса держит копию настроек: приём перезапускается после ответа.
+        session.restart = self
+            .bot_book
+            .as_ref()
+            .and_then(|book| book.0.get(id))
+            .and_then(|binding| binding.token(id).ok());
         if !here {
             return match role {
                 Some(role) => format!("Готово: {} — во всех темах", role.title()),
@@ -2164,13 +2430,19 @@ impl Hub {
         Ok(())
     }
 
-    fn bot_reply(&mut self, settings: &bot::Settings, command: bot::Command) -> String {
+    fn bot_reply(
+        &mut self,
+        id: &str,
+        session: &mut bot_fleet::Session,
+        command: bot::Command,
+    ) -> String {
         use bot::Command;
+        let settings = session.settings.clone();
         let Some(phone) = settings.phone.clone() else {
             return "В настройках PhoneHub не привязан телефон".into();
         };
         match command{
-            Command::Help=>"/post — ответьте на видео для черновика публикации. /status — телефон, /queue — задания, /stats — последние замеры, /stats неделя — замеры за период (вчера, неделя, месяц, год, дата), /stats каждый день 10:00 — ежедневный итог дня (выкл — отключить), /links — новые ссылки, /links 20 — последние 20, /here и /everywhere — темы, /retry N — повторить задание с ошибкой, /stop и /resume — пауза, /cancel N — отмена ожидающего задания.".into(),
+            Command::Help => BOT_HELP.into(),
             Command::Status=>{
                 let ready=self.rows.iter().any(|row| row.identity.as_deref()==Some(phone.as_str())&&row.ready);
                 let wait=self.jobs.iter().filter(|job|job.phone==phone&&job.status==Status::Waiting).count();
@@ -2217,6 +2489,19 @@ impl Hub {
                     Err(error)=>error,
                 }
             }
+            Command::Set { name, value }
+                if matches!(
+                    name.as_str(),
+                    "уведомления"
+                        | "notifications"
+                        | "публикации"
+                        | "posting"
+                        | "команды"
+                        | "commands"
+                ) =>
+            {
+                self.apply_bot_toggle(id, session, &name, value)
+            }
             Command::Links | Command::LinkHistory(_) => "Подборка ссылок готовится".into(),
             Command::Stop|Command::Resume=>{
                 let value=matches!(command,Command::Stop);
@@ -2233,6 +2518,7 @@ impl Hub {
                 if self.save_jobs(){format!("Задание #{} отменено",index+1)}
                 else{self.jobs[index].status=Status::Waiting;"Не удалось отменить задание".into()}
             }
+            _ => self.bot_ops(&settings, command),
         }
     }
 
@@ -2331,17 +2617,24 @@ impl Hub {
                     return None;
                 }
                 if posting::is_check(job) {
-                    return matches!(job.status, Status::Failed | Status::Uncertain).then(|| {
-                        (
-                            id,
-                            result.at,
-                            format!(
-                                "Проверка маршрута • {}\n{}",
-                                Self::bot_job_title(job),
-                                result.text
-                            ),
-                        )
-                    });
+                    let manual = job.rule_id.is_none();
+                    if !(manual || matches!(job.status, Status::Failed | Status::Uncertain)) {
+                        return None;
+                    }
+                    let status = match job.status {
+                        Status::Done => "маршрут работает",
+                        Status::Failed => "ошибка",
+                        _ => "требует проверки",
+                    };
+                    return Some((
+                        id,
+                        result.at,
+                        format!(
+                            "Проверка маршрута • {} · {status}\n{}",
+                            Self::bot_job_title(job),
+                            result.text
+                        ),
+                    ));
                 }
                 if !matches!(job.status, Status::Done | Status::Uncertain) {
                     return None;
@@ -2413,6 +2706,7 @@ impl Hub {
                 || active.contains(&job.phone)
                 || self.preferences.paused_phones.contains(&job.phone)
                 || (posting::is_check(job)
+                    && job.rule_id.is_some()
                     && !self
                         .rules
                         .iter()
@@ -2533,6 +2827,23 @@ impl eframe::App for Hub {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        if let Some(rx) = &self.analysis_pending {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.analysis_pending = None;
+                    let text = match result {
+                        Ok(text) => text,
+                        Err(error) => error,
+                    };
+                    self.notify_bots(&format!("Разбор кадров\n{text}"));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.analysis_pending = None;
+                    self.notify_bots("Разбор кадров\nОперация прервалась");
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         self.tick_inboxes();
         let mut changed = false;
         let mut notices = Vec::new();
@@ -2565,6 +2876,7 @@ impl eframe::App for Hub {
         for (kind, port, detail) in notices {
             self.log_notice(kind, &port, &detail);
         }
+        self.deliver_probes();
         self.harvest_links();
         for job in &mut self.jobs {
             if job.status == Status::Running
@@ -2777,6 +3089,7 @@ fn main() -> eframe::Result {
                 api_url: api::DEEPSEEK_URL.into(),
                 api_model: api::DEEPSEEK_VISION_MODEL.into(),
                 posting_targets: [true, false, false, false, false],
+                check_targets: [true, true, true, false, false],
                 stats_targets: [false, false, true, false, false],
                 stats_days: 7,
                 ..Hub::default()
@@ -2830,6 +3143,13 @@ fn main() -> eframe::Result {
                 Ok(value) => {
                     hub.preferences = value;
                     hub.auto_connect = hub.preferences.reconnect;
+                    let feed = hub.preferences.feed;
+                    hub.feed_platform = feed.platform;
+                    hub.feed_minutes = feed.minutes.clamp(1, 240);
+                    hub.feed_open_app = feed.open_app;
+                    hub.feed_recover = feed.recover;
+                    hub.feed_vision = feed.vision;
+                    hub.feed_background = feed.background;
                 }
                 Err(e) => hub.notice = format!("Ошибка чтения настроек • {e}"),
             }

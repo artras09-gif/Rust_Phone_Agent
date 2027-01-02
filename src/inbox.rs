@@ -230,6 +230,28 @@ struct Storage {
     media: PathBuf,
 }
 
+/// Перед выходом досылаем ответы, которые уже стоят в очереди: владелец
+/// должен получить подтверждение, даже если приём остановлен сразу после него.
+fn finish(
+    outgoing: &mpsc::Receiver<Outbound>,
+    client: &ureq::Agent,
+    api: &str,
+    chat: i64,
+) -> Result<(), String> {
+    for command in outgoing.try_iter().take(6) {
+        match command {
+            Outbound::Reply(reply) => {
+                let _ = bot::send_reply(client, api, chat, reply);
+            }
+            Outbound::Photo(reply, bytes) => {
+                let _ = bot::send_photo(client, api, chat, reply, &bytes);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn poll(
     token: &str,
     bot: &str,
@@ -305,13 +327,23 @@ fn poll_at(
     while !quit.load(Ordering::Acquire) {
         for command in outgoing.try_iter().take(6) {
             if quit.load(Ordering::Acquire) {
-                return Ok(());
+                return finish(&outgoing, &client, &api, chat);
             }
 
             match command {
                 Outbound::Reply(reply) => {
                     if let Err(error) = bot::send_reply(&client, &api, chat, reply) {
                         let _ = tx.send(Event::Delivery(error));
+                    }
+                }
+                Outbound::Photo(reply, bytes) => {
+                    if let Err(error) = bot::send_photo(&client, &api, chat, reply, &bytes) {
+                        let _ = tx.send(Event::Delivery(match error {
+                            bot::SendError::Rejected => "Telegram отклонил снимок".into(),
+                            bot::SendError::Unconfirmed => {
+                                "Telegram не подтвердил отправку снимка".into()
+                            }
+                        }));
                     }
                 }
 
@@ -444,7 +476,7 @@ fn poll_at(
                 retries += 1;
                 for _ in 0..retries * 8 {
                     if quit.load(Ordering::Acquire) {
-                        return Ok(());
+                        return finish(&outgoing, &client, &api, chat);
                     }
                     std::thread::sleep(Duration::from_millis(250));
                 }
@@ -456,7 +488,7 @@ fn poll_at(
         let mut changed = false;
         for mut update in updates {
             if quit.load(Ordering::Acquire) {
-                return Ok(());
+                return finish(&outgoing, &client, &api, chat);
             }
             if state.offset.is_some_and(|offset| update.update_id < offset) {
                 continue;
@@ -610,11 +642,41 @@ fn poll_at(
                         continue;
                     }
                 }
-                if let Some(command) = message
+                let parsed = message
                     .text
                     .as_deref()
-                    .and_then(|text| bot::parse_command(text, &bot_name))
-                {
+                    .and_then(|text| bot::parse_command(text, &bot_name));
+                if parsed.is_none() {
+                    // Команда с ошибкой в аргументах: подсказать владельцу, а не
+                    // сохранять её как ссылку.
+                    let word = message
+                        .text
+                        .as_deref()
+                        .and_then(|text| text.trim().split_whitespace().next())
+                        .filter(|word| word.starts_with('/') && !word.contains('@'));
+                    if let Some(word) = word.filter(|_| {
+                        settings.permits_command(
+                            message.sender.as_ref().map(|user| user.id),
+                            thread,
+                        )
+                    }) {
+                        state.offset = Some(next);
+                        crate::prefs::write_at(&state_file, &state)
+                            .map_err(|_| "Не удалось сохранить позицию команд Telegram")?;
+                        if changed {
+                            let _ = tx.send(Event::Added(state.items.clone()));
+                            changed = false;
+                        }
+                        let _ = tx.send(Event::Command {
+                            command: bot::Command::Unknown(
+                                word.trim_start_matches('/').to_owned(),
+                            ),
+                            thread,
+                        });
+                        continue;
+                    }
+                }
+                if let Some(command) = parsed {
                     if settings.permits_command(message.sender.as_ref().map(|user| user.id), thread)
                         && (!command.mutates()
                             || crate::jobs::now().saturating_sub(message.date) <= 900)
@@ -695,7 +757,7 @@ fn poll_at(
             let _ = tx.send(Event::Added(state.items.clone()));
         }
     }
-    Ok(())
+    finish(&outgoing, &client, &api, chat)
 }
 
 fn add_item(state: &mut State, item: Item) {

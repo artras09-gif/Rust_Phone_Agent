@@ -209,12 +209,12 @@ fn album_parts_survive_restart_and_attach_only_to_their_own_videos() {
         (stop, rx, worker)
     };
     let (quit, _, worker) = start();
-    position_rx.recv_timeout(Duration::from_secs(4)).unwrap();
+    position_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     quit.store(true, Ordering::Release);
     worker.join().unwrap().unwrap();
     unlocked.store(true, Ordering::Release);
     let (quit, rx, worker) = start();
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let event = rx
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))

@@ -1,20 +1,10 @@
 package io.phonehub.usb
 
 internal enum class RecoveryState {
-    ENABLED, PERMISSION_REQUIRED, PAUSED, STOPPED_BY_ANDROID;
+    ENABLED, PAUSED;
 
     companion object {
-        fun decide(
-            configured: Boolean,
-            paused: Boolean,
-            lastUserStop: String?,
-            acknowledgedStop: String?,
-        ): RecoveryState = when {
-            !configured -> PERMISSION_REQUIRED
-            paused -> PAUSED
-            lastUserStop != null && lastUserStop != acknowledgedStop -> STOPPED_BY_ANDROID
-            else -> ENABLED
-        }
+        fun decide(paused: Boolean): RecoveryState = if (paused) PAUSED else ENABLED
     }
 }
 
