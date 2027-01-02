@@ -1234,10 +1234,105 @@ fn dismiss_mini_window(
     false
 }
 
+/// Подписи карточки приложения в недавних MIUI. Пусто — подпись неизвестна, и
+/// карточку программа не трогает.
+fn recent_labels(package: &str) -> &'static [&'static str] {
+    match package {
+        "com.google.android.youtube" => &["YouTube"],
+        "com.zhiliaoapp.musically" => &["TikTok"],
+        "com.instagram.android" => &["Instagram"],
+        "com.facebook.katana" => &["Facebook"],
+        "com.instagram.barcelona" => &["Threads"],
+        "com.google.android.apps.youtube.creator" => &[
+            "YouTube Studio",
+            "Творческая студия YouTube",
+            "Estudio de YouTube",
+        ],
+        "com.facebook.pages.app" => &["Meta Business Suite", "Business Suite", "Страницы"],
+        _ => &[],
+    }
+}
+
+/// Карточка приложения в недавних: подпись до запятой и границы. `Ok(None)` —
+/// карточки нет или подпись неизвестна; `Err` — подпись встречается дважды.
+fn recent_card(
+    tree: &FullTree,
+    package: &str,
+) -> std::result::Result<Option<[i32; 4]>, ()> {
+    let labels = recent_labels(package);
+    if labels.is_empty() {
+        return Ok(None);
+    }
+    let mut found = tree.nodes.iter().filter_map(|node| {
+        if node.package != "com.miui.home" || !node.id.is_empty() || !node.clickable {
+            return None;
+        }
+        let name = node.description.split([',', '，']).next()?.trim();
+        let bounds = node.bounds?;
+        labels
+            .iter()
+            .any(|label| name.eq_ignore_ascii_case(label))
+            .then_some(bounds)
+    });
+    let first = found.next();
+    if found.next().is_some() {
+        return Err(());
+    }
+    Ok(first)
+}
+
+/// Убрать карточку приложения из недавних: свайп влево. После этого приложение
+/// удаляется из памяти, и мини-окно при следующем запуске не появляется.
+/// Ответ `false` — карточка осталась.
+fn dismiss_recent_card(
+    package: &str,
+    send: &mut impl FnMut(&str) -> std::result::Result<String, Error>,
+) -> bool {
+    if send("recent").is_err() {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(1200));
+    let unit = |value: i32, size: i32| i64::from(value) * 10000 / i64::from(size.max(1));
+    for _ in 0..2 {
+        let Ok(raw) = send("tree_full") else {
+            return false;
+        };
+        let Ok(tree) = serde_json::from_str::<FullTree>(&raw) else {
+            return false;
+        };
+        let screen = tree.screen;
+        match recent_card(&tree, package) {
+            // Карточки нет, подпись неизвестна или встречается дважды: не трогаем.
+            Ok(None) | Err(()) => {
+                let _ = send("home");
+                return true;
+            }
+            Ok(Some(bounds)) => {
+                let x = (bounds[0] + bounds[2]) / 2;
+                let y = (bounds[1] + bounds[3]) / 2;
+                let from = format!("{} {}", unit(x, screen[0]), unit(y, screen[1]));
+                let to = format!("{} {}", unit(20, screen[0]), unit(y, screen[1]));
+                if send(&format!("swipe {from} {to} 250")).is_err() {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(1200));
+            }
+        }
+    }
+    let removed = match send("tree_full") {
+        Ok(raw) => serde_json::from_str::<FullTree>(&raw)
+            .map(|tree| !matches!(recent_card(&tree, package), Ok(Some(_))))
+            .unwrap_or(false),
+        Err(_) => false,
+    };
+    let _ = send("home");
+    removed
+}
+
 /// Убрать приложение из памяти после работы: сначала «домой», затем закрывается
-/// мини-окно, если приложение в него вернулось, и снимается процесс командой
-/// `close`. Следующий запуск открывает приложение заново и на весь экран.
-/// Уборка не бросает ошибок и не меняет итог задания.
+/// мини-окно, если приложение в него вернулось, карточка уходит из недавних и
+/// снимается процесс командой `close`. Следующий запуск открывает приложение
+/// заново и на весь экран. Уборка не бросает ошибок и не меняет итог задания.
 /// Ответ `false` — приложение осталось в памяти.
 pub fn forget_app(
     package: &str,
@@ -1250,6 +1345,9 @@ pub fn forget_app(
     if full_tree {
         if let Ok(tree) = serde_json::from_str::<FullTree>(&send("tree_full").unwrap_or_default()) {
             removed = dismiss_mini_window(package, &tree, send);
+        }
+        if !dismiss_recent_card(package, send) {
+            removed = false;
         }
     }
     removed && (!close || send(&format!("close {package}")).is_ok())
@@ -3533,14 +3631,49 @@ fn rich(package: &str, id: &str, text: &str, clickable: bool, editable: bool) ->
         assert_eq!(commands.borrow()[1], "swipe 8212 8175 8212 8175 800");
     }
 
+    /// Недавние MIUI: карточка приложения с подписью или пустой список.
+    fn recents_tree(card: Option<&str>) -> String {
+        let nodes = card.map_or_else(Vec::new, |label| {
+            vec![serde_json::json!({
+                "package": "com.miui.home",
+                "id": "",
+                "description": format!("{label},Откреплено"),
+                "clickable": true,
+                "bounds": [48, 712, 517, 1806],
+                "window": 17
+            })]
+        });
+        serde_json::json!({
+            "screen": [1080, 2400],
+            "active": 17,
+            "windows": [{
+                "id": 17, "package": "com.miui.home", "type": "application",
+                "active": true, "bounds": [0, 0, 1080, 2400]
+            }],
+            "nodes": nodes
+        })
+        .to_string()
+    }
+
     #[test]
-    fn forget_app_closes_the_mini_window_and_stops_the_app() {
+    fn forget_app_closes_the_mini_window_and_clears_the_card() {
         let menu = std::cell::Cell::new(false);
         let closed = std::cell::Cell::new(false);
+        let in_recents = std::cell::Cell::new(false);
+        let card_gone = std::cell::Cell::new(false);
         let commands = std::cell::RefCell::new(Vec::new());
         let mut send = |cmd: &str| -> std::result::Result<String, Error> {
             commands.borrow_mut().push(cmd.to_owned());
             match cmd {
+                "recent" => {
+                    in_recents.set(true);
+                    Ok("OK".into())
+                }
+                "tree_full" if in_recents.get() => Ok(if card_gone.get() {
+                    recents_tree(None)
+                } else {
+                    recents_tree(Some("TikTok"))
+                }),
                 "tree_full" if closed.get() => Ok(serde_json::json!({
                     "screen": [1080, 2400], "windows": [], "nodes": []
                 })
@@ -3561,6 +3694,10 @@ fn rich(package: &str, id: &str, text: &str, clickable: bool, editable: bool) ->
                     }]),
                 )),
                 "tree_full" => Ok(window_tree([739, 1698, 1036, 2226], serde_json::json!([]))),
+                other if other.starts_with("swipe ") && in_recents.get() => {
+                    card_gone.set(true);
+                    Ok("OK".into())
+                }
                 other if other.starts_with("swipe ") => {
                     menu.set(true);
                     Ok("OK".into())
@@ -3579,15 +3716,60 @@ fn rich(package: &str, id: &str, text: &str, clickable: bool, editable: bool) ->
         assert_eq!(commands[0], "home");
         assert_eq!(commands[2], "swipe 8212 8175 8212 8175 800");
         assert_eq!(commands[4], "tap_point 8981 6616");
+        assert!(commands.iter().any(|command| command == "recent"));
+        assert!(commands
+            .iter()
+            .any(|command| command == "swipe 2611 5245 185 5245 250"));
         assert_eq!(commands[commands.len() - 1], format!("close {APP}"));
     }
 
     #[test]
-    fn forget_app_without_a_mini_window_only_stops_the_app() {
+    fn forget_app_clears_the_card_of_a_full_screen_app() {
+        let in_recents = std::cell::Cell::new(false);
+        let card_gone = std::cell::Cell::new(false);
         let commands = std::cell::RefCell::new(Vec::new());
         let mut send = |cmd: &str| -> std::result::Result<String, Error> {
             commands.borrow_mut().push(cmd.to_owned());
             match cmd {
+                "recent" => {
+                    in_recents.set(true);
+                    Ok("OK".into())
+                }
+                "tree_full" if in_recents.get() => Ok(if card_gone.get() {
+                    recents_tree(None)
+                } else {
+                    recents_tree(Some("TikTok"))
+                }),
+                "tree_full" => Ok(window_tree([0, 0, 1080, 2400], serde_json::json!([]))),
+                other if other.starts_with("swipe ") => {
+                    card_gone.set(true);
+                    Ok("OK".into())
+                }
+                "home" => Ok("OK".into()),
+                other if other == format!("close {APP}") => Ok("OK".into()),
+                other => Err(format!("unexpected {other}").into()),
+            }
+        };
+        assert!(forget_app(APP, true, true, &mut send));
+        let commands = commands.borrow();
+        assert_eq!(commands[0], "home");
+        assert_eq!(commands[2], "recent");
+        assert_eq!(commands[4], "swipe 2611 5245 185 5245 250");
+        assert_eq!(commands[commands.len() - 1], format!("close {APP}"));
+    }
+
+    #[test]
+    fn forget_app_keeps_a_card_with_an_unknown_label() {
+        let in_recents = std::cell::Cell::new(false);
+        let commands = std::cell::RefCell::new(Vec::new());
+        let mut send = |cmd: &str| -> std::result::Result<String, Error> {
+            commands.borrow_mut().push(cmd.to_owned());
+            match cmd {
+                "recent" => {
+                    in_recents.set(true);
+                    Ok("OK".into())
+                }
+                "tree_full" if in_recents.get() => Ok(recents_tree(Some("Настройки"))),
                 "tree_full" => Ok(window_tree([0, 0, 1080, 2400], serde_json::json!([]))),
                 "home" => Ok("OK".into()),
                 other if other == format!("close {APP}") => Ok("OK".into()),
@@ -3595,8 +3777,7 @@ fn rich(package: &str, id: &str, text: &str, clickable: bool, editable: bool) ->
             }
         };
         assert!(forget_app(APP, true, true, &mut send));
-        assert_eq!(commands.borrow().len(), 3);
-        assert_eq!(commands.borrow()[0], "home");
+        assert_eq!(commands.borrow().len(), 6);
     }
 
     #[test]

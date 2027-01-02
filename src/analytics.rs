@@ -506,6 +506,17 @@ fn labels(node: &Node) -> [&str; 2] {
     [node.text.trim(), node.description.trim()]
 }
 
+/// Экран TikTok Studio открыт: его заголовок нажимаемый. Пункт меню с той же
+/// подписью нажимаемости не имеет.
+fn studio_screen(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| {
+        node.clickable
+            && labels(node)
+                .iter()
+                .any(|value| same(value, &["TikTok Studio"]))
+    })
+}
+
 fn has(nodes: &[Node], candidates: &[&str]) -> bool {
     nodes
         .iter()
@@ -759,9 +770,7 @@ fn navigate(
     }
     if config.platform == Platform::TikTok {
         // Экран TikTok Studio уже открыт: его заголовок нажимаем, меню не нужно.
-        if nodes.iter().any(|node| {
-            node.clickable && labels(node).iter().any(|value| same(value, &["TikTok Studio"]))
-        }) {
+        if studio_screen(&nodes) {
             return Ok(());
         }
         if !has(&nodes, &["TikTok Studio"]) {
@@ -955,9 +964,17 @@ fn tiktok_from_shot(
     let Some(client) = client else {
         return Ok(None);
     };
-    // Во время перехода приложение может на мгновение смениться: ждём сам экран.
-    if !wait(Duration::from_secs(14), stop, || {
-        Ok(has(&read_nodes(config, send)?, &["TikTok Studio"]))
+    // Во время перехода приложение может на мгновение смениться: ждём сам экран
+    // TikTok Studio, а не пункт меню с той же подписью.
+    if !wait(Duration::from_secs(20), stop, || {
+        Ok(studio_screen(&read_nodes(config, send)?))
+    })? {
+        return Ok(None);
+    }
+    // Содержимое догружается после заголовка: ждём и перепроверяем экран.
+    std::thread::sleep(Duration::from_millis(2500));
+    if !wait(Duration::from_secs(10), stop, || {
+        Ok(studio_screen(&read_nodes(config, send)?))
     })? {
         return Ok(None);
     }
@@ -1046,6 +1063,10 @@ fn collect_inner(
         )? {
             return Ok(snapshot);
         }
+        return Err(
+            "Показатели TikTok не прочитаны: экран не отдаёт дерево, а модель со снимка не ответила"
+                .into(),
+        );
     }
     let mut current = Vec::new();
     if !wait(Duration::from_secs(14), &stop, || {
@@ -2995,6 +3016,17 @@ mod tests {
             clickable: false,
             selected: false,
         }
+    }
+    #[test]
+    fn tiktok_studio_screen_needs_a_clickable_title() {
+        let mut item = node("TikTok Studio");
+        item.package = "com.zhiliaoapp.musically".into();
+        assert!(!studio_screen(&[item]));
+        let mut title = node("TikTok Studio");
+        title.package = "com.zhiliaoapp.musically".into();
+        title.id = "com.zhiliaoapp.musically:id/jed".into();
+        title.clickable = true;
+        assert!(studio_screen(&[title]));
     }
     #[test]
     fn metrics_keep_units_and_reject_ambiguous_values() {
