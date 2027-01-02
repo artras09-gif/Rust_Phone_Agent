@@ -13,9 +13,12 @@ pub const DEEPSEEK_VISION_MODEL: &str = "deepseek-flash";
 pub const LOCAL_URL: &str = "http://127.0.0.1:1234/v1";
 pub const SETTINGS_FILE: &str = "vision-settings.json";
 
-/// Таймаут запроса на критическом пути ленты: ответ ждут не дольше бюджета
-/// кадра, повторов нет.
-const FAST_TIMEOUT: Duration = Duration::from_secs(2);
+/// Сколько ждём ответ модели в ленте: бюджет кадра 3 с минус снимок и слот.
+/// Позже ответ уже не нужен — запрос не оплачивается.
+const REVIEW_TIMEOUT: Duration = Duration::from_millis(2700);
+
+/// Снимок телефона уходит модели как есть; больше этого размера кадр не берём.
+const MAX_ORIGINAL: usize = 6 * 1024 * 1024;
 pub const PRESETS: [(&str, &str, &str, &str); 4] = [
     (
         "qwen",
@@ -660,7 +663,7 @@ pub struct VisionClient {
     deepseek: bool,
     remote: bool,
     client: ureq::Agent,
-    /// Короткий таймаут для критического пути ленты.
+    /// Отдельный агент для ленты: один запрос без повторов и резерва.
     fast_client: ureq::Agent,
     active: AtomicBool,
     frame_requests: AtomicUsize,
@@ -758,7 +761,7 @@ impl VisionClient {
             ureq::Agent::config_builder()
                 .tls_config(tls())
                 .max_redirects(0)
-                .timeout_global(Some(FAST_TIMEOUT))
+                .timeout_global(Some(REVIEW_TIMEOUT))
                 .build(),
         );
         let remote = !is_loopback(&address);
@@ -1202,8 +1205,8 @@ impl VisionClient {
         parse_review(&reply)
     }
 
-    /// Один запрос без повторов и без резервного сервера: ответ ждут не дольше
-    /// бюджета кадра, дальше кадр идёт по локальному вердикту.
+    /// Один запрос без повторов и без резервного сервера: в ленте модель
+    /// отвечает на каждый ролик, ответ ждут до конца бюджета кадра.
     fn review_once(
         &self,
         jpeg: &[u8],
@@ -1246,15 +1249,46 @@ fn trace_review(prepare_ms: u128, total_ms: u128) {
     }
 }
 
+/// Кадр для модели: снимок телефона уходит в исходном качестве, чтобы модель
+/// разобрала надписи на экране и дала вердикт. Заголовок JPEG проверяется без
+/// декодирования. PHONEHUB_FRAME_MAX уменьшает кадр — только для замеров.
 fn image_url(jpeg: &[u8]) -> Result<String, String> {
     use base64::{engine::general_purpose::STANDARD, Engine};
+    use image::{ImageFormat, ImageReader};
+    use std::io::Cursor;
+    if jpeg.len() > MAX_ORIGINAL {
+        return Err("Кадр больше 6 МБ".into());
+    }
+    let (width, height) = ImageReader::with_format(Cursor::new(jpeg), ImageFormat::Jpeg)
+        .into_dimensions()
+        .map_err(|_| "Кадр не распознан как JPEG")?;
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return Err("Кадр не распознан как JPEG".into());
+    }
+    let frame = match frame_limit() {
+        Some(long) => compact_jpeg_to(jpeg, long)?,
+        None => jpeg.to_vec(),
+    };
     Ok(format!(
         "data:image/jpeg;base64,{}",
-        STANDARD.encode(compact_jpeg(jpeg)?)
+        STANDARD.encode(frame)
     ))
 }
 
+/// Длинная сторона кадра для замеров: PHONEHUB_FRAME_MAX.
+fn frame_limit() -> Option<u32> {
+    std::env::var("PHONEHUB_FRAME_MAX")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|value| (256..=2048).contains(value))
+}
+
+/// Уменьшенный кадр для хранения: длинная сторона 1024.
 pub fn compact_jpeg(jpeg: &[u8]) -> Result<Vec<u8>, String> {
+    compact_jpeg_to(jpeg, 1024)
+}
+
+fn compact_jpeg_to(jpeg: &[u8], long: u32) -> Result<Vec<u8>, String> {
     use image::{codecs::jpeg::JpegEncoder, ImageFormat, ImageReader, Limits};
     use std::io::Cursor;
     if jpeg.len() > 16 * 1024 * 1024 {
@@ -1267,12 +1301,6 @@ pub fn compact_jpeg(jpeg: &[u8]) -> Result<Vec<u8>, String> {
     limits.max_alloc = Some(96 * 1024 * 1024);
     reader.limits(limits);
     let image = reader.decode().map_err(|_| "Кадр не распознан как JPEG")?;
-    // Длинная сторона кадра для модели; PHONEHUB_FRAME_MAX меняет её для замеров.
-    let long = std::env::var("PHONEHUB_FRAME_MAX")
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok())
-        .filter(|value| (256..=2048).contains(value))
-        .unwrap_or(1024);
     let image = image.thumbnail(long * 3 / 4, long).to_rgb8();
     let mut small = Vec::new();
     JpegEncoder::new_with_quality(&mut small, 82)
@@ -1744,7 +1772,7 @@ mod tests {
     }
 
     #[test]
-    fn sends_resized_jpeg_in_the_chat_completion_image_field() {
+    fn sends_original_screenshot_in_the_chat_completion_image_field() {
         use base64::{engine::general_purpose::STANDARD, Engine};
         let pixels = image::RgbImage::from_pixel(1200, 1800, image::Rgb([31, 77, 134]));
         let mut jpeg = Vec::new();
@@ -1767,8 +1795,9 @@ mod tests {
                 let content = STANDARD
                     .decode(uri.strip_prefix("data:image/jpeg;base64,").unwrap())
                     .unwrap();
+                // Снимок уходит в исходном качестве: модель должна разобрать надписи.
                 let captured = image::load_from_memory(&content).unwrap();
-                assert!(captured.width() <= 768 && captured.height() == 1024);
+                assert_eq!((captured.width(), captured.height()), (1200, 1800));
             },
             body,
         );
@@ -1927,11 +1956,25 @@ mod tests {
 
     #[test]
     fn rejects_command_fields_and_invalid_images() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
         assert!(super::parse_review(
             r#"{"screen":"feed","relevance":"relevant","action":"click"}"#
         )
         .is_err());
         assert!(super::image_url(b"not a jpg").is_err());
+        let pixels = image::RgbImage::from_pixel(1200, 1800, image::Rgb([31, 77, 134]));
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode_image(&pixels)
+            .unwrap();
+        let url = super::image_url(&jpeg).unwrap();
+        let sent = STANDARD
+            .decode(url.strip_prefix("data:image/jpeg;base64,").unwrap())
+            .unwrap();
+        assert_eq!(sent, jpeg);
+        let small = super::compact_jpeg_to(&jpeg, 1024).unwrap();
+        let captured = image::load_from_memory(&small).unwrap();
+        assert!(captured.width() <= 768 && captured.height() == 1024);
     }
 
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

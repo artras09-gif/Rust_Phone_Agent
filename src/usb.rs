@@ -948,8 +948,10 @@ impl Link {
         let started = Instant::now();
         let deadline = started + FRAME_BUDGET;
         let mut stages: Vec<(&str, u128)> = Vec::new();
-        // Слот без ожидания: занятая модель не держит кадр.
-        let Some(request) = client.wait_for_frame(Duration::ZERO, cancelled) else {
+        // Модель отвечает на каждый ролик: слот ждём, но не дольше бюджета.
+        let Some(request) = client.wait_for_frame(SLOT_WAIT, cancelled) else {
+            stages.push(("no_slot", started.elapsed().as_millis()));
+            trace_feed_frame(&stages, 0, false);
             return Ok(None);
         };
         stages.push(("slot", started.elapsed().as_millis()));
@@ -957,10 +959,7 @@ impl Link {
         self.request("shot", &mut frame)?;
         let bytes = frame.len();
         stages.push(("shot", started.elapsed().as_millis()));
-        // Снимок уже занял бюджет — модель не спрашивается.
-        if cancelled() || !client.active() || started.elapsed() >= FRAME_BUDGET {
-            stages.push(("no_answer", started.elapsed().as_millis()));
-            trace_feed_frame(&stages, bytes, false);
+        if cancelled() || !client.active() {
             return Ok(None);
         }
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -975,8 +974,9 @@ impl Link {
                 &owned_caption,
             ));
         });
-        let Some(result) =
-            wait_within(&receiver, deadline, &|| cancelled() || !client.active())
+        // Ответ ждём до конца бюджета. Не успела — кадр идёт по локальной
+        // оценке, а следующий ролик модель снова разбирает.
+        let Some(result) = wait_within(&receiver, deadline, &|| cancelled() || !client.active())
         else {
             stages.push(("no_answer", started.elapsed().as_millis()));
             trace_feed_frame(&stages, bytes, false);
@@ -1219,6 +1219,14 @@ crate::content::Store::profile()?.enqueue(phone, config.platform, caption, &jpeg
             };
             let shown = snapshot.count();
             let _ = tx.send(Event::Analytics(job_id, snapshot));
+            // Работа с приложением закончена: убираем его из памяти.
+            let capabilities = self.capabilities();
+            crate::escape::forget_app(
+                crate::analytics::package(config),
+                capabilities.close,
+                capabilities.tree_full,
+                &mut |cmd| self.read_tree_command(cmd),
+            );
             return Ok(format!(
                 "{} • Снимок сохранён · подтверждено показателей: {shown}",
                 config.platform.detail().0
@@ -1615,14 +1623,16 @@ crate::content::Store::profile()?.enqueue(phone, config.platform, caption, &jpeg
             // может остаться черновик владельца, а после сбоя телефон нужен для проверки.
             let cleanup = check_plan.is_none() && used.is_some() && live;
             let finish_session = |package: &str| {
-                let _ = if self.capabilities().close {
-                    self.command(&format!("close {package}"))
-                } else {
-                    self.command("home")
-                };
+                let capabilities = self.capabilities();
+                crate::escape::forget_app(
+                    package,
+                    capabilities.close,
+                    capabilities.tree_full,
+                    &mut |cmd| self.read_tree_command(cmd),
+                );
                 let _ = self.command("lock");
             };
-let mut cover_run = |flow: &crate::cover::Flow| -> Result<()> {
+            let mut cover_run = |flow: &crate::cover::Flow| -> Result<()> {
                 if let Some(asset) = cover_asset {
                     let _ = tx.send(Event::Progress("Обложка • проверяю изображение".into()));
                     let message = match asset.prepare() {
@@ -1993,6 +2003,16 @@ let mut cover_run = |flow: &crate::cover::Flow| -> Result<()> {
                 };
                 let _ = tx.send(Event::Progress(detail.clone()));
                 cover_result = Some(detail);
+                if !cancelled() {
+                    // Работа со Studio закончена: убираем её из памяти.
+                    let capabilities = self.capabilities();
+                    crate::escape::forget_app(
+                        crate::cover::studio::PACKAGE,
+                        capabilities.close,
+                        capabilities.tree_full,
+                        &mut |cmd| self.read_tree_command(cmd),
+                    );
+                }
             }
             if let Some(name) = uploaded_cover.filter(|_| !cancelled()) {
                 if self.command(&format!("drop_cover {name}")).is_err() {
@@ -2018,6 +2038,15 @@ let mut cover_run = |flow: &crate::cover::Flow| -> Result<()> {
                         }
                     }
                     self.command("home")?;
+                    if let Some(package) = used {
+                        let capabilities = self.capabilities();
+                        crate::escape::forget_app(
+                            package,
+                            capabilities.close,
+                            capabilities.tree_full,
+                            &mut |cmd| self.read_tree_command(cmd),
+                        );
+                    }
                     self.command("clear_route_check")?;
                 }
                 return Ok(add_cover_result(
@@ -2392,9 +2421,12 @@ pub fn destination(ext: &str) -> std::path::PathBuf {
             .replace(['/', ':'], "_")
     ))
 }
-/// Бюджет решения по кадру ленты: снимок и ответ модели. Ответа нет в
-/// бюджете — кадр идёт по локальному вердикту.
-const FRAME_BUDGET: Duration = Duration::from_millis(2000);
+/// Бюджет решения по кадру ленты: слот модели, снимок и ответ. Модель
+/// разбирает каждый ролик; не успела в бюджет — кадр идёт по локальной оценке.
+const FRAME_BUDGET: Duration = Duration::from_millis(3000);
+
+/// Сколько ждать свободный слот модели: входит в бюджет кадра.
+const SLOT_WAIT: Duration = Duration::from_secs(2);
 
 /// Ждать значение до конца бюджета, без опроса с шагом.
 fn wait_within<T>(

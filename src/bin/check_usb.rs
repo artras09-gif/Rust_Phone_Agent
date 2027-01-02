@@ -429,6 +429,19 @@ mod usb {
                     }
                 );
             }
+            if mode == "forget" {
+                link.ping()?;
+                let package = std::env::args().nth(2).ok_or("Pass a package")?;
+                let capabilities = link.capabilities();
+                let removed = crate::escape::forget_app(
+                    &package,
+                    capabilities.close,
+                    capabilities.tree_full,
+                    &mut |cmd| link.read_tree_command(cmd),
+                );
+                println!("{removed}");
+                return Ok(());
+            }
             if mode == "verify-upload" {
                 use std::path::Path;
                 let file = std::env::args().nth(2).ok_or("Pass local test file")?;

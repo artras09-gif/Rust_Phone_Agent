@@ -650,36 +650,28 @@ pub fn frame_context(
         .then(|| caption_text(platform, &nodes)))
 }
 
-/// Сколько раз подряд модель может увидеть экран вне ленты, прежде чем
-/// сессия остановится.
-const VETO_LIMIT: u32 = 3;
-
-/// Вердикт по ответу модели и отметка «модель увидела экран вне ленты».
-/// Вето не завершает сессию: свайп пропускается, а экран проверяется заново.
-fn use_review(
-    local: Verdict,
-    response: Option<VisionReview>,
-    report: &mut Report,
-) -> (Verdict, bool) {
+/// Вердикт по ответу модели. Модель разбирает каждый ролик, и её точный
+/// вердикт главный: локальная оценка по подписи остаётся только при ответе
+/// `unknown` или без ответа. Ответ «экран вне ленты» сессию не останавливает:
+/// вердикт остаётся локальным, а свайп делает локальная проверка и `feed_guard`
+/// на телефоне.
+fn use_review(local: Verdict, response: Option<VisionReview>, report: &mut Report) -> Verdict {
     match response {
         Some(review) if review.screen == VisionScreen::Other => {
             report.vision_vetoes += 1;
-            (local, true)
+            local
         }
         Some(review) if review.screen == VisionScreen::Feed => {
             report.vision_checks += 1;
-            (
-                if local == Verdict::Excluded || review.relevance == Verdict::Unknown {
-                    local
-                } else {
-                    review.relevance
-                },
-                false,
-            )
+            if review.relevance == Verdict::Unknown {
+                local
+            } else {
+                review.relevance
+            }
         }
         _ => {
             report.vision_misses += 1;
-            (local, false)
+            local
         }
     }
 }
@@ -1396,27 +1388,28 @@ pub(crate) fn agent_has_close(features: &str) -> bool {
     })
 }
 
-/// Команда уборки: `close <package>`, если агент заявил её в `features`,
-/// иначе запасной `home`.
-fn close_command(features: &str, package: &str) -> String {
-    if agent_has_close(features) {
-        format!("close {package}")
-    } else {
-        "home".into()
-    }
+/// Отдаёт ли агент полное дерево окон: без него мини-окно не закрыть.
+fn agent_has_full_tree(features: &str) -> bool {
+    features
+        .split(',')
+        .any(|feature| feature.trim() == "tree_full_v1")
 }
 
-/// Уборка в конце сессии: закрыть приложение площадки и погасить экран.
-/// Ошибки закрытия и блокировки только записываются в отчёт и не роняют сессию.
+/// Уборка в конце сессии: убрать приложение площадки из памяти и погасить
+/// экран. Ошибки уборки только записываются в отчёт и не роняют сессию.
 fn finish_session(
     platform: Platform,
     send: &mut impl FnMut(&str) -> Result<String, Error>,
     report: &mut Report,
 ) {
     let features = send("features").unwrap_or_default();
-    let command = close_command(&features, platform.package());
-    if let Err(error) = send(&command) {
-        report.cleanup = format!("Приложение не закрыто: {error}");
+    if !crate::escape::forget_app(
+        platform.package(),
+        agent_has_close(&features),
+        agent_has_full_tree(&features),
+        send,
+    ) {
+        report.cleanup = "Приложение не убрано из памяти".into();
     }
     if let Err(error) = send("lock") {
         if !report.cleanup.is_empty() {
@@ -1568,12 +1561,17 @@ fn recover_unknown(
                 true
             }
             Method::Reopen => {
+                // Приложение убирается из памяти целиком: иначе оно вернётся
+                // в том же мини-окне.
                 let features = send("features").unwrap_or_default();
-                if agent_has_close(&features) {
-                    let _ = send(&close_command(&features, platform.package()));
-                    if !settle(Duration::from_millis(1000))? {
-                        return Ok(None);
-                    }
+                let _ = crate::escape::forget_app(
+                    platform.package(),
+                    agent_has_close(&features),
+                    agent_has_full_tree(&features),
+                    send,
+                );
+                if !settle(Duration::from_millis(1000))? {
+                    return Ok(None);
                 }
                 send(&format!("open {}", platform.package()))?;
                 true
@@ -2001,7 +1999,6 @@ fn run_seeded_rescue(
             session.pause_secs(read_pause(rng, behavior))?;
         }
         let mut interrupted = 0;
-        let mut veto_streak = 0;
         while !session.elapsed() {
             let Some((nodes, restored)) =
                 confirm_feed(&session, known, &mut report, &mut send, rescue)?
@@ -2016,27 +2013,14 @@ fn run_seeded_rescue(
             let caption = caption_text(platform, &nodes);
             let detailed = classify_detailed(&caption, &config.preferences);
             let local = detailed.verdict;
-            // Локально исключённый ролик модель изменить не может: кадр не снимается.
-            let (verdict, vetoed) =
-                if config.vision && !config.background && local != Verdict::Excluded {
-                    let review = judge(config, &caption).unwrap_or_default();
-                    session.guard()?;
-                    use_review(local, review, &mut report)
-                } else {
-                    (local, false)
-                };
-            if vetoed {
-                veto_streak += 1;
-                if veto_streak >= VETO_LIMIT {
-                    return Err(format!(
-                        "Модель {VETO_LIMIT} раза подряд увидела экран вне ленты. Сессия остановлена"
-                    )
-                    .into());
-                }
-                session.pause(Duration::from_millis(400))?;
-                continue;
-            }
-            veto_streak = 0;
+            // Модель отвечает на каждый ролик, включая локально исключённые.
+            let verdict = if config.vision && !config.background {
+                let review = judge(config, &caption).unwrap_or_default();
+                session.guard()?;
+                use_review(local, review, &mut report)
+            } else {
+                local
+            };
 
             report.samples += 1;
             match verdict {
@@ -2543,40 +2527,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_model_veto_stops_the_session_without_a_swipe() {
-        let config = Config {
-            vision: true,
-            ..recovering_config()
-        };
-        let report = run(
-            &config,
-            || false,
-            |_| {},
-            |command| match command {
-                "state" => Ok(STATE.into()),
-                "tree" => Ok(SCREEN_FEED.into()),
-                "features" => Ok(String::new()),
-                "home" | "lock" => Ok("ok".into()),
-                _ => panic!("The model must never cause a gesture"),
-            },
-            &History::new(),
-            false,
-            |_, _| {
-                Ok(Some(VisionReview {
-                    screen: VisionScreen::Other,
-                    relevance: Verdict::Relevant,
-                }))
-            },
-            |_, _| Ok(false),
-        );
-        assert_eq!(report.swipes, 0);
-        assert_eq!(report.samples, 0);
-        assert_eq!(report.vision_vetoes, 3);
-        assert!(report.outcome.contains("вне ленты"));
-    }
-
-    #[test]
-    fn single_model_veto_skips_the_swipe_but_keeps_the_session() {
+    fn model_veto_keeps_the_local_verdict_and_does_not_stop_the_session() {
         use std::cell::Cell;
         let stop = Cell::new(false);
         let calls = Cell::new(0);
@@ -2585,7 +2536,9 @@ mod tests {
             preferences: Interests {
                 behavior: Behavior {
                     human: true,
+                    watch_unknown: [0, 0],
                     watch_excluded: [0, 0],
+                    swipe_pause_sec: [0.0, 0.0],
                     quick_pause_sec: [0.0, 0.0],
                     read_pause_max_sec: 0.0,
                     ..Behavior::default()
@@ -2613,29 +2566,71 @@ mod tests {
             false,
             |_, _| {
                 calls.set(calls.get() + 1);
-                Ok(Some(if calls.get() == 1 {
-                    VisionReview {
-                        screen: VisionScreen::Other,
-                        relevance: Verdict::Relevant,
-                    }
-                } else {
-                    VisionReview {
-                        screen: VisionScreen::Feed,
-                        relevance: Verdict::Excluded,
-                    }
+                Ok(Some(VisionReview {
+                    screen: VisionScreen::Other,
+                    relevance: Verdict::Relevant,
                 }))
             },
             |_, _| Ok(false),
         );
-        assert_eq!(calls.get(), 2);
+        // Модель увидела чужой экран: сессия идёт дальше, вердикт локальный.
+        assert_eq!(calls.get(), 1);
         assert_eq!(report.vision_vetoes, 1);
-        assert_eq!(report.vision_checks, 1);
         assert_eq!(report.samples, 1);
         assert_eq!(report.swipes, 1);
+        assert!(report.outcome.contains("Остановлено"));
     }
 
     #[test]
-    fn locally_excluded_video_is_not_sent_to_the_model() {
+    #[test]
+    fn locally_excluded_video_is_still_sent_to_the_model() {
+        use std::cell::Cell;
+        let stop = Cell::new(false);
+        let asked = Cell::new(0);
+        let config = Config {
+            vision: true,
+            preferences: Interests {
+                excluded: "Керамика".into(),
+                ..Interests::default()
+            },
+            ..recovering_config()
+        };
+        let tree = r#"[{"package":"com.google.android.youtube","description":"Pause video"},
+            {"package":"com.google.android.youtube","id":"video_title","text":"Керамика"}]"#;
+        let report = run(
+            &config,
+            || stop.get(),
+            |_| stop.set(true),
+            |command| match command {
+                "state" => Ok(STATE.into()),
+                "tree" => Ok(tree.into()),
+                "features" => Ok(String::new()),
+                "home" | "lock" => Ok("ok".into()),
+                _ => panic!("Свайп не ожидается"),
+            },
+            &History::new(),
+            false,
+            |_, caption| {
+                asked.set(asked.get() + 1);
+                assert_eq!(caption, "Керамика");
+                Ok(Some(VisionReview {
+                    screen: VisionScreen::Feed,
+                    relevance: Verdict::Relevant,
+                }))
+            },
+            |_, _| Ok(false),
+        );
+        assert_eq!(asked.get(), 1);
+        assert_eq!(report.samples, 1);
+        // Вердикт модели главный: ролик, исключённый по подписи, она одобрила.
+        assert_eq!(report.relevant, 1);
+        assert_eq!(report.excluded, 0);
+        assert_eq!(report.vision_checks, 1);
+        assert_eq!(report.swipes, 0);
+    }
+
+    #[test]
+    fn model_unknown_keeps_the_local_verdict() {
         use std::cell::Cell;
         let stop = Cell::new(false);
         let config = Config {
@@ -2661,12 +2656,17 @@ mod tests {
             },
             &History::new(),
             false,
-            |_, _| panic!("Локально исключённый ролик не отправляется модели"),
+            |_, _| {
+                Ok(Some(VisionReview {
+                    screen: VisionScreen::Feed,
+                    relevance: Verdict::Unknown,
+                }))
+            },
             |_, _| Ok(false),
         );
         assert_eq!(report.samples, 1);
         assert_eq!(report.excluded, 1);
-        assert_eq!(report.swipes, 0);
+        assert_eq!(report.vision_checks, 1);
     }
 
     #[test]
@@ -3127,7 +3127,7 @@ mod tests {
                 spoken.push(cmd.to_owned());
                 match cmd {
                     "features" => Ok("feed_v1, close".into()),
-                    "close com.instagram.android" | "lock" => Ok("ok".into()),
+                    "home" | "close com.instagram.android" | "lock" => Ok("ok".into()),
                     other => panic!("Unexpected cleanup command: {other}"),
                 }
             },
@@ -3135,7 +3135,7 @@ mod tests {
         );
         assert_eq!(
             spoken,
-            ["features", "close com.instagram.android", "lock"]
+            ["features", "home", "close com.instagram.android", "lock"]
         );
         assert!(report.cleanup.is_empty());
     }
@@ -3180,6 +3180,7 @@ mod tests {
                     Ok("ok".into())
                 }
                 "features" => Ok("close".into()),
+                "home" => Ok("ok".into()),
                 "close com.google.android.youtube" => Err("закрытие недоступно".into()),
                 "lock" => Err("экран не погас".into()),
                 other => panic!("Unexpected command: {other}"),
@@ -3190,7 +3191,7 @@ mod tests {
             |_, _| Ok(false),
         );
         assert!(report.outcome.contains("Остановлено"));
-        assert!(report.cleanup.contains("закрытие недоступно"));
+        assert!(report.cleanup.contains("не убрано из памяти"));
         assert!(report.cleanup.contains("экран не погас"));
     }
 }

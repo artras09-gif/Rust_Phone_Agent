@@ -1036,6 +1036,13 @@ pub fn expand_window(
     let width = bounds[2] - bounds[0];
     let height = bounds[3] - bounds[1];
     let unit = |value: i32, size: i32| i64::from(value) * 10000 / i64::from(size.max(1));
+    // Окна в полном дереве идут сверху вниз: нажатие перехватит только то, что
+    // стоит выше нашего окна. Лаунчер под мини-окном нажатию не мешает.
+    let above = tree
+        .windows
+        .iter()
+        .take_while(|other| other.id != window.id)
+        .collect::<Vec<_>>();
     // Точки долгого нажатия: центр окна, затем верхняя ручка плавающего окна.
     let candidates = [
         (bounds[0] + width / 2, bounds[1] + height / 2),
@@ -1044,16 +1051,7 @@ pub fn expand_window(
     ];
     for (x, y) in candidates {
         // Чужое окно поверх точки перехватит нажатие (пузырь уведомления, диалог).
-        let covered = tree.windows.iter().any(|other| {
-            other.package != package
-                && other.bounds[2] > other.bounds[0]
-                && other.bounds[3] > other.bounds[1]
-                && x >= other.bounds[0]
-                && x < other.bounds[2]
-                && y >= other.bounds[1]
-                && y < other.bounds[3]
-        });
-        if covered {
+        if covered(&above, package, x, y) {
             continue;
         }
         let point = format!("{} {}", unit(x, screen[0]), unit(y, screen[1]));
@@ -1096,6 +1094,167 @@ pub fn expand_window(
     }
     Ok(Some(false))
 }
+
+/// Точка перекрыта чужим окном: нажатие уйдёт ему, а не нашему окну.
+fn covered(above: &[&Window], package: &str, x: i32, y: i32) -> bool {
+    above.iter().any(|other| {
+        other.package != package
+            && other.bounds[2] > other.bounds[0]
+            && other.bounds[3] > other.bounds[1]
+            && x >= other.bounds[0]
+            && x < other.bounds[2]
+            && y >= other.bounds[1]
+            && y < other.bounds[3]
+    })
+}
+
+/// Кнопка «Закрыть» меню мини-окна приложения `package`.
+fn dismiss_button(tree: &FullTree, package: &str, screen: [i32; 2]) -> Option<[i32; 4]> {
+    let own: Vec<[i32; 4]> = tree
+        .windows
+        .iter()
+        .filter(|window| window.package == package && on_screen(window, screen))
+        .map(|window| window.bounds)
+        .collect();
+    tree.nodes.iter().find_map(|node| {
+        let dismiss = node.package == "com.android.systemui"
+            && node.clickable
+            && (node.id.ends_with(":id/dismiss")
+                || matches!(node.description.trim(), "Закрыть" | "Close"));
+        let bounds = node.bounds?;
+        let overlaps = own.iter().any(|window| {
+            bounds[0] < window[2]
+                && bounds[2] > window[0]
+                && bounds[1] < window[3]
+                && bounds[3] > window[1]
+        });
+        (dismiss && overlaps).then_some(bounds)
+    })
+}
+
+/// Закрыть мини-окно приложения: долгое нажатие открывает меню, «Закрыть»
+/// убирает окно. Ответ `true` — приложения на экране больше нет.
+fn dismiss_mini_window(
+    package: &str,
+    tree: &FullTree,
+    send: &mut impl FnMut(&str) -> std::result::Result<String, Error>,
+) -> bool {
+    let screen = tree.screen;
+    let unit = |value: i32, size: i32| i64::from(value) * 10000 / i64::from(size.max(1));
+    let area = |window: &Window| {
+        i64::from(window.bounds[2] - window.bounds[0])
+            * i64::from(window.bounds[3] - window.bounds[1])
+    };
+    let own: Vec<&Window> = tree
+        .windows
+        .iter()
+        .filter(|window| window.package == package && on_screen(window, screen))
+        .collect();
+    if own.iter().any(|window| full_screen(window, screen)) {
+        return true;
+    }
+    let Some(window) = own
+        .iter()
+        .filter(|window| mini_window(window, screen))
+        .max_by_key(|window| area(window))
+    else {
+        // Плавающее окно больше половины экрана меню мини-окна не открывает:
+        // убрать его из памяти программа не может.
+        return own.is_empty();
+    };
+    let bounds = window.bounds;
+    let width = bounds[2] - bounds[0];
+    let height = bounds[3] - bounds[1];
+    let above = tree
+        .windows
+        .iter()
+        .take_while(|other| other.id != window.id)
+        .collect::<Vec<_>>();
+    let candidates = [
+        (bounds[0] + width / 2, bounds[1] + height / 2),
+        (bounds[0] + width / 2, bounds[1] + height / 12),
+        (bounds[0] + width / 4, bounds[1] + height / 4),
+    ];
+    for (x, y) in candidates {
+        if covered(&above, package, x, y) {
+            continue;
+        }
+        let point = format!("{} {}", unit(x, screen[0]), unit(y, screen[1]));
+        if send(&format!("swipe {point} {point} 800")).is_err() {
+            return false;
+        }
+        let deadline = Instant::now() + Duration::from_millis(2000);
+        loop {
+            let Ok(raw) = send("tree_full") else {
+                return false;
+            };
+            let Ok(current) = serde_json::from_str::<FullTree>(&raw) else {
+                return false;
+            };
+            if let Some(button) = dismiss_button(&current, package, screen) {
+                let center = [(button[0] + button[2]) / 2, (button[1] + button[3]) / 2];
+                if send(&format!(
+                    "tap_point {} {}",
+                    unit(center[0], screen[0]),
+                    unit(center[1], screen[1])
+                ))
+                .is_err()
+                {
+                    return false;
+                }
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let deadline = Instant::now() + Duration::from_millis(2000);
+        loop {
+            let Ok(raw) = send("tree_full") else {
+                return false;
+            };
+            let Ok(current) = serde_json::from_str::<FullTree>(&raw) else {
+                return false;
+            };
+            let left = current
+                .windows
+                .iter()
+                .any(|window| window.package == package && on_screen(window, screen));
+            if !left {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        std::thread::sleep(Duration::from_millis(600));
+    }
+    false
+}
+
+/// Убрать приложение из памяти после работы: сначала «домой», затем закрывается
+/// мини-окно, если приложение в него вернулось, и снимается процесс командой
+/// `close`. Следующий запуск открывает приложение заново и на весь экран.
+/// Уборка не бросает ошибок и не меняет итог задания.
+/// Ответ `false` — приложение осталось в памяти.
+pub fn forget_app(
+    package: &str,
+    close: bool,
+    full_tree: bool,
+    send: &mut impl FnMut(&str) -> std::result::Result<String, Error>,
+) -> bool {
+    let _ = send("home");
+    let mut removed = true;
+    if full_tree {
+        if let Ok(tree) = serde_json::from_str::<FullTree>(&send("tree_full").unwrap_or_default()) {
+            removed = dismiss_mini_window(package, &tree, send);
+        }
+    }
+    removed && (!close || send(&format!("close {package}")).is_ok())
+}
+
 /// Кнопки обхода. Обычные нажимаются по селектору; в чужих окнах можно
 /// только закрыть кнопкой с подписью закрытия или нажать значок без подписи —
 /// такие пункты нажимаются по координатам центра.
@@ -3172,10 +3331,11 @@ fn rich(package: &str, id: &str, text: &str, clickable: bool, editable: bool) ->
         system: &[serde_json::Value],
         nodes: serde_json::Value,
     ) -> String {
-        let mut windows = vec![serde_json::json!({
+        // Окна идут сверху вниз: системные выше окна приложения.
+        let mut windows = system.to_vec();
+        windows.push(serde_json::json!({
             "id": 1, "package": APP, "type": "application", "active": true, "bounds": bounds
-        })];
-        windows.extend(system.iter().cloned());
+        }));
         serde_json::json!({"screen": [1080, 2400], "active": 1, "windows": windows, "nodes": nodes})
             .to_string()
     }
@@ -3322,5 +3482,134 @@ fn rich(package: &str, id: &str, text: &str, clickable: bool, editable: bool) ->
         // Центр мини-окна закрыт пузырём: нажатие уходит выше, к верхней ручке.
         assert_eq!(commands[1], "swipe 8212 7258 8212 7258 800");
         assert_eq!(commands[3], "tap_point 7138 8570");
+    }
+
+    #[test]
+    fn expand_window_ignores_a_window_below_the_mini_window() {
+        let below = serde_json::json!({
+            "screen": [1080, 2400],
+            "active": 17,
+            "windows": [
+                {"id": 1, "package": APP, "type": "application", "active": false, "bounds": [739, 1698, 1036, 2226]},
+                {"id": 17, "package": "com.miui.home", "type": "application", "active": true, "bounds": [0, 0, 1080, 2400]}
+            ],
+            "nodes": []
+        })
+        .to_string();
+        let menu = std::cell::Cell::new(false);
+        let expanded = std::cell::Cell::new(false);
+        let commands = std::cell::RefCell::new(Vec::new());
+        let mut send = |cmd: &str| -> std::result::Result<String, Error> {
+            commands.borrow_mut().push(cmd.to_owned());
+            match cmd {
+                "tree_full" if expanded.get() => {
+                    Ok(window_tree([0, 0, 1080, 2400], serde_json::json!([])))
+                }
+                "tree_full" if menu.get() => Ok(window_tree(
+                    [739, 1698, 1036, 2226],
+                    serde_json::json!([{
+                        "package": "com.android.systemui",
+                        "id": "com.android.systemui:id/expand_button",
+                        "description": "Развернуть",
+                        "clickable": true,
+                        "bounds": [689, 1975, 854, 2140],
+                        "window": 2
+                    }]),
+                )),
+                "tree_full" => Ok(below.clone()),
+                other if other.starts_with("swipe ") => {
+                    menu.set(true);
+                    Ok("OK".into())
+                }
+                other if other.starts_with("tap_point ") => {
+                    expanded.set(true);
+                    Ok("OK".into())
+                }
+                other => Err(format!("unexpected {other}").into()),
+            }
+        };
+        assert_eq!(expand_window(APP, &mut send).unwrap(), Some(true));
+        // Лаунчер под мини-окном нажатию не мешает: жмём центр окна.
+        assert_eq!(commands.borrow()[1], "swipe 8212 8175 8212 8175 800");
+    }
+
+    #[test]
+    fn forget_app_closes_the_mini_window_and_stops_the_app() {
+        let menu = std::cell::Cell::new(false);
+        let closed = std::cell::Cell::new(false);
+        let commands = std::cell::RefCell::new(Vec::new());
+        let mut send = |cmd: &str| -> std::result::Result<String, Error> {
+            commands.borrow_mut().push(cmd.to_owned());
+            match cmd {
+                "tree_full" if closed.get() => Ok(serde_json::json!({
+                    "screen": [1080, 2400], "windows": [], "nodes": []
+                })
+                .to_string()),
+                "tree_full" if menu.get() => Ok(window_tree_with(
+                    [640, 1522, 1036, 2226],
+                    &[serde_json::json!({
+                        "id": 2, "package": "com.android.systemui", "type": "system",
+                        "active": false, "bounds": [640, 1522, 1036, 2226]
+                    })],
+                    serde_json::json!([{
+                        "package": "com.android.systemui",
+                        "id": "com.android.systemui:id/dismiss",
+                        "description": "Закрыть",
+                        "clickable": true,
+                        "bounds": [904, 1522, 1036, 1654],
+                        "window": 2
+                    }]),
+                )),
+                "tree_full" => Ok(window_tree([739, 1698, 1036, 2226], serde_json::json!([]))),
+                other if other.starts_with("swipe ") => {
+                    menu.set(true);
+                    Ok("OK".into())
+                }
+                other if other.starts_with("tap_point ") => {
+                    closed.set(true);
+                    Ok("OK".into())
+                }
+                "home" => Ok("OK".into()),
+                other if other == format!("close {APP}") => Ok("OK".into()),
+                other => Err(format!("unexpected {other}").into()),
+            }
+        };
+        assert!(forget_app(APP, true, true, &mut send));
+        let commands = commands.borrow();
+        assert_eq!(commands[0], "home");
+        assert_eq!(commands[2], "swipe 8212 8175 8212 8175 800");
+        assert_eq!(commands[4], "tap_point 8981 6616");
+        assert_eq!(commands[commands.len() - 1], format!("close {APP}"));
+    }
+
+    #[test]
+    fn forget_app_without_a_mini_window_only_stops_the_app() {
+        let commands = std::cell::RefCell::new(Vec::new());
+        let mut send = |cmd: &str| -> std::result::Result<String, Error> {
+            commands.borrow_mut().push(cmd.to_owned());
+            match cmd {
+                "tree_full" => Ok(window_tree([0, 0, 1080, 2400], serde_json::json!([]))),
+                "home" => Ok("OK".into()),
+                other if other == format!("close {APP}") => Ok("OK".into()),
+                other => Err(format!("unexpected {other}").into()),
+            }
+        };
+        assert!(forget_app(APP, true, true, &mut send));
+        assert_eq!(commands.borrow().len(), 3);
+        assert_eq!(commands.borrow()[0], "home");
+    }
+
+    #[test]
+    fn forget_app_without_close_goes_home() {
+        let commands = std::cell::RefCell::new(Vec::new());
+        let mut send = |cmd: &str| -> std::result::Result<String, Error> {
+            commands.borrow_mut().push(cmd.to_owned());
+            match cmd {
+                "home" => Ok("OK".into()),
+                other => Err(format!("unexpected {other}").into()),
+            }
+        };
+        assert!(forget_app(APP, false, false, &mut send));
+        assert_eq!(commands.borrow().len(), 1);
     }
 }

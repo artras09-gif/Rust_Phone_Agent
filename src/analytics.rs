@@ -478,7 +478,7 @@ struct Node {
     selected: bool,
 }
 
-fn package(config: &Config) -> &'static str {
+pub fn package(config: &Config) -> &'static str {
     match config.platform {
         Platform::Shorts => "com.google.android.apps.youtube.creator",
         Platform::Facebook | Platform::Reels => "com.facebook.pages.app",

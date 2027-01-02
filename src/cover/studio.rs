@@ -3,7 +3,7 @@ use crate::scenario::{field_text, MediaField, Selector};
 use serde::Deserialize;
 use std::time::{Duration, Instant};
 
-pub(super) const PACKAGE: &str = "com.google.android.apps.youtube.creator";
+pub const PACKAGE: &str = "com.google.android.apps.youtube.creator";
 const VIEW_WAIT: Duration = Duration::from_secs(20);
 const INDEX_WAIT: Duration = Duration::from_secs(360);
 const CONTENT: &[&str] = &["Content", "Контент", "Contenido"];
